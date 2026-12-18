@@ -42,7 +42,7 @@ What each has, as shipped:
 
 Measured on one machine (Intel i7-14650HX laptop, niri on Wayland, a 1013x1066 window at scale 1.25, JetBrains Mono, each terminal with its default settings apart from the font):
 
-| | underterm 0.1.0 | st 0.9.3 | kitty 0.51.1 | Alacritty 0.17.0 | Ghostty 1.3.1 |
+| | underterm | st 0.9.3 | kitty 0.51.1 | Alacritty 0.17.0 | Ghostty 1.3.1 |
 |---|---|---|---|---|---|
 | Memory, window just opened | 23 MB | 16 MB | 190 MB | 137 MB | 223 MB |
 | Memory after 5 x 6.9 MB of output | 37 MB | 16 MB | 197 MB | 161 MB | 234 MB |
@@ -57,6 +57,17 @@ Read these with their conditions in mind:
 - kitty and Alacritty are faster at pouring text and can do much that underterm cannot. underterm's case is the other columns: it starts at once, stays small, needs no GPU, and shows pictures from shared memory.
 
 With [`yt`](https://github.com/tarilka0gg/ytcli) playing 60 fps video in the same window, underterm, the player and ffmpeg together took about half of one CPU core; in Ghostty the same three took close to two cores, mostly because the player there cannot use the frame size and pixel format underterm accepts.
+
+## Install from a release
+
+For Linux x86_64 there is an archive with both programs on the [releases page](https://github.com/tarilka0gg/underterm/releases/latest):
+
+```sh
+tar xf underterm-1.0.0-linux-x86_64.tar.xz
+underterm-1.0.0-linux-x86_64/install.sh      # into ~/.local: programs, terminal description, menu entry, icon
+```
+
+It needs glibc 2.38 or newer (Ubuntu 24.04, Debian 13, Fedora 39 and later) and the usual desktop libraries: Wayland, xkbcommon, pixman, fontconfig, freetype and libpng for `underterm`; Xlib, Xft and imlib2 for `underterm-x11`.
 
 ## Build
 
