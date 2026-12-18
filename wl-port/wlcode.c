@@ -1,0 +1,1621 @@
+/*
+ * The window and the input, by Wayland.
+ */
+static int borderpx0, cursorthickness0;
+static const char *textmimes[] = {
+	"text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING",
+};
+
+/* ---- copy and paste ---- */
+
+static void
+writeall(int fd, const char *s)
+{
+	size_t len = s ? strlen(s) : 0;
+	ssize_t n;
+	struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+	void (*old)(int) = signal(SIGPIPE, SIG_IGN);
+
+	while (len > 0) {
+		n = write(fd, s, len);
+		if (n < 0 && errno == EAGAIN && poll(&pfd, 1, 1000) > 0)
+			continue;
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			break;
+		s += n;
+		len -= n;
+	}
+	close(fd);
+	signal(SIGPIPE, old);
+}
+
+/* Text from elsewhere goes to the program as if typed. */
+static void
+paste(char *data, size_t len)
+{
+	char *repl = data, *last = data + len;
+
+	if (!len)
+		return;
+	/* line endings as the terminal sends them (see getsel) */
+	while ((repl = memchr(repl, '\n', last - repl)))
+		*repl++ = '\r';
+	if (IS_SET(MODE_BRCKTPASTE))
+		ttywrite("\033[200~", 6, 0);
+	ttywrite(data, len, 1);
+	if (IS_SET(MODE_BRCKTPASTE))
+		ttywrite("\033[201~", 6, 0);
+}
+
+static void
+pastestr(const char *s)
+{
+	char *copy;
+
+	if (!s)
+		return;
+	copy = xstrdup(s);
+	paste(copy, strlen(copy));
+	free(copy);
+}
+
+/* All that the owner of a selection writes to the pipe. */
+static void
+pastefd(int fd)
+{
+	char *data = NULL;
+	size_t len = 0, cap = 0;
+	ssize_t n;
+	struct pollfd pfd = { .fd = fd, .events = POLLIN };
+
+	wl_display_flush(xw.dpy);
+	for (;;) {
+		if (poll(&pfd, 1, 2000) <= 0)
+			break;
+		if (len + 4096 > cap) {
+			cap = cap ? cap * 2 : 8192;
+			data = xrealloc(data, cap);
+		}
+		n = read(fd, data + len, cap - len);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			break;
+		len += n;
+	}
+	close(fd);
+	paste(data, len);
+	free(data);
+}
+
+/* The best kind of text an offer has: an index into textmimes plus one. */
+static void
+offerrank(void *proxy, const char *mime)
+{
+	intptr_t i, have = (intptr_t)wl_proxy_get_user_data(proxy);
+
+	for (i = 0; i < LEN(textmimes); i++) {
+		if (!strcmp(mime, textmimes[i]) && (!have || i + 1 < have))
+			wl_proxy_set_user_data(proxy, (void *)(i + 1));
+	}
+}
+
+static const char *
+offermime(void *proxy)
+{
+	intptr_t have = proxy ? (intptr_t)wl_proxy_get_user_data(proxy) : 0;
+
+	return have ? textmimes[have - 1] : NULL;
+}
+
+static void
+offeroffer(void *data, struct wl_data_offer *o, const char *mime)
+{
+	offerrank(o, mime);
+}
+
+static void
+offeractions(void *data, struct wl_data_offer *o, uint32_t actions)
+{
+}
+
+static void
+offeraction(void *data, struct wl_data_offer *o, uint32_t action)
+{
+}
+
+static const struct wl_data_offer_listener offerlistener = {
+	.offer = offeroffer,
+	.source_actions = offeractions,
+	.action = offeraction,
+};
+
+static void
+ddoffer(void *data, struct wl_data_device *dd, struct wl_data_offer *o)
+{
+	wl_data_offer_add_listener(o, &offerlistener, NULL);
+}
+
+static void
+ddenter(void *data, struct wl_data_device *dd, uint32_t serial,
+		struct wl_surface *s, wl_fixed_t x, wl_fixed_t y,
+		struct wl_data_offer *o)
+{
+	xw.dndoffer = o;
+}
+
+static void
+ddleave(void *data, struct wl_data_device *dd)
+{
+	if (xw.dndoffer)
+		wl_data_offer_destroy(xw.dndoffer);
+	xw.dndoffer = NULL;
+}
+
+static void
+ddmotion(void *data, struct wl_data_device *dd, uint32_t time, wl_fixed_t x,
+		wl_fixed_t y)
+{
+}
+
+static void
+dddrop(void *data, struct wl_data_device *dd)
+{
+}
+
+static void
+ddselection(void *data, struct wl_data_device *dd, struct wl_data_offer *o)
+{
+	if (xw.seloffer && xw.seloffer != o)
+		wl_data_offer_destroy(xw.seloffer);
+	xw.seloffer = o;
+}
+
+static const struct wl_data_device_listener ddlistener = {
+	.data_offer = ddoffer,
+	.enter = ddenter,
+	.leave = ddleave,
+	.motion = ddmotion,
+	.drop = dddrop,
+	.selection = ddselection,
+};
+
+static void
+srctarget(void *data, struct wl_data_source *src, const char *mime)
+{
+}
+
+static void
+srcsend(void *data, struct wl_data_source *src, const char *mime, int32_t fd)
+{
+	writeall(fd, xsel.clipboard);
+}
+
+static void
+srccancelled(void *data, struct wl_data_source *src)
+{
+	if (xw.clipsrc == src)
+		xw.clipsrc = NULL;
+	wl_data_source_destroy(src);
+}
+
+static const struct wl_data_source_listener srclistener = {
+	.target = srctarget,
+	.send = srcsend,
+	.cancelled = srccancelled,
+};
+
+static void
+prioffermime(void *data, struct zwp_primary_selection_offer_v1 *o,
+		const char *mime)
+{
+	offerrank(o, mime);
+}
+
+static const struct zwp_primary_selection_offer_v1_listener priofferlistener = {
+	.offer = prioffermime,
+};
+
+static void
+psdoffer(void *data, struct zwp_primary_selection_device_v1 *d,
+		struct zwp_primary_selection_offer_v1 *o)
+{
+	zwp_primary_selection_offer_v1_add_listener(o, &priofferlistener, NULL);
+}
+
+static void
+psdselection(void *data, struct zwp_primary_selection_device_v1 *d,
+		struct zwp_primary_selection_offer_v1 *o)
+{
+	if (xw.prioffer && xw.prioffer != o)
+		zwp_primary_selection_offer_v1_destroy(xw.prioffer);
+	xw.prioffer = o;
+}
+
+static const struct zwp_primary_selection_device_v1_listener psdlistener = {
+	.data_offer = psdoffer,
+	.selection = psdselection,
+};
+
+static void
+prisrcsend(void *data, struct zwp_primary_selection_source_v1 *src,
+		const char *mime, int32_t fd)
+{
+	writeall(fd, xsel.primary);
+}
+
+static void
+prisrccancelled(void *data, struct zwp_primary_selection_source_v1 *src)
+{
+	if (xw.prisrc == src)
+		xw.prisrc = NULL;
+	zwp_primary_selection_source_v1_destroy(src);
+}
+
+static const struct zwp_primary_selection_source_v1_listener prisrclistener = {
+	.send = prisrcsend,
+	.cancelled = prisrccancelled,
+};
+
+void
+clipcopy(const Arg *dummy)
+{
+	int i;
+
+	free(xsel.clipboard);
+	xsel.clipboard = NULL;
+	if (xsel.primary == NULL)
+		return;
+	xsel.clipboard = xstrdup(xsel.primary);
+	if (!xw.ddm || !xw.dd)
+		return;
+	xw.clipsrc = wl_data_device_manager_create_data_source(xw.ddm);
+	wl_data_source_add_listener(xw.clipsrc, &srclistener, NULL);
+	for (i = 0; i < LEN(textmimes); i++)
+		wl_data_source_offer(xw.clipsrc, textmimes[i]);
+	/* the source that held the clipboard is told it no longer does */
+	wl_data_device_set_selection(xw.dd, xw.clipsrc, xw.serial);
+}
+
+void
+clippaste(const Arg *dummy)
+{
+	const char *mime;
+	int fds[2];
+
+	if (xw.clipsrc) {
+		/* our own: asking the compositor for it would wait on ourselves */
+		pastestr(xsel.clipboard);
+		return;
+	}
+	if (!(mime = offermime(xw.seloffer)) || pipe2(fds, O_CLOEXEC) < 0)
+		return;
+	wl_data_offer_receive(xw.seloffer, mime, fds[1]);
+	close(fds[1]);
+	pastefd(fds[0]);
+}
+
+void
+selpaste(const Arg *dummy)
+{
+	const char *mime;
+	int fds[2];
+
+	if (xw.prisrc || !xw.psd) {
+		pastestr(xsel.primary);
+		return;
+	}
+	if (!(mime = offermime(xw.prioffer)) || pipe2(fds, O_CLOEXEC) < 0)
+		return;
+	zwp_primary_selection_offer_v1_receive(xw.prioffer, mime, fds[1]);
+	close(fds[1]);
+	pastefd(fds[0]);
+}
+
+void
+xclipcopy(void)
+{
+	clipcopy(NULL);
+}
+
+void
+setsel(char *str, Time t)
+{
+	int i;
+
+	if (!str)
+		return;
+
+	free(xsel.primary);
+	xsel.primary = str;
+	if (!xw.psm || !xw.psd)
+		return;
+	xw.prisrc = zwp_primary_selection_device_manager_v1_create_source(xw.psm);
+	zwp_primary_selection_source_v1_add_listener(xw.prisrc, &prisrclistener, NULL);
+	for (i = 0; i < LEN(textmimes); i++)
+		zwp_primary_selection_source_v1_offer(xw.prisrc, textmimes[i]);
+	zwp_primary_selection_device_v1_set_selection(xw.psd, xw.prisrc, xw.serial);
+}
+
+void
+xsetsel(char *str)
+{
+	setsel(str, CurrentTime);
+}
+
+/* ---- the picture of the window and the buffers it is shown from ---- */
+
+/*
+ * The window is drawn in the buffers the compositor shows it from, in turn:
+ * the one it has (front) holds the latest picture, the next frame is drawn
+ * in another (back). A row of back that is older than front's is brought
+ * over when something is about to be drawn in it (wsync), unless all of it
+ * is drawn anew (wfresh) or it comes from a scroll (xscroll): a whole
+ * screen drawn again or scrolled is not copied first.
+ */
+static void
+wsync(int y0, int y1)
+{
+	WBuf *b = xw.back, *f = xw.front;
+	int y, s;
+
+	if (!b || !b->nstale)
+		return;
+	y0 = MAX(y0, 0);
+	y1 = MIN(y1, win.h);
+	for (y = y0; y < y1; y++) {
+		if (!b->stale[y])
+			continue;
+		for (s = y; y < y1 && b->stale[y]; y++)
+			b->stale[y] = 0;
+		b->nstale -= y - s;
+		if (f && f != b)
+			memcpy(b->data + (size_t)s * win.w, f->data + (size_t)s * win.w,
+					(size_t)(y - s) * win.w * 4);
+	}
+}
+
+/* For the pictures (grwl.h): rows they draw in, wherever the text is. */
+void
+grwl_touch(int y0, int y1)
+{
+	y0 = MAX(y0, 0);
+	y1 = MIN(y1, win.h);
+	if (y0 >= y1)
+		return;
+	wsync(y0, y1);
+	wdamage(y0, y1);
+}
+
+/* Pixel rows y0 to y1 of back are about to be drawn all over. */
+static void
+wfresh(int y0, int y1)
+{
+	WBuf *b = xw.back;
+	int y;
+
+	if (!b || !b->nstale)
+		return;
+	y0 = MAX(y0, 0);
+	y1 = MIN(y1, win.h);
+	for (y = y0; y < y1; y++) {
+		b->nstale -= b->stale[y];
+		b->stale[y] = 0;
+	}
+}
+
+/*
+ * A whole row of the terminal is drawn with its part of the borders (see
+ * xdrawglyphfontspecs): nothing of what its pixels held is kept.
+ */
+void
+xdrawline_back(Line line, int x1, int y1, int x2)
+{
+	int y = win.vborderpx + y1 * win.ch;
+
+	if (x1 == 0 && x2 == xw.cols)
+		wfresh(y1 == 0 ? 0 : y,
+				y + win.ch >= win.vborderpx + win.th ? win.h : y + win.ch);
+	xdrawline_back_(line, x1, y1, x2);
+}
+
+static void
+wbuffree(WBuf *b)
+{
+	if (b->img)
+		pixman_image_unref(b->img);
+	if (b->buf)
+		wl_buffer_destroy(b->buf);
+	if (b->data)
+		munmap(b->data, b->size);
+	free(b->stale);
+	memset(b, 0, sizeof(*b));
+}
+
+static void
+wbufrelease(void *data, struct wl_buffer *buf)
+{
+	WBuf *b;
+
+	for (b = xw.bufs; b < xw.bufs + LEN(xw.bufs); b++) {
+		if (b->buf == buf)
+			b->busy = 0;
+	}
+	if (xw.wantdraw && !xw.framecb) {
+		xw.wantdraw = 0;
+		xw.need = 1;
+	}
+}
+
+static const struct wl_buffer_listener wbuflistener = { .release = wbufrelease };
+
+static int
+wbufnew(WBuf *b)
+{
+	struct wl_shm_pool *pool;
+	int fd;
+
+	b->size = (size_t)win.w * win.h * 4;
+	if ((fd = memfd_create("underterm", MFD_CLOEXEC)) < 0)
+		return 0;
+	if (ftruncate(fd, b->size) < 0 || (b->data = mmap(NULL, b->size,
+			PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)) == MAP_FAILED) {
+		close(fd);
+		b->data = NULL;
+		return 0;
+	}
+	pool = wl_shm_create_pool(xw.shm, fd, b->size);
+	b->buf = wl_shm_pool_create_buffer(pool, 0, win.w, win.h, win.w * 4,
+			WL_SHM_FORMAT_XRGB8888);
+	wl_shm_pool_destroy(pool);
+	close(fd);
+	wl_buffer_add_listener(b->buf, &wbuflistener, NULL);
+	b->img = pixman_image_create_bits_no_clear(PIXMAN_x8r8g8b8, win.w, win.h,
+			b->data, win.w * 4);
+	b->stale = xmalloc(win.h);
+	memset(b->stale, 1, win.h);
+	b->nstale = win.h;
+	return 1;
+}
+
+/*
+ * A buffer the compositor has given back and that is not the one drawn in:
+ * needed while frames follow each other, only memory when nothing moves
+ * (as much as the whole window). With free set, they are let go; one is
+ * made again at the next frame that needs it.
+ */
+static int
+wlspare(int free_them)
+{
+	WBuf *b;
+	int n = 0;
+
+	for (b = xw.bufs; b < xw.bufs + LEN(xw.bufs); b++) {
+		if (!b->buf || b->busy || b == xw.back || b == xw.front)
+			continue;
+		n++;
+		if (free_them)
+			wbuffree(b);
+	}
+	return n;
+}
+
+void
+xresize(int col, int row)
+{
+	WBuf *b;
+
+	win.tw = col * win.cw;
+	win.th = row * win.ch;
+	xw.cols = col;
+	xw.rows = row;
+
+	for (b = xw.bufs; b < xw.bufs + LEN(xw.bufs); b++)
+		wbuffree(b);
+	xw.front = NULL;
+	xw.back = &xw.bufs[0];
+	if (!wbufnew(xw.back))
+		die("can't make a buffer for the window: %s\n", strerror(errno));
+	memset(xw.back->stale, 0, win.h);
+	xw.back->nstale = 0;
+	xw.buf = xw.back->img;
+	xw.dmg = xrealloc(xw.dmg, win.h);
+	memset(xw.dmg, 0, win.h);
+	clipped = 0;
+	xclear(0, 0, win.w, win.h);
+	wdamage(0, win.h);
+
+	if (!xw.given)
+		xw.lw = (win.w * 120 + xw.scale - 1) / xw.scale,
+		xw.lh = (win.h * 120 + xw.scale - 1) / xw.scale;
+	if (xw.viewport)
+		wp_viewport_set_destination(xw.viewport, xw.lw, xw.lh);
+
+	/* resize to new width */
+	xw.specbuf = xrealloc(xw.specbuf, col * sizeof(GlyphFontSpec));
+}
+
+/*
+ * The size the compositor gives (in its units; 0: ours to choose, which is
+ * the size of the columns and rows we have).
+ */
+static void
+wlsize(int lw, int lh, int force)
+{
+	int w, h;
+
+	if (lw > 0 && lh > 0) {
+		xw.lw = lw;
+		xw.lh = lh;
+		xw.given = 1;
+	}
+	if (xw.given) {
+		w = (xw.lw * xw.scale + 60) / 120;
+		h = (xw.lh * xw.scale + 60) / 120;
+	} else {
+		w = 2 * borderpx + xw.cols * win.cw;
+		h = 2 * borderpx + xw.rows * win.ch;
+	}
+	if (!xw.ttyup) {
+		/* run() sizes the terminal once there is one */
+		win.w = w;
+		win.h = h;
+		return;
+	}
+	/* told again the size it has (the window got or lost the focus,
+	 * say): nothing to do, and what is drawn stays */
+	if (w == win.w && h == win.h && xw.buf && !force)
+		return;
+	cresize(w, h);
+	xw.need = 1;
+}
+
+static void
+framedone(void *data, struct wl_callback *cb, uint32_t time)
+{
+	wl_callback_destroy(cb);
+	xw.framecb = NULL;
+	if (xw.wantdraw) {
+		xw.wantdraw = 0;
+		xw.need = 1;
+	}
+}
+
+static const struct wl_callback_listener framelistener = { .done = framedone };
+
+/*
+ * Nothing is drawn while the compositor still has a frame of ours to show:
+ * what changes meanwhile is drawn in one go when it is ready, and nothing
+ * at all while the window is not shown.
+ */
+int
+xstartdraw(void)
+{
+	if (!IS_SET(MODE_VISIBLE) || !xw.buf)
+		return 0;
+	if (xw.framecb) {
+		xw.wantdraw = 1;
+		return 0;
+	}
+	if (xw.back->busy) {
+		/* the last frame went out in it: another to draw in */
+		WBuf *b, *pick = NULL;
+
+		for (b = xw.bufs; b < xw.bufs + LEN(xw.bufs) && !pick; b++) {
+			if (b->buf && !b->busy)
+				pick = b;
+		}
+		for (b = xw.bufs; b < xw.bufs + LEN(xw.bufs) && !pick; b++) {
+			if (!b->buf && wbufnew(b))
+				pick = b;
+		}
+		if (!pick) {
+			/* all with the compositor: back when one is released */
+			xw.wantdraw = 1;
+			return 0;
+		}
+		xw.back = pick;
+		xw.buf = pick->img;
+		clipped = 0;
+	}
+	return 1;
+}
+
+/*
+ * Rows top to bot of the picture move up n rows (down for n < 0): what was
+ * drawn there is the same text one or more rows away. The rows moved out
+ * of are drawn again by the caller.
+ */
+void
+xscroll(int top, int bot, int n)
+{
+	WBuf *b = xw.back, *f = xw.front;
+	int h = (bot - top + 1 - abs(n)) * win.ch;
+	int y = win.vborderpx + top * win.ch, d = n * win.ch;
+	int yd, ys, i;
+	size_t row = (size_t)win.w * 4;
+
+	if (h <= 0)
+		return;
+	/*
+	 * Row by row, from where the latest picture of the row is: this
+	 * buffer, or the one the compositor has when this one is behind
+	 * (after a scroll all of it is, and the rows come moved from there
+	 * in the one pass). In the order that reads no row already written.
+	 */
+	for (i = 0; i < h; i++) {
+		yd = n > 0 ? y + i : y - d + h - 1 - i;
+		ys = yd + d;
+		memcpy(b->data + (size_t)yd * win.w, (b->stale[ys] && f && f != b
+				? f->data : b->data) + (size_t)ys * win.w, row);
+		b->nstale -= b->stale[yd];
+		b->stale[yd] = 0;
+	}
+	if (n > 0)
+		wdamage(y, y + h);
+	else
+		wdamage(y - d, y - d + h);
+}
+
+/* What was drawn goes to the compositor, with the rows that changed. */
+void
+xfinishdraw(void)
+{
+	WBuf *b = xw.back, *o;
+	int y, y0;
+
+	if (!xw.dmgany || !xw.configured || b->busy)
+		return;
+	/* all of it is shown: what was not drawn is brought up to date */
+	wsync(0, win.h);
+	for (o = xw.bufs; o < xw.bufs + LEN(xw.bufs); o++) {
+		if (!o->buf || o == b)
+			continue;
+		for (y = 0; y < win.h; y++) {
+			if (xw.dmg[y] && !o->stale[y]) {
+				o->stale[y] = 1;
+				o->nstale++;
+			}
+		}
+	}
+	wl_surface_attach(xw.surface, b->buf, 0, 0);
+	for (y = 0; y < win.h; y++) {
+		if (!xw.dmg[y])
+			continue;
+		for (y0 = y; y < win.h && xw.dmg[y]; y++)
+			;
+		wl_surface_damage_buffer(xw.surface, 0, y0, win.w, y - y0);
+	}
+	memset(xw.dmg, 0, win.h);
+	xw.dmgany = 0;
+	b->busy = 1;
+	xw.front = b;
+	xw.framecb = wl_surface_frame(xw.surface);
+	wl_callback_add_listener(xw.framecb, &framelistener, NULL);
+	wl_surface_commit(xw.surface);
+}
+
+void
+xhints(void)
+{
+}
+
+void
+xsetenv(void)
+{
+	unsetenv("WINDOWID");
+}
+
+void
+xseticontitle(char *p)
+{
+}
+
+void
+xsettitle(char *p)
+{
+	DEFAULT(p, opt_title);
+	if (p[0] == '\0')
+		p = opt_title;
+	if (xw.toplevel)
+		xdg_toplevel_set_title(xw.toplevel, p);
+}
+
+void
+xximspot(int x, int y)
+{
+}
+
+void
+xsetpointermotion(int set)
+{
+	xw.ptrmotion = set;
+}
+
+void
+xseturgency(int add)
+{
+}
+
+void
+xbell(void)
+{
+}
+
+/* ---- the keyboard ---- */
+
+void
+kpress(KeySym ksym, uint state, char *buf, int len)
+{
+	char *customkey;
+	Rune c;
+	Shortcut *bp;
+
+	if (IS_SET(MODE_KBDLOCK))
+		return;
+
+	/* 1. shortcuts */
+	for (bp = shortcuts; bp < shortcuts + LEN(shortcuts); bp++) {
+		if (ksym == bp->keysym && match(bp->mod, state)) {
+			bp->func(&(bp->arg));
+			return;
+		}
+	}
+
+	/* 2. custom keys from config.h */
+	if ((customkey = kmap(ksym, state))) {
+		ttywrite(customkey, strlen(customkey), 1);
+		return;
+	}
+
+	/* 3. composed string from input method */
+	if (len == 0)
+		return;
+	if (len == 1 && state & Mod1Mask) {
+		if (IS_SET(MODE_8BIT)) {
+			if (*buf < 0177) {
+				c = *buf | 0x80;
+				len = utf8encode(c, buf);
+			}
+		} else {
+			buf[1] = buf[0];
+			buf[0] = '\033';
+			len = 2;
+		}
+	}
+	ttywrite(buf, len, 1);
+}
+
+/* A key went down, or is held and repeats. */
+static void
+wlkey(xkb_keycode_t code)
+{
+	char buf[64];
+	int len = -1;
+	xkb_keysym_t sym = xkb_state_key_get_one_sym(xw.xstate, code);
+
+	if (xw.cstate && xkb_compose_state_feed(xw.cstate, sym) == XKB_COMPOSE_FEED_ACCEPTED) {
+		switch (xkb_compose_state_get_status(xw.cstate)) {
+		case XKB_COMPOSE_COMPOSING:
+			return;
+		case XKB_COMPOSE_COMPOSED:
+			len = xkb_compose_state_get_utf8(xw.cstate, buf, sizeof(buf));
+			sym = xkb_compose_state_get_one_sym(xw.cstate);
+			xkb_compose_state_reset(xw.cstate);
+			break;
+		case XKB_COMPOSE_CANCELLED:
+			xkb_compose_state_reset(xw.cstate);
+			return;
+		default:
+			break;
+		}
+	}
+	if (len < 0)
+		len = xkb_state_key_get_utf8(xw.xstate, code, buf, sizeof(buf));
+	if (len >= (int)sizeof(buf))
+		return;
+	/*
+	 * Ctrl with a key that gives no Latin letter in this layout (Ctrl+C
+	 * in a Cyrillic one): the shortcuts go by the letter the key has in
+	 * another layout, as the character sent already does.
+	 */
+	if ((xw.mods & ControlMask) && ((sym >= 0x100 && sym < 0xfd00) ||
+			sym >= 0x1000000) && xw.keymap) {
+		xkb_layout_index_t l, nl = xkb_keymap_num_layouts_for_key(xw.keymap, code);
+		const xkb_keysym_t *syms;
+
+		for (l = 0; l < nl; l++) {
+			if (xkb_keymap_key_get_syms_by_level(xw.keymap, code, l, 0,
+					&syms) == 1 && syms[0] > 0x20 && syms[0] < 0x7f) {
+				sym = syms[0];
+				if ((xw.mods & ShiftMask) && sym >= 'a' && sym <= 'z')
+					sym -= 'a' - 'A';
+				break;
+			}
+		}
+	}
+	kpress(sym, xw.mods, buf, len);
+	xw.need = 1;
+}
+
+static void
+wlrepeat(xkb_keycode_t code)
+{
+	struct itimerspec its = { 0 };
+
+	xw.repkey = code;
+	if (code && xw.rate > 0) {
+		its.it_value.tv_sec = xw.delay / 1000;
+		its.it_value.tv_nsec = xw.delay % 1000 * 1000000L;
+		its.it_interval.tv_sec = xw.rate == 1;
+		its.it_interval.tv_nsec = xw.rate == 1 ? 0 : 1000000000L / xw.rate;
+	}
+	timerfd_settime(xw.repfd, 0, &its, NULL);
+}
+
+static void
+kbkeymap(void *data, struct wl_keyboard *k, uint32_t format, int32_t fd,
+		uint32_t size)
+{
+	char *map;
+
+	if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) {
+		close(fd);
+		return;
+	}
+	map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+	close(fd);
+	if (map == MAP_FAILED)
+		return;
+	xkb_state_unref(xw.xstate);
+	xkb_keymap_unref(xw.keymap);
+	xw.keymap = xkb_keymap_new_from_string(xw.xkb, map,
+			XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+	munmap(map, size);
+	xw.xstate = xw.keymap ? xkb_state_new(xw.keymap) : NULL;
+}
+
+static void
+kbenter(void *data, struct wl_keyboard *k, uint32_t serial,
+		struct wl_surface *s, struct wl_array *keys)
+{
+	xw.serial = serial;
+	win.mode |= MODE_FOCUSED;
+	if (IS_SET(MODE_FOCUS))
+		ttywrite("\033[I", 3, 0);
+	xw.need = 1;
+}
+
+static void
+kbleave(void *data, struct wl_keyboard *k, uint32_t serial,
+		struct wl_surface *s)
+{
+	wlrepeat(0);
+	win.mode &= ~MODE_FOCUSED;
+	if (IS_SET(MODE_FOCUS))
+		ttywrite("\033[O", 3, 0);
+	xw.need = 1;
+}
+
+static void
+kbkey(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t time,
+		uint32_t key, uint32_t state)
+{
+	xkb_keycode_t code = key + 8;
+
+	if (!xw.xstate)
+		return;
+	if (state != WL_KEYBOARD_KEY_STATE_PRESSED) {
+		if (code == xw.repkey)
+			wlrepeat(0);
+		return;
+	}
+	xw.serial = serial;
+	wlkey(code);
+	if (xkb_keymap_key_repeats(xw.keymap, code))
+		wlrepeat(code);
+}
+
+static void
+kbmods(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t depressed,
+		uint32_t latched, uint32_t locked, uint32_t group)
+{
+	static const struct { const char *name; uint mask; } names[] = {
+		{ XKB_MOD_NAME_SHIFT, ShiftMask }, { XKB_MOD_NAME_CAPS, LockMask },
+		{ XKB_MOD_NAME_CTRL, ControlMask }, { XKB_MOD_NAME_ALT, Mod1Mask },
+		{ XKB_MOD_NAME_NUM, Mod2Mask }, { "Mod3", Mod3Mask },
+		{ XKB_MOD_NAME_LOGO, Mod4Mask }, { "Mod5", Mod5Mask },
+	};
+	int i;
+
+	if (!xw.xstate)
+		return;
+	xkb_state_update_mask(xw.xstate, depressed, latched, locked, 0, 0, group);
+	xw.mods = 0;
+	for (i = 0; i < LEN(names); i++) {
+		if (xkb_state_mod_name_is_active(xw.xstate, names[i].name,
+				XKB_STATE_MODS_EFFECTIVE) > 0)
+			xw.mods |= names[i].mask;
+	}
+}
+
+static void
+kbrepeat(void *data, struct wl_keyboard *k, int32_t rate, int32_t delay)
+{
+	xw.rate = rate;
+	xw.delay = delay;
+}
+
+static const struct wl_keyboard_listener kblistener = {
+	.keymap = kbkeymap,
+	.enter = kbenter,
+	.leave = kbleave,
+	.key = kbkey,
+	.modifiers = kbmods,
+	.repeat_info = kbrepeat,
+};
+
+/* ---- the pointer ---- */
+
+static void
+ptrevent(int type, uint button, uint32_t time)
+{
+	XEvent e = { .type = type, .xbutton = { .x = xw.px, .y = xw.py,
+		.state = xw.mods | xw.btnmask, .button = button, .time = time } };
+
+	if (type == ButtonPress) {
+		bpress(&e);
+		xw.btnmask |= buttonmask(button);
+	} else if (type == ButtonRelease) {
+		brelease(&e);
+		xw.btnmask &= ~buttonmask(button);
+	} else if (buttons || (xw.ptrmotion && IS_SET(MODE_MOUSE))) {
+		/* as X sends motion: with a button held, or when asked for */
+		bmotion(&e);
+	} else {
+		return;
+	}
+	xw.need = 1;
+}
+
+static void
+ptrcursor(void)
+{
+	struct wl_cursor *c;
+	struct wl_cursor_image *img;
+
+	if (xw.shapedev) {
+		wp_cursor_shape_device_v1_set_shape(xw.shapedev, xw.ptrserial,
+				WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT);
+		return;
+	}
+	if (!xw.cursortheme) {
+		xw.cursortheme = wl_cursor_theme_load(NULL, 24, xw.shm);
+		xw.cursorsurface = wl_compositor_create_surface(xw.compositor);
+	}
+	if (!xw.cursortheme)
+		return;
+	if (!(c = wl_cursor_theme_get_cursor(xw.cursortheme, "text")) &&
+	    !(c = wl_cursor_theme_get_cursor(xw.cursortheme, "xterm")))
+		return;
+	img = c->images[0];
+	wl_surface_attach(xw.cursorsurface, wl_cursor_image_get_buffer(img), 0, 0);
+	wl_surface_damage(xw.cursorsurface, 0, 0, img->width, img->height);
+	wl_surface_commit(xw.cursorsurface);
+	wl_pointer_set_cursor(xw.pointer, xw.ptrserial, xw.cursorsurface,
+			img->hotspot_x, img->hotspot_y);
+}
+
+static void
+ptrenter(void *data, struct wl_pointer *p, uint32_t serial,
+		struct wl_surface *s, wl_fixed_t x, wl_fixed_t y)
+{
+	xw.ptrserial = serial;
+	xw.px = wl_fixed_to_double(x) * xw.scale / 120;
+	xw.py = wl_fixed_to_double(y) * xw.scale / 120;
+	ptrcursor();
+}
+
+static void
+ptrleave(void *data, struct wl_pointer *p, uint32_t serial,
+		struct wl_surface *s)
+{
+}
+
+static void
+ptrmotion(void *data, struct wl_pointer *p, uint32_t time, wl_fixed_t x,
+		wl_fixed_t y)
+{
+	xw.px = wl_fixed_to_double(x) * xw.scale / 120;
+	xw.py = wl_fixed_to_double(y) * xw.scale / 120;
+	ptrevent(MotionNotify, 0, time);
+}
+
+static void
+ptrbutton(void *data, struct wl_pointer *p, uint32_t serial, uint32_t time,
+		uint32_t button, uint32_t state)
+{
+	uint b = button == BTN_LEFT ? Button1 : button == BTN_MIDDLE ? Button2
+		: button == BTN_RIGHT ? Button3
+		: button >= BTN_SIDE && button <= BTN_TASK ? 8 + button - BTN_SIDE : 0;
+
+	if (!b)
+		return;
+	xw.serial = serial;
+	ptrevent(state == WL_POINTER_BUTTON_STATE_PRESSED ? ButtonPress
+			: ButtonRelease, b, time);
+}
+
+static void
+ptraxis(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis,
+		wl_fixed_t value)
+{
+	if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL)
+		xw.axis += wl_fixed_to_double(value);
+}
+
+static void
+ptraxissource(void *data, struct wl_pointer *p, uint32_t source)
+{
+}
+
+static void
+ptraxisstop(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis)
+{
+	if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL)
+		xw.smooth = 0;
+}
+
+static void
+ptraxisdiscrete(void *data, struct wl_pointer *p, uint32_t axis, int32_t n)
+{
+	if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL)
+		xw.axis120 += n * 120;
+}
+
+static void
+ptraxis120(void *data, struct wl_pointer *p, uint32_t axis, int32_t v)
+{
+	if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL)
+		xw.axis120 += v;
+}
+
+/*
+ * Scrolling becomes the wheel buttons of X: a notch of a wheel one step,
+ * a touchpad one step every 15 units.
+ */
+static void
+ptrframe(void *data, struct wl_pointer *p)
+{
+	int steps;
+
+	if (xw.axis120) {
+		xw.wheel += xw.axis120;
+		steps = xw.wheel / 120;
+		xw.wheel -= steps * 120;
+	} else {
+		xw.smooth += xw.axis;
+		steps = xw.smooth / 15;
+		xw.smooth -= steps * 15;
+	}
+	xw.axis = 0;
+	xw.axis120 = 0;
+	for (; steps > 0; steps--) {
+		ptrevent(ButtonPress, Button5, 0);
+		ptrevent(ButtonRelease, Button5, 0);
+	}
+	for (; steps < 0; steps++) {
+		ptrevent(ButtonPress, Button4, 0);
+		ptrevent(ButtonRelease, Button4, 0);
+	}
+}
+
+static const struct wl_pointer_listener ptrlistener = {
+	.enter = ptrenter,
+	.leave = ptrleave,
+	.motion = ptrmotion,
+	.button = ptrbutton,
+	.axis = ptraxis,
+	.frame = ptrframe,
+	.axis_source = ptraxissource,
+	.axis_stop = ptraxisstop,
+	.axis_discrete = ptraxisdiscrete,
+	.axis_value120 = ptraxis120,
+};
+
+static void
+seatcaps(void *data, struct wl_seat *seat, uint32_t caps)
+{
+	if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !xw.keyboard) {
+		xw.keyboard = wl_seat_get_keyboard(seat);
+		wl_keyboard_add_listener(xw.keyboard, &kblistener, NULL);
+	}
+	if ((caps & WL_SEAT_CAPABILITY_POINTER) && !xw.pointer) {
+		xw.pointer = wl_seat_get_pointer(seat);
+		wl_pointer_add_listener(xw.pointer, &ptrlistener, NULL);
+		if (xw.shapemgr)
+			xw.shapedev = wp_cursor_shape_manager_v1_get_pointer(
+					xw.shapemgr, xw.pointer);
+	}
+}
+
+static void
+seatname(void *data, struct wl_seat *seat, const char *name)
+{
+}
+
+static const struct wl_seat_listener seatlistener = {
+	.capabilities = seatcaps,
+	.name = seatname,
+};
+
+/* ---- the window ---- */
+
+static void
+wmping(void *data, struct xdg_wm_base *wm, uint32_t serial)
+{
+	xdg_wm_base_pong(wm, serial);
+}
+
+static const struct xdg_wm_base_listener wmlistener = { .ping = wmping };
+
+static void
+xsconfigure(void *data, struct xdg_surface *s, uint32_t serial)
+{
+	xdg_surface_ack_configure(s, serial);
+	xw.configured = 1;
+	wlsize(xw.pw, xw.ph, 0);
+}
+
+static const struct xdg_surface_listener xslistener = { .configure = xsconfigure };
+
+static void
+tlconfigure(void *data, struct xdg_toplevel *t, int32_t w, int32_t h,
+		struct wl_array *states)
+{
+	xw.pw = w;
+	xw.ph = h;
+}
+
+static void
+tlclose(void *data, struct xdg_toplevel *t)
+{
+	if (xw.ttyup)
+		ttyhangup();
+	gr_deinit();
+	exit(0);
+}
+
+static void
+tlbounds(void *data, struct xdg_toplevel *t, int32_t w, int32_t h)
+{
+}
+
+static void
+tlcaps(void *data, struct xdg_toplevel *t, struct wl_array *caps)
+{
+}
+
+static const struct xdg_toplevel_listener tllistener = {
+	.configure = tlconfigure,
+	.close = tlclose,
+	.configure_bounds = tlbounds,
+	.wm_capabilities = tlcaps,
+};
+
+/* The compositor shows us at another scale: the same window, other pixels. */
+static void
+fracscale(void *data, struct wp_fractional_scale_v1 *f, uint32_t scale)
+{
+	if (scale == (uint32_t)xw.scale || scale < 30)
+		return;
+	xw.scale = scale;
+	borderpx = MAX(borderpx0 ? 1 : 0, (borderpx0 * xw.scale + 60) / 120);
+	padx = (padx0 * xw.scale + 60) / 120;
+	pady = (pady0 * xw.scale + 60) / 120;
+	cursorthickness = MAX(1, (cursorthickness0 * xw.scale + 60) / 120);
+	xunloadfonts();
+	xloadfonts(usedfont, usedfontsize);
+	wlsize(0, 0, 1);
+	if (xw.ttyup)
+		redraw();
+}
+
+static const struct wp_fractional_scale_v1_listener fraclistener = {
+	.preferred_scale = fracscale,
+};
+
+static void
+regglobal(void *data, struct wl_registry *r, uint32_t name, const char *iface,
+		uint32_t ver)
+{
+	if (!strcmp(iface, wl_compositor_interface.name))
+		xw.compositor = wl_registry_bind(r, name, &wl_compositor_interface, MIN(ver, 4));
+	else if (!strcmp(iface, wl_shm_interface.name))
+		xw.shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
+	else if (!strcmp(iface, xdg_wm_base_interface.name))
+		xw.wmbase = wl_registry_bind(r, name, &xdg_wm_base_interface, MIN(ver, 5));
+	else if (!strcmp(iface, wl_seat_interface.name) && !xw.seat)
+		xw.seat = wl_registry_bind(r, name, &wl_seat_interface, MIN(ver, 8));
+	else if (!strcmp(iface, zxdg_decoration_manager_v1_interface.name))
+		xw.decomgr = wl_registry_bind(r, name, &zxdg_decoration_manager_v1_interface, 1);
+	else if (!strcmp(iface, wp_viewporter_interface.name))
+		xw.viewporter = wl_registry_bind(r, name, &wp_viewporter_interface, 1);
+	else if (!strcmp(iface, wp_fractional_scale_manager_v1_interface.name))
+		xw.fracmgr = wl_registry_bind(r, name, &wp_fractional_scale_manager_v1_interface, 1);
+	else if (!strcmp(iface, wl_data_device_manager_interface.name))
+		xw.ddm = wl_registry_bind(r, name, &wl_data_device_manager_interface, MIN(ver, 3));
+	else if (!strcmp(iface, zwp_primary_selection_device_manager_v1_interface.name))
+		xw.psm = wl_registry_bind(r, name, &zwp_primary_selection_device_manager_v1_interface, 1);
+	else if (!strcmp(iface, wp_cursor_shape_manager_v1_interface.name))
+		xw.shapemgr = wl_registry_bind(r, name, &wp_cursor_shape_manager_v1_interface, 1);
+}
+
+static void
+regremove(void *data, struct wl_registry *r, uint32_t name)
+{
+}
+
+static const struct wl_registry_listener reglistener = {
+	.global = regglobal,
+	.global_remove = regremove,
+};
+
+/*
+ * The file of colours is watched (its directory: such files are replaced,
+ * not written in place): a theme that changes shows in the windows open.
+ */
+static int colorwatch = -1;
+
+static void
+wlwatchcolors(void)
+{
+	char dir[PATH_MAX];
+
+	if (!colorfile[0])
+		return;
+	snprintf(dir, sizeof(dir), "%s", colorfile);
+	if ((colorwatch = inotify_init1(IN_NONBLOCK | IN_CLOEXEC)) < 0)
+		return;
+	if (inotify_add_watch(colorwatch, dirname(dir),
+			IN_CLOSE_WRITE | IN_MOVED_TO) < 0) {
+		close(colorwatch);
+		colorwatch = -1;
+	}
+}
+
+static void
+wlcolorschanged(void)
+{
+	char buf[4096];
+	const char *name = strrchr(colorfile, '/');
+	struct inotify_event *ev;
+	ssize_t n, i;
+	int ours = 0;
+
+	name = name ? name + 1 : colorfile;
+	while ((n = read(colorwatch, buf, sizeof(buf))) > 0) {
+		for (i = 0; i + (ssize_t)sizeof(*ev) <= n; i += sizeof(*ev) + ev->len) {
+			ev = (struct inotify_event *)(buf + i);
+			if (ev->len && !strcmp(ev->name, name))
+				ours = 1;
+		}
+	}
+	if (!ours)
+		return;
+	loadusercolors();
+	xloadcols();
+	redraw();
+	xw.need = 1;
+}
+
+void
+xinit(int cols, int rows)
+{
+	const char *locale;
+
+	xw.scale = 120;
+	loaduserconfig();
+	padx = padx0;
+	pady = pady0;
+	borderpx0 = borderpx;
+	cursorthickness0 = cursorthickness;
+	xw.cols = cols;
+	xw.rows = rows;
+
+	if (!(xw.dpy = wl_display_connect(NULL)))
+		die("can't open display\n");
+	xw.registry = wl_display_get_registry(xw.dpy);
+	wl_registry_add_listener(xw.registry, &reglistener, NULL);
+	wl_display_roundtrip(xw.dpy);
+	if (!xw.compositor || !xw.shm || !xw.wmbase)
+		die("the compositor lacks wl_compositor, wl_shm or xdg_wm_base\n");
+	if (wl_compositor_get_version(xw.compositor) < 4)
+		die("the compositor is too old (wl_compositor 4 is needed)\n");
+	xdg_wm_base_add_listener(xw.wmbase, &wmlistener, NULL);
+
+	/* font */
+	if (!FcInit())
+		die("could not init fontconfig.\n");
+
+	usedfont = (opt_font == NULL)? font : opt_font;
+	xloadfonts(usedfont, 0);
+
+	/* colors */
+	loadusercolors();
+	xloadcols();
+	wlwatchcolors();
+
+	win.w = 2 * borderpx + cols * win.cw;
+	win.h = 2 * borderpx + rows * win.ch;
+
+	/* the keyboard */
+	xw.xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+	locale = setlocale(LC_CTYPE, NULL);
+	xw.ctable = xkb_compose_table_new_from_locale(xw.xkb, locale ? locale : "C",
+			XKB_COMPOSE_COMPILE_NO_FLAGS);
+	if (xw.ctable)
+		xw.cstate = xkb_compose_state_new(xw.ctable, XKB_COMPOSE_STATE_NO_FLAGS);
+	xw.repfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+	xw.rate = 25;
+	xw.delay = 400;
+	if (xw.seat) {
+		wl_seat_add_listener(xw.seat, &seatlistener, NULL);
+		if (xw.ddm) {
+			xw.dd = wl_data_device_manager_get_data_device(xw.ddm, xw.seat);
+			wl_data_device_add_listener(xw.dd, &ddlistener, NULL);
+		}
+		if (xw.psm) {
+			xw.psd = zwp_primary_selection_device_manager_v1_get_device(
+					xw.psm, xw.seat);
+			zwp_primary_selection_device_v1_add_listener(xw.psd,
+					&psdlistener, NULL);
+		}
+	}
+
+	/* the window */
+	xw.surface = wl_compositor_create_surface(xw.compositor);
+	xw.xsurface = xdg_wm_base_get_xdg_surface(xw.wmbase, xw.surface);
+	xdg_surface_add_listener(xw.xsurface, &xslistener, NULL);
+	xw.toplevel = xdg_surface_get_toplevel(xw.xsurface);
+	xdg_toplevel_add_listener(xw.toplevel, &tllistener, NULL);
+	xdg_toplevel_set_app_id(xw.toplevel, opt_class ? opt_class
+			: opt_name ? opt_name : "underterm");
+	if (xw.decomgr)
+		zxdg_toplevel_decoration_v1_set_mode(
+			zxdg_decoration_manager_v1_get_toplevel_decoration(
+				xw.decomgr, xw.toplevel),
+			ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+	if (xw.fracmgr && xw.viewporter) {
+		wp_fractional_scale_v1_add_listener(
+			wp_fractional_scale_manager_v1_get_fractional_scale(
+				xw.fracmgr, xw.surface), &fraclistener, NULL);
+		xw.viewport = wp_viewporter_get_viewport(xw.viewporter, xw.surface);
+	}
+
+	win.mode = MODE_NUMLOCK | MODE_VISIBLE;
+	resettitle();
+	wl_surface_commit(xw.surface);
+	while (!xw.configured) {
+		if (wl_display_dispatch(xw.dpy) < 0)
+			die("the connection to the compositor was lost\n");
+	}
+
+	clock_gettime(CLOCK_MONOTONIC, &xsel.tclick1);
+	clock_gettime(CLOCK_MONOTONIC, &xsel.tclick2);
+	xsel.primary = NULL;
+	xsel.clipboard = NULL;
+
+	// Initialize the graphics (image display) module.
+	gr_init(xw.dpy, xw.vis, xw.cmap);
+}
+
+void
+run(void)
+{
+	fd_set rfd;
+	int wfd = wl_display_get_fd(xw.dpy), ttyfd, xev, drawing, maxfd, n, trim;
+	struct timespec seltv, *tv, now, lastblink, trigger;
+	double timeout;
+	uint64_t expired;
+
+	ttyfd = ttynew(opt_line, shell, opt_io, opt_cmd);
+	xw.ttyup = 1;
+	cresize(win.w, win.h);
+	/* the window is on the screen once it has a first picture: drawn now,
+	 * not when the program in it first writes (a quiet one left it unseen) */
+	xw.need = 1;
+	maxfd = MAX(MAX(MAX(wfd, ttyfd), xw.repfd), colorwatch);
+
+	for (timeout = -1, drawing = 0, lastblink = (struct timespec){0};;) {
+		/* what is already read is handled before sleeping */
+		while (wl_display_prepare_read(xw.dpy) != 0)
+			wl_display_dispatch_pending(xw.dpy);
+		if (wl_display_flush(xw.dpy) < 0 && errno != EAGAIN)
+			die("the connection to the compositor was lost\n");
+
+		FD_ZERO(&rfd);
+		FD_SET(ttyfd, &rfd);
+		FD_SET(wfd, &rfd);
+		FD_SET(xw.repfd, &rfd);
+		if (colorwatch >= 0)
+			FD_SET(colorwatch, &rfd);
+
+		if (xw.need)
+			timeout = 0;
+
+		/* Decrease the timeout if there are active animations. */
+		if (graphics_next_redraw_delay != INT_MAX &&
+		    IS_SET(MODE_VISIBLE))
+			timeout = timeout < 0 ? graphics_next_redraw_delay
+					      : MIN(timeout,
+						    graphics_next_redraw_delay);
+
+		/* nothing to wait for: spare buffers go after a while */
+		trim = timeout < 0 && wlspare(0);
+		if (trim)
+			timeout = 2000;
+
+		seltv.tv_sec = timeout / 1E3;
+		seltv.tv_nsec = 1E6 * (timeout - 1E3 * seltv.tv_sec);
+		tv = timeout >= 0 ? &seltv : NULL;
+
+		if ((n = pselect(maxfd+1, &rfd, NULL, NULL, tv, NULL)) < 0) {
+			wl_display_cancel_read(xw.dpy);
+			if (errno == EINTR)
+				continue;
+			die("select failed: %s\n", strerror(errno));
+		}
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (trim) {
+			timeout = -1;
+			if (n == 0) {
+				wl_display_cancel_read(xw.dpy);
+				wlspare(1);
+				continue;
+			}
+		}
+
+		if (FD_ISSET(wfd, &rfd)) {
+			if (wl_display_read_events(xw.dpy) < 0)
+				die("the connection to the compositor was lost\n");
+		} else {
+			wl_display_cancel_read(xw.dpy);
+		}
+		if (wl_display_dispatch_pending(xw.dpy) < 0)
+			die("the connection to the compositor was lost\n");
+		if (FD_ISSET(xw.repfd, &rfd) &&
+		    read(xw.repfd, &expired, sizeof(expired)) > 0 && xw.repkey)
+			wlkey(xw.repkey);
+
+		if (FD_ISSET(ttyfd, &rfd))
+			ttyread();
+		if (colorwatch >= 0 && FD_ISSET(colorwatch, &rfd))
+			wlcolorschanged();
+
+		xev = xw.need;
+		xw.need = 0;
+
+		/*
+		 * Most of what the compositor says changes nothing to draw (a
+		 * frame was shown, a buffer is free again): drawing on each
+		 * of those would bring the next one, for ever.
+		 */
+		if (n > 0 && !xev && !drawing && !FD_ISSET(ttyfd, &rfd))
+			continue;
+
+		/*
+		 * To reduce flicker and tearing, when new content or event
+		 * triggers drawing, we first wait a bit to ensure we got
+		 * everything, and if nothing new arrives - we draw.
+		 * We start with trying to wait minlatency ms. If more content
+		 * arrives sooner, we retry with shorter and shorter periods,
+		 * and eventually draw even without idle after maxlatency ms.
+		 * Typically this results in low latency while interacting,
+		 * maximum latency intervals during `cat huge.txt`, and perfect
+		 * sync with periodic updates from animations/key-repeats/etc.
+		 */
+		if (FD_ISSET(ttyfd, &rfd) || xev) {
+			if (!drawing) {
+				trigger = now;
+				drawing = 1;
+			}
+			timeout = (maxlatency - TIMEDIFF(now, trigger)) \
+			          / maxlatency * minlatency;
+			if (timeout > 0)
+				continue;  /* we have time, try to find idle */
+		}
+
+		/* an update the application has not finished is not drawn */
+		if (tsyncwait(&now, &timeout))
+			continue;
+
+		/* idle detected or maxlatency exhausted -> draw */
+		timeout = -1;
+		if (blinktimeout && tattrset(ATTR_BLINK)) {
+			timeout = blinktimeout - TIMEDIFF(now, lastblink);
+			if (timeout <= 0) {
+				if (-timeout > blinktimeout) /* start visible */
+					win.mode |= MODE_BLINK;
+				win.mode ^= MODE_BLINK;
+				tsetdirtattr(ATTR_BLINK);
+				lastblink = now;
+				timeout = blinktimeout;
+			}
+		}
+
+		draw();
+		drawing = 0;
+	}
+}
+
+int
+main(int argc, char *argv[])
+{
+	xw.l = xw.t = 0;
+	xw.isfixed = False;
+	xsetcursor(cursorshape);
+
+	ARGBEGIN {
+	case 'a':
+		allowaltscreen = 0;
+		break;
+	case 'c':
+		opt_class = EARGF(usage());
+		break;
+	case 'e':
+		if (argc > 0)
+			--argc, ++argv;
+		goto run;
+	case 'f':
+		opt_font = EARGF(usage());
+		break;
+	case 'g':
+		sscanf(EARGF(usage()), "%ux%u", &cols, &rows);
+		break;
+	case 'i':
+		xw.isfixed = 1;
+		break;
+	case 'o':
+		opt_io = EARGF(usage());
+		break;
+	case 'l':
+		opt_line = EARGF(usage());
+		break;
+	case 'n':
+		opt_name = EARGF(usage());
+		break;
+	case 't':
+	case 'T':
+		opt_title = EARGF(usage());
+		break;
+	case 'w':
+		opt_embed = EARGF(usage());
+		break;
+	case 'v':
+		die("%s " VERSION "\n", argv0);
+		break;
+	default:
+		usage();
+	} ARGEND;
+
+run:
+	if (argc > 0) /* eat all remaining arguments */
+		opt_cmd = argv;
+
+	if (!opt_title)
+		opt_title = (opt_line || !opt_cmd) ? "underterm" : opt_cmd[0];
+
+	setlocale(LC_CTYPE, "");
+	cols = MAX(cols, 1);
+	rows = MAX(rows, 1);
+	tnew(cols, rows);
+	xinit(cols, rows);
+	xsetenv();
+	selinit();
+	run();
+
+	return 0;
+}

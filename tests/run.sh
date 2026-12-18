@@ -1,0 +1,34 @@
+#!/bin/sh
+# Model tests of the terminal core (term.c without a window) and checks of the
+# Wayland picture routines against reference results. Run from the top
+# folder: make check
+set -e
+cd "$(dirname "$0")/.."
+[ -f config.h ] || cp config.def.h config.h
+out=tests/bin
+mkdir -p "$out"
+cc=${CC:-cc}
+flags='-O1 -w -I. -Itests -DVERSION="0" -D_XOPEN_SOURCE=600'
+
+build() { # name, extra flags and libraries
+	name=$1; shift
+	eval "$cc $flags -o $out/$name tests/$name.c $* -lm -lutil"
+}
+
+build model-stream
+build model-history
+build model-draw
+pix="$(pkg-config --cflags --libs pixman-1)"
+build scaler-check "$pix"
+build over-row-check
+
+# random escape-sequence streams: the screen must end the same as it always has
+sum=$("$out/model-stream" 5000 | md5sum | cut -d' ' -f1)
+want=$(cat tests/model-stream.md5)
+[ "$sum" = "$want" ] || { echo "model-stream: $sum, expected $want" >&2; exit 1; }
+echo "model-stream: 5000 streams as recorded"
+"$out/model-history" 600
+"$out/model-draw" 1000
+"$out/scaler-check"
+"$out/over-row-check"
+echo "all checks passed"

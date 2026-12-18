@@ -1,0 +1,8 @@
+*.o
+wlobj/
+xobj/
+wl.c
+config.h
+underterm
+underterm-x11
+tests/bin/

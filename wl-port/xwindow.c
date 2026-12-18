@@ -1,0 +1,85 @@
+/* a buffer the compositor shows the window from */
+typedef struct {
+	struct wl_buffer *buf;
+	uint32_t *data;
+	size_t size;
+	int busy;      /* the compositor has it */
+	pixman_image_t *img; /* the same memory, to draw in */
+	uchar *stale;  /* its pixel rows that are not the latest picture */
+	int nstale;
+} WBuf;
+
+typedef struct {
+	struct wl_display *dpy;
+	Colormap cmap;
+	pixman_image_t *buf; /* the picture being drawn: that of back */
+	GlyphFontSpec *specbuf; /* font spec buffer used for rendering */
+	Draw draw;
+	Visual *vis;
+	int scr;
+	int isfixed; /* is fixed geometry? */
+	int l, t; /* left and top offset */
+	int gm; /* geometry mask */
+
+	struct wl_registry *registry;
+	struct wl_compositor *compositor;
+	struct wl_shm *shm;
+	struct wl_seat *seat;
+	struct xdg_wm_base *wmbase;
+	struct zxdg_decoration_manager_v1 *decomgr;
+	struct wp_viewporter *viewporter;
+	struct wp_fractional_scale_manager_v1 *fracmgr;
+	struct wl_data_device_manager *ddm;
+	struct zwp_primary_selection_device_manager_v1 *psm;
+	struct wp_cursor_shape_manager_v1 *shapemgr;
+
+	struct wl_surface *surface;
+	struct xdg_surface *xsurface;
+	struct xdg_toplevel *toplevel;
+	struct wp_viewport *viewport;
+	struct wl_callback *framecb; /* a frame is with the compositor */
+	struct wl_keyboard *keyboard;
+	struct wl_pointer *pointer;
+	struct wp_cursor_shape_device_v1 *shapedev;
+	struct wl_cursor_theme *cursortheme;
+	struct wl_surface *cursorsurface;
+	struct wl_data_device *dd;
+	struct wl_data_source *clipsrc;   /* we hold the clipboard */
+	struct wl_data_offer *seloffer;   /* someone else's clipboard */
+	struct wl_data_offer *dndoffer;
+	struct zwp_primary_selection_device_v1 *psd;
+	struct zwp_primary_selection_source_v1 *prisrc;
+	struct zwp_primary_selection_offer_v1 *prioffer;
+
+	struct xkb_context *xkb;
+	struct xkb_keymap *keymap;
+	struct xkb_state *xstate;
+	struct xkb_compose_table *ctable;
+	struct xkb_compose_state *cstate;
+	int repfd;              /* the timer of key repeat */
+	int rate, delay;
+	xkb_keycode_t repkey;
+	uint mods;              /* the modifiers held, as X masks */
+	uint btnmask;           /* the buttons held, as X masks */
+	uint32_t serial;        /* of the last key or button */
+	uint32_t ptrserial;
+	int px, py;             /* the pointer, in pixels of the window */
+	int ptrmotion;          /* motion without a button is wanted */
+	double axis, smooth;    /* scrolling not yet turned into wheel steps */
+	int axis120, wheel;
+
+	int scale;              /* pixels to a unit of the compositor, in 120ths */
+	int lw, lh;             /* the size in units of the compositor */
+	int given;              /* ... which the compositor chose */
+	int pw, ph;             /* the size of a configure not yet acknowledged */
+	int configured;
+	int cols, rows;
+	int ttyup;
+	int need;               /* something happened that may need drawing */
+	int wantdraw;           /* a draw was put off until the compositor is ready */
+	WBuf bufs[4];
+	WBuf *front;            /* the buffer the compositor has: the latest picture */
+	WBuf *back;             /* the buffer drawn in */
+	uchar *dmg;             /* pixel rows changed since the last frame */
+	int dmgany;
+} XWindow;
