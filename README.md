@@ -22,6 +22,8 @@ What it does:
 - **Quiet when idle:** nothing is drawn and nothing wakes up while the screen does not change; a spare buffer is given back after two seconds.
 - On Wayland: fractional scaling, Braille and block characters drawn by the terminal itself (no gaps in art), a settings file and a colour file that is read again when it changes, Ctrl shortcuts that work on non-Latin keyboard layouts, primary selection and clipboard.
 
+In process lists (`ps`, `btop`) both programs appear under the short name `undtrm`.
+
 It identifies itself as `TERM=underterm` with its own terminal description (`underterm.info`), and sets `COLORTERM=truecolor` and `TERM_PROGRAM=underterm`.
 
 ## Compared with other terminals

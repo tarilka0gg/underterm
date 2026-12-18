@@ -1554,6 +1554,8 @@ run(void)
 int
 main(int argc, char *argv[])
 {
+	/* the name in process lists: short, so it is not cut off */
+	prctl(PR_SET_NAME, "undtrm");
 	xw.l = xw.t = 0;
 	xw.isfixed = False;
 	xsetcursor(cursorshape);

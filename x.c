@@ -6,6 +6,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/prctl.h>
 #include <sys/select.h>
 #include <time.h>
 #include <unistd.h>
@@ -2818,6 +2819,8 @@ usage(void)
 int
 main(int argc, char *argv[])
 {
+	/* the name in process lists: short, so it is not cut off */
+	prctl(PR_SET_NAME, "undtrm");
 	xw.l = xw.t = 0;
 	xw.isfixed = False;
 	xsetcursor(cursorshape);
