@@ -65,8 +65,8 @@ With [`yt`](https://github.com/tarilka0gg/ytcli) playing 60 fps video in the sam
 For Linux x86_64 there is an archive with both programs on the [releases page](https://github.com/tarilka0gg/underterm/releases/latest):
 
 ```sh
-tar xf underterm-1.0.0-linux-x86_64.tar.xz
-underterm-1.0.0-linux-x86_64/install.sh      # into ~/.local: programs, terminal description, menu entry, icon
+tar xf underterm-1.0.1-linux-x86_64.tar.xz
+underterm-1.0.1-linux-x86_64/install.sh      # into ~/.local: programs, terminal description, menu entry, icon
 ```
 
 It needs glibc 2.38 or newer (Ubuntu 24.04, Debian 13, Fedora 39 and later) and the usual desktop libraries: Wayland, xkbcommon, pixman, fontconfig, freetype and libpng for `underterm`; Xlib, Xft and imlib2 for `underterm-x11`.
