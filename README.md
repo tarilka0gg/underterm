@@ -24,7 +24,7 @@ What it does:
 
 In process lists (`ps`, `btop`) both programs appear under the short name `undtrm`.
 
-It identifies itself as `TERM=underterm` with its own terminal description (`underterm.info`), and sets `COLORTERM=truecolor` and `TERM_PROGRAM=underterm`.
+It identifies itself as `TERM=underterm-256color` (programs that judge colour support by the name look for that ending; `underterm` is the same description) with its own terminal description (`underterm.info`), and sets `COLORTERM=truecolor` and `TERM_PROGRAM=underterm`.
 
 ## Compared with other terminals
 
@@ -135,7 +135,7 @@ precmd() { print -n '\e]133;A\e\\' }
 
 ## Over ssh
 
-A machine you log in to needs the terminal description too, or programs there will not know `TERM=underterm`. Either install it there once:
+A machine you log in to needs the terminal description too, or programs there will not know `TERM=underterm-256color`. Either install it there once:
 
 ```sh
 infocmp -x underterm | ssh host 'tic -x -'
