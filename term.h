@@ -106,7 +106,6 @@ void toggleprinter(const Arg *);
 int tattrset(int);
 int kscroll(int);
 int tpromptjump(int);
-int tscrolled(void);
 int tpagerows(void);
 int tsyncwait(const struct timespec *, double *);
 void tnew(int, int);

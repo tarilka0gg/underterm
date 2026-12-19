@@ -1524,13 +1524,6 @@ kscroll(int n)
 	return 1;
 }
 
-/* Rows of the view that are scrollback. */
-int
-tscrolled(void)
-{
-	return term.scr;
-}
-
 /* Rows in one page of the view. */
 int
 tpagerows(void)
@@ -3523,7 +3516,26 @@ twrite(const char *buf, int buflen, int show_ctrl)
 		if ((charsize = tputascii(buf + n, buflen - n)) > 0)
 			continue;
 #endif
-		if (IS_SET(MODE_UTF8)) {
+		if (term.esc == (ESC_START|ESC_CSI) && !IS_SET(MODE_PRINT)) {
+			/*
+			 * The numbers and separators of a control sequence
+			 * are only kept until its last byte comes: taken here
+			 * in one go, as tputc would one by one. The last byte
+			 * and anything else is tputc's.
+			 */
+			for (charsize = 0; n + charsize < buflen &&
+			     BETWEEN((uchar)buf[n + charsize], 0x20, 0x3f) &&
+			     csiescseq.len < sizeof(csiescseq.buf) - 2; charsize++)
+				csiescseq.buf[csiescseq.len++] = buf[n + charsize];
+			if (charsize > 0)
+				continue;
+		}
+		if (!(buf[n] & 0x80)) {
+			/* one byte in UTF-8 and without it: the bytes of an
+			 * escape sequence, mostly */
+			u = buf[n];
+			charsize = 1;
+		} else if (IS_SET(MODE_UTF8)) {
 			/* process a complete utf8 char */
 			charsize = utf8decode(buf + n, &u, buflen - n);
 			if (charsize == 0)

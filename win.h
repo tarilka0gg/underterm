@@ -26,7 +26,6 @@ enum win_mode {
 void xbell(void);
 void xclipcopy(void);
 void xdrawcursor(int, int, Glyph, int, int, Glyph);
-void xdrawline(Line, int, int, int);
 void xdrawline_back(Line, int, int, int);
 void xflushunder(void);
 void xdrawline_front(Line, int, int, int);

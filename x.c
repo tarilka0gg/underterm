@@ -2408,16 +2408,6 @@ xdrawline_front(Line line, int x1, int y1, int x2)
 	drawpass = 0;
 }
 
-void
-xdrawline(Line line, int x1, int y1, int x2)
-{
-	/* queued pictures of other rows first: they lie under nothing here */
-	gr_flush_rects(xw.buf);
-	xdrawline_back(line, x1, y1, x2);
-	xflushunder();
-	xdrawline_front(line, x1, y1, x2);
-}
-
 /*
  * Rows top to bot of the buffer move up n rows (down for n < 0): what was
  * drawn there is the same text one or more rows away. The rows moved out
