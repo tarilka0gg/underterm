@@ -2510,10 +2510,26 @@ Pixmap gr_load_pixmap(ImagePlacement *placement, int frameidx, int cw, int ch) {
 		(void)buf;
 		(void)buf_pixels;
 		(void)n;
-		pixmap = gr_new_frame_pixmap(NULL, NULL, w, h);
+		/*
+		 * A frame that already is what pixman composites
+		 * (premultiplied, in its byte order) is drawn from where the
+		 * sender put it: no copy at all. The mapping lives as long
+		 * as the frame, which outlives every placement's pixmap (see
+		 * gr_delete_image_keep_id), and nothing writes through a
+		 * pixmap that is drawn from. Such a pixmap is not kept for
+		 * reuse: it has no memory of its own.
+		 */
+		int direct = frame->format == GR_FORMAT_PREMUL &&
+			     ((uintptr_t)frame->shm_pixels & 3) == 0;
+		pixmap = direct ? pixman_image_create_bits_no_clear(
+					  PIXMAN_a8r8g8b8, w, h,
+					  (uint32_t *)frame->shm_pixels, w * 4)
+				: gr_new_frame_pixmap(NULL, NULL, w, h);
 		if (pixmap) {
-			gr_shm_to_argb(frame, pixman_image_get_data(pixmap));
-			placement->recyclable = 1;
+			if (!direct)
+				gr_shm_to_argb(frame,
+					       pixman_image_get_data(pixmap));
+			placement->recyclable = !direct;
 			placement->rgba_order = 0;
 			gr_set_frame_pixmap(placement, frameidx, pixmap);
 			images_ram_size +=
