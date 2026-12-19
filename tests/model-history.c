@@ -49,6 +49,21 @@ int main(int argc, char **argv) {
 	int rounds = argc > 1 ? atoi(argv[1]) : 300, r, i, k, n;
 	static char buf[1 << 16];
 	setlocale(LC_CTYPE, "C.UTF-8"); selinit();
+	/* 0: a row kept in the scrollback comes back cell for cell */
+	for (r = 0; r < 20000; r++) {
+		static Glyph in[600], out[600]; static PRow *p; int len = rnd() % 600, same, cut;
+		Glyph g = { .u = 'a' };
+		for (i = 0; i < len; i++) {
+			if (rnd() % (1 + rnd() % 40) == 0) { g.mode = rnd() & 0xffff; g.fg = rnd(); g.bg = rnd(); g.decor = rnd(); }
+			k = rnd() % 20; g.u = k < 14 ? 32 + rnd() % 95 : k < 16 ? rnd() % 256 : k < 19 ? rnd() % 0x110000 : rnd();
+			in[i] = g;
+		}
+		p = hpack(p, in, len);
+		cut = rnd() % 4 ? len : rnd() % (len + 1);
+		if (hunpack(p, out, cut) != cut || p->len != len) FAIL("pack: length");
+		for (i = 0, same = 1; i < cut; i++) same &= in[i].u == out[i].u && in[i].mode == out[i].mode && in[i].fg == out[i].fg && in[i].bg == out[i].bg && in[i].decor == out[i].decor;
+		if (!same || (len && p->mode0 != in[0].mode)) FAIL("pack: cells differ");
+	}
 	/* 1: rows scrolled off are the scrollback, in order */
 	tnew(80, 24);
 	for (i = 0; i < 500; i++) { n = sprintf(buf, "line %d\r\n", i); feed(buf, n); }

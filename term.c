@@ -2,6 +2,9 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <limits.h>
 #include <pwd.h>
 #include <stdarg.h>
@@ -133,12 +136,25 @@ typedef struct {
 	int alt;
 } Selection;
 
-/* A row of the scrollback: only its cells in use are kept. */
+/* A row of cells of its own length: what treflow works on. */
 typedef struct {
 	int len;      /* cells kept */
 	int cap;      /* cells there is room for */
 	Glyph g[];
 } HRow;
+
+/*
+ * A row of the scrollback as it is kept: only its cells in use, as runs of
+ * cells that look the same. A run is 16 bytes (flags, count, colours) and
+ * then a byte a character, or four where one of them needs it.
+ */
+typedef struct {
+	int len;       /* cells */
+	int nbytes;    /* of d in use */
+	int cap;       /* bytes there is room for */
+	ushort mode0;  /* the flags of its first cell */
+	uchar d[];
+} PRow;
 
 /* Internal representation of the screen */
 typedef struct {
@@ -177,7 +193,7 @@ typedef struct {
 	int icharset; /* selected charset for sequence */
 	int *tabs;
 	Rune lastc;   /* last printed char outside of sequence, 0 if control */
-	HRow **hist;  /* rows scrolled off the top of the main screen: a ring */
+	PRow **hist;  /* rows scrolled off the top of the main screen: a ring */
 	unsigned histgen; /* changes with every change to it */
 	int histi;    /* the newest row's slot */
 	int histn;    /* rows kept */
@@ -1339,18 +1355,97 @@ tscrolldown(int orig, int n)
 	selscroll(orig, n);
 }
 
-/* A screen row's first len cells as a scrollback row, in h's memory when it fits. */
-static HRow *
-hpack(HRow *h, const Glyph *l, int len)
+/* A row's first len cells as a scrollback row, in p's memory when it fits. */
+static PRow *
+hpack(PRow *p, const Glyph *l, int len)
 {
-	if (!h || h->cap < len) {
-		free(h);
-		h = xmalloc(sizeof(HRow) + len * sizeof(Glyph));
-		h->cap = len;
+	static uchar *buf;
+	static int bufcap;
+	const Glyph *g, *b = NULL;
+	uchar *o, *cnt = NULL;
+	ushort v;
+	int i, n = 0, wide = 0, w, need;
+
+	if (bufcap < len * 20 + 16) {
+		bufcap = len * 20 + 16;
+		buf = xrealloc(buf, bufcap);
 	}
-	h->len = len;
-	memcpy(h->g, l, len * sizeof(Glyph));
-	return h;
+	o = buf;
+	for (i = 0; i < len; i++) {
+		g = &l[i];
+		w = g->u > 0xff;
+		if (!b || n == 0x7fff || w != wide || g->mode != b->mode ||
+		    g->fg != b->fg || g->bg != b->bg || g->decor != b->decor) {
+			if (b) {
+				v = n | wide << 15;
+				memcpy(cnt, &v, 2);
+			}
+			b = g;
+			wide = w;
+			n = 0;
+			memcpy(o, &g->mode, 2);
+			cnt = o + 2;
+			memcpy(o + 4, &g->fg, 4);
+			memcpy(o + 8, &g->bg, 4);
+			memcpy(o + 12, &g->decor, 4);
+			o += 16;
+		}
+		if (wide) {
+			memcpy(o, &g->u, 4);
+			o += 4;
+		} else {
+			*o++ = g->u;
+		}
+		n++;
+	}
+	if (b) {
+		v = n | wide << 15;
+		memcpy(cnt, &v, 2);
+	}
+	need = o - buf;
+	/* a slot of the ring is used again and again: its memory is kept
+	 * unless it is too small, or far larger than the row */
+	if (!p || p->cap < need || p->cap > 2 * need + 64) {
+		free(p);
+		p = xmalloc(sizeof(PRow) + need);
+		p->cap = need;
+	}
+	p->len = len;
+	p->nbytes = need;
+	p->mode0 = len ? l[0].mode : 0;
+	memcpy(p->d, buf, need);
+	return p;
+}
+
+/* The first cells of a scrollback row, max of them at most: how many. */
+static int
+hunpack(const PRow *p, Glyph *out, int max)
+{
+	const uchar *s = p->d, *e = s + p->nbytes;
+	Glyph g;
+	ushort v;
+	int x = 0, n, wide, i;
+
+	memset(&g, 0, sizeof(g));
+	while (s < e && x < max) {
+		memcpy(&g.mode, s, 2);
+		memcpy(&v, s + 2, 2);
+		memcpy(&g.fg, s + 4, 4);
+		memcpy(&g.bg, s + 8, 4);
+		memcpy(&g.decor, s + 12, 4);
+		s += 16;
+		n = v & 0x7fff;
+		wide = v >> 15;
+		for (i = 0; i < n && x < max; i++) {
+			if (wide)
+				memcpy(&g.u, s + 4 * i, 4);
+			else
+				g.u = s[i];
+			out[x++] = g;
+		}
+		s += wide ? 4 * n : n;
+	}
+	return x;
 }
 
 /*
@@ -1363,7 +1458,7 @@ hline(int slot)
 {
 	static struct { int slot, col; unsigned gen; Line l; } c[8];
 	static int next;
-	HRow *h = term.hist[slot];
+	PRow *h = term.hist[slot];
 	int i, x;
 
 	for (i = 0; i < 8; i++) {
@@ -1377,9 +1472,7 @@ hline(int slot)
 	c[i].slot = slot;
 	c[i].col = term.col;
 	c[i].gen = term.histgen;
-	x = h ? MIN(h->len, term.col) : 0;
-	if (x)
-		memcpy(c[i].l, h->g, x * sizeof(Glyph));
+	x = h ? hunpack(h, c[i].l, MIN(h->len, term.col)) : 0;
 	for (; x < term.col; x++) {
 		c[i].l[x] = (Glyph){ .u = ' ', .fg = defaultfg, .bg = defaultbg,
 				.decor = DECOR_DEFAULT_COLOR };
@@ -1484,7 +1577,7 @@ tscrollup(int orig, int n)
 int
 tpromptjump(int dir)
 {
-	HRow *h;
+	PRow *h;
 	int s;
 
 	if (IS_SET(MODE_ALTSCREEN))
@@ -1492,7 +1585,7 @@ tpromptjump(int dir)
 	for (s = term.scr + (dir > 0 ? 1 : -1); s > 0 && s <= term.histn;
 			s += dir > 0 ? 1 : -1) {
 		h = term.hist[((term.histi - s + 1) % HISTSIZE + HISTSIZE) % HISTSIZE];
-		if (h && h->len > 0 && (h->g[0].mode & ATTR_PROMPT))
+		if (h && h->len > 0 && (h->mode0 & ATTR_PROMPT))
 			break;
 	}
 	if (s > term.histn)
@@ -3627,13 +3720,21 @@ treflow(Line *scr, int col, int row, TCursor *c)
 		;
 	nsrc = term.histn + used;
 	src = xmalloc(nsrc * sizeof(HRow *));
-	for (k = 0; k < term.histn; k++)
-		src[k] = term.hist[(term.histi - term.histn + 1 + k + 2*HISTSIZE) % HISTSIZE];
+	for (k = 0; k < term.histn; k++) {
+		/* the rows of the scrollback are taken out of it, as cells */
+		i = (term.histi - term.histn + 1 + k + 2*HISTSIZE) % HISTSIZE;
+		src[k] = hnew(term.hist[i]->len);
+		src[k]->len = hunpack(term.hist[i], src[k]->g, term.hist[i]->len);
+		free(term.hist[i]);
+		term.hist[i] = NULL;
+	}
 	for (i = 0; i < used; i++) {
 		len = rowlen(scr[i], ocol);
 		if (i == cy)
 			len = MAX(len, cx+1);
-		src[k+i] = hpack(NULL, scr[i], len);
+		src[k+i] = hnew(len);
+		src[k+i]->len = len;
+		memcpy(src[k+i]->g, scr[i], len * sizeof(Glyph));
 	}
 	for (i = 0; i < orow; i++)
 		free(scr[i]);
@@ -3745,16 +3846,11 @@ treflow(Line *scr, int col, int row, TCursor *c)
 	nh = MIN(top, HISTSIZE);
 	for (k = 0; k < top - nh; k++)
 		free(dst[k]);
-	memset(term.hist, 0, HISTSIZE * sizeof(HRow *));
+	memset(term.hist, 0, HISTSIZE * sizeof(PRow *));
 	for (k = 0; k < nh; k++) {
-		/* made with room for a whole row: kept at its own length */
 		h = dst[top - nh + k];
-		if (h->cap > h->len) {
-			term.hist[k] = hpack(NULL, h->g, h->len);
-			free(h);
-		} else {
-			term.hist[k] = h;
-		}
+		term.hist[k] = hpack(NULL, h->g, h->len);
+		free(h);
 	}
 	term.histn = nh;
 	term.histi = nh ? nh-1 : 0;
@@ -3776,6 +3872,11 @@ treflow(Line *scr, int col, int row, TCursor *c)
 	c->state &= ~CURSOR_WRAPNEXT;
 	if (pending)
 		c->state |= CURSOR_WRAPNEXT;
+#ifdef __GLIBC__
+	/* the rows were all laid out as cells for a moment: given back */
+	if (nh > 1000)
+		malloc_trim(0);
+#endif
 	return scr;
 }
 
@@ -3797,8 +3898,8 @@ tresize(int col, int row)
 		return;
 	}
 	if (!term.hist) {
-		term.hist = xmalloc(HISTSIZE * sizeof(HRow *));
-		memset(term.hist, 0, HISTSIZE * sizeof(HRow *));
+		term.hist = xmalloc(HISTSIZE * sizeof(PRow *));
+		memset(term.hist, 0, HISTSIZE * sizeof(PRow *));
 	}
 	if (term.row > 0)
 		selclear();
