@@ -150,6 +150,8 @@ typedef struct {
 	Line *alt;    /* alternate screen */
 	Line *under;  /* image cells under the text (z < 0) */
 	Line *altunder; /* the same for the alternate screen */
+	int underany;    /* a cell of under may hold something (0: all are empty) */
+	int altunderany; /* the same for altunder */
 	int *dirty;   /* rows to draw: 1 if they differ from what is shown,
 	                 2 and up whatever they hold */
 	Line *shown;  /* the cells each row of the window was last drawn from */
@@ -160,6 +162,9 @@ typedef struct {
 	                 been written since it was cleared to the default
 	                 background (a bound: fewer may be in use) */
 	int *altused; /* the same for the alternate screen */
+	char *tailok;    /* per row: every cell from used[y] on is the default
+	                    blank (a space, no attribute, the default colours) */
+	char *alttailok; /* the same for the alternate screen */
 	TCursor c;    /* cursor */
 	int ocx;      /* old cursor col */
 	int ocy;      /* old cursor row */
@@ -1274,9 +1279,15 @@ tswapscreen(void)
 	tmp = term.under;
 	term.under = term.altunder;
 	term.altunder = tmp;
+	int any = term.underany;
+	term.underany = term.altunderany;
+	term.altunderany = any;
 	int *u = term.used;
 	term.used = term.altused;
 	term.altused = u;
+	char *ok = term.tailok;
+	term.tailok = term.alttailok;
+	term.alttailok = ok;
 	term.mode ^= MODE_ALTSCREEN;
 	tfulldirt();
 }
@@ -1307,7 +1318,8 @@ tscrolldown(int orig, int n)
 		pend.n -= n;
 	}
 
-	for (i = term.bot-n+1; i <= term.bot; i++)
+	/* nearly always there is nothing under the text to clear away */
+	for (i = term.bot-n+1; term.underany && i <= term.bot; i++)
 		memset(term.under[i], 0, term.col * sizeof(Glyph));
 	for (i = term.bot; i >= orig+n; i--) {
 		temp = term.line[i];
@@ -1316,6 +1328,9 @@ tscrolldown(int orig, int n)
 		u = term.used[i];
 		term.used[i] = term.used[i-n];
 		term.used[i-n] = u;
+		u = term.tailok[i];
+		term.tailok[i] = term.tailok[i-n];
+		term.tailok[i-n] = u;
 		temp = term.under[i];
 		term.under[i] = term.under[i-n];
 		term.under[i-n] = temp;
@@ -1415,7 +1430,7 @@ tscrollup(int orig, int n)
 		tsoftdirt(orig+n, term.bot);
 	}
 
-	for (i = orig; i < orig+n; i++)
+	for (i = orig; term.underany && i < orig+n; i++)
 		memset(term.under[i], 0, term.col * sizeof(Glyph));
 	/*
 	 * The rows move up by n and the n cleared ones go to the bottom.
@@ -1431,6 +1446,9 @@ tscrollup(int orig, int n)
 		u = term.used[orig];
 		memmove(term.used + orig, term.used + orig + 1, cnt * sizeof(*term.used));
 		term.used[term.bot] = u;
+		u = term.tailok[orig];
+		memmove(term.tailok + orig, term.tailok + orig + 1, cnt);
+		term.tailok[term.bot] = u;
 		temp = term.under[orig];
 		memmove(term.under + orig, term.under + orig + 1, cnt * sizeof(Line));
 		term.under[term.bot] = temp;
@@ -1442,6 +1460,9 @@ tscrollup(int orig, int n)
 			u = term.used[i];
 			term.used[i] = term.used[i+n];
 			term.used[i+n] = u;
+			u = term.tailok[i];
+			term.tailok[i] = term.tailok[i+n];
+			term.tailok[i+n] = u;
 			temp = term.under[i];
 			term.under[i] = term.under[i+n];
 			term.under[i+n] = temp;
@@ -1699,7 +1720,7 @@ tsetchar(Rune u, const Glyph *attr, int x, int y)
 void
 tclearregion(int x1, int y1, int x2, int y2)
 {
-	int x, y, temp, keep;
+	int x, y, temp, keep, plain, was, end;
 	Glyph *gp, blank;
 
 	if (x1 > x2)
@@ -1719,8 +1740,12 @@ tclearregion(int x1, int y1, int x2, int y2)
 	blank.bg = term.c.attr.bg;
 	blank.decor = term.c.attr.decor;
 
+	plain = blank.fg == defaultfg && blank.bg == defaultbg &&
+			blank.decor == DECOR_DEFAULT_COLOR;
+
 	for (y = y1; y <= y2; y++) {
 		term.dirty[y] |= 1;
+		was = term.used[y];
 		if (term.c.attr.bg != defaultbg)
 			USED(y, x2 + 1);
 		else if (x2 + 1 >= term.used[y])
@@ -1735,18 +1760,46 @@ tclearregion(int x1, int y1, int x2, int y2)
 				}
 			}
 		}
-		/* one cell, then what is filled copied on, twice as much
-		 * each time */
 		gp = term.line[y] + x1;
 		/* the shell clears the row of its prompt as it draws it:
 		 * the mark of the prompt stays */
 		keep = x1 == 0 && y == term.c.y ? gp[0].mode & ATTR_PROMPT : 0;
-		gp[0] = blank;
-		for (x = 1; x < x2 - x1 + 1; x += temp) {
-			temp = MIN(x, x2 - x1 + 1 - x);
-			memcpy(gp + x, gp, temp * sizeof(Glyph));
+		/*
+		 * The cells past the ones in use are the default blank
+		 * already when the row says so: a row that scrolls off with
+		 * a few words in it is cleared as far as the words went, not
+		 * across the screen. Otherwise all the cells asked for are
+		 * written, and the row's word on its tail is set anew.
+		 */
+		end = x2;
+		if (plain && term.tailok[y]) {
+			end = MIN(x2, was - 1);
+		} else if (plain) {
+			term.tailok[y] = x2 == term.col - 1 && x1 <= term.used[y];
+		} else if (x2 >= term.used[y]) {
+			term.tailok[y] = 0;
 		}
-		gp[0].mode |= keep;
+		if (end >= x1) {
+			/* one cell, then what is filled copied on, twice as
+			 * much each time */
+			gp[0] = blank;
+			for (x = 1; x < end - x1 + 1; x += temp) {
+				temp = MIN(x, end - x1 + 1 - x);
+				memcpy(gp + x, gp, temp * sizeof(Glyph));
+			}
+			gp[0].mode |= keep;
+		}
+#ifdef TAILCHECK
+		if (term.tailok[y]) {
+			for (x = term.used[y]; x < term.col; x++) {
+				Glyph *c = &term.line[y][x];
+				if (c->u != ' ' || (c->mode & ~keep) || c->fg != defaultfg ||
+				    c->bg != defaultbg || c->decor != DECOR_DEFAULT_COLOR)
+					die("tail of row %d not blank at %d (used %d): u %x mode %x\n",
+							y, x, term.used[y], c->u, c->mode);
+			}
+		}
+#endif
 	}
 }
 
@@ -1939,6 +1992,7 @@ void tcreateunderplaceholder(uint32_t image_id, uint32_t placement_id,
 			tsetimgdiacriticcount(&g, 3);
 			tsetisclassicplaceholder(&g, 1);
 			term.under[y][x] = g;
+			term.underany = 1;
 		}
 	}
 	last.image_id = image_id;
@@ -3751,6 +3805,7 @@ tresize(int col, int row)
 		memset(term.under[i], 0, col * sizeof(Glyph));
 		memset(term.altunder[i], 0, col * sizeof(Glyph));
 	}
+	term.underany = term.altunderany = 0;
 	noimages = xrealloc(noimages, col * sizeof(Glyph));
 	memset(noimages, 0, col * sizeof(Glyph));
 
@@ -3805,8 +3860,12 @@ tresize(int col, int row)
 	softbot = -1;
 	term.used = xrealloc(term.used, row * sizeof(int));
 	term.altused = xrealloc(term.altused, row * sizeof(int));
-	for (i = 0; i < row; i++)
+	term.tailok = xrealloc(term.tailok, row);
+	term.alttailok = xrealloc(term.alttailok, row);
+	for (i = 0; i < row; i++) {
 		term.used[i] = term.altused[i] = col;
+		term.tailok[i] = term.alttailok[i] = 0;
+	}
 	term.tabs = xrealloc(term.tabs, col * sizeof(*term.tabs));
 	if (col > term.col) {
 		bp = term.tabs + term.col;
