@@ -106,6 +106,55 @@ loadusercolors(void)
 
 static void wsync(int, int);
 
+/*
+ * A background under a picture is not painted and then painted over: it is
+ * put off (wdeferrect), and the picture drawn there at its own size takes
+ * it as the colour to blend with (grwl_pending). What no picture took is
+ * painted when anything else is about to draw in those rows (wsync), or
+ * when the pictures are done (wmaterial). One span to a pixel row.
+ */
+static int *pendx1, *pendx2;
+static uint32_t *pendc;
+static int pendany, pendkeep;
+
+static void
+wmaterial(int y0, int y1)
+{
+	uint32_t *bits, *p, c;
+	int y, x, n = 0;
+
+	if (!pendany)
+		return;
+	y0 = MAX(y0, 0);
+	y1 = MIN(y1, win.h);
+	bits = pixman_image_get_data(xw.buf);
+	for (y = y0; y < y1; y++) {
+		if (pendx2[y] <= pendx1[y])
+			continue;
+		p = bits + (size_t)y * win.w;
+		c = pendc[y];
+		for (x = pendx1[y]; x < pendx2[y]; x++)
+			p[x] = c;
+		pendx2[y] = 0;
+	}
+	for (y = 0; y < win.h && !n; y++)
+		n = pendx2[y] > pendx1[y];
+	pendany = n;
+}
+
+/* The span put off in pixel row y, which the caller now paints all of. */
+int
+grwl_pending(int y, int *x1, int *x2, uint32_t *c)
+{
+	if (!pendany || y < 0 || y >= win.h || pendx2[y] <= pendx1[y])
+		return 0;
+	*x1 = pendx1[y];
+	*x2 = pendx2[y];
+	*c = pendc[y];
+	pendx2[y] = 0;
+	return 1;
+}
+
 static FT_Library ftlib;
 static pixman_box32_t clipbox;
 static int clipped;
@@ -227,6 +276,30 @@ XftDrawRect(XftDraw *d, const XftColor *c, int x, int y, unsigned int w,
 	wsync(y1, y2);
 	pixman_fill(pixman_image_get_data(xw.buf), win.w, 32, x1, y1,
 			x2 - x1, y2 - y1, c->pixel | 0xff000000);
+	wdamage(y1, y2);
+}
+
+/* XftDrawRect, put off: see wmaterial. */
+static void
+wdeferrect(const XftColor *c, int x, int y, unsigned int w, unsigned int h)
+{
+	int x1 = MAX(x, 0), y1 = MAX(y, 0), yy;
+	int x2 = MIN(x + (int)w, win.w), y2 = MIN(y + (int)h, win.h);
+
+	if (clipped || !pendx1) {
+		XftDrawRect(NULL, c, x, y, w, h);
+		return;
+	}
+	if (x1 >= x2 || y1 >= y2)
+		return;
+	/* brings the rows up to date, and paints what was put off there */
+	wsync(y1, y2);
+	for (yy = y1; yy < y2; yy++) {
+		pendx1[yy] = x1;
+		pendx2[yy] = x2;
+		pendc[yy] = c->pixel | 0xff000000;
+	}
+	pendany = 1;
 	wdamage(y1, y2);
 }
 

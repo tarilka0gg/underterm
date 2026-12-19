@@ -361,6 +361,8 @@ wsync(int y0, int y1)
 	WBuf *b = xw.back, *f = xw.front;
 	int y, s;
 
+	if (pendany && !pendkeep)
+		wmaterial(y0, y1);
 	if (!b || !b->nstale)
 		return;
 	y0 = MAX(y0, 0);
@@ -387,6 +389,15 @@ grwl_touch(int y0, int y1)
 		return;
 	wsync(y0, y1);
 	wdamage(y0, y1);
+}
+
+/* The same for a picture that takes what was put off there (grwl_pending). */
+void
+grwl_touch_keep(int y0, int y1)
+{
+	pendkeep = 1;
+	grwl_touch(y0, y1);
+	pendkeep = 0;
 }
 
 /* Pixel rows y0 to y1 of back are about to be drawn all over. */
@@ -523,6 +534,12 @@ xresize(int col, int row)
 	xw.buf = xw.back->img;
 	xw.dmg = xrealloc(xw.dmg, win.h);
 	memset(xw.dmg, 0, win.h);
+	pendx1 = xrealloc(pendx1, win.h * sizeof(*pendx1));
+	pendx2 = xrealloc(pendx2, win.h * sizeof(*pendx2));
+	pendc = xrealloc(pendc, win.h * sizeof(*pendc));
+	memset(pendx2, 0, win.h * sizeof(*pendx2));
+	memset(pendx1, 0, win.h * sizeof(*pendx1));
+	pendany = 0;
 	clipped = 0;
 	xclear(0, 0, win.w, win.h);
 	wdamage(0, win.h);
@@ -666,6 +683,7 @@ xfinishdraw(void)
 	WBuf *b = xw.back, *o;
 	int y, y0;
 
+	wmaterial(0, win.h);
 	if (!xw.dmgany || !xw.configured || b->busy)
 		return;
 	/* all of it is shown: what was not drawn is brought up to date */

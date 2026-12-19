@@ -1836,6 +1836,13 @@ xdrawglyphfontspecs(const XftGlyphFontSpec *specs, Glyph base, int len, int x, i
 		xclear(winx, winy + win.ch, winx + width, win.h);
 
 	/* Clean up the region we want to draw to. */
+#ifdef WAYLAND
+	if (drawpass == 1) {
+		/* a picture comes over it: see wmaterial */
+		wdeferrect(bg, winx, winy, width, win.ch);
+		return;
+	}
+#endif
 	XftDrawRect(xw.draw, bg, winx, winy, width, win.ch);
 	if (drawpass == 1)
 		return;
@@ -2393,6 +2400,9 @@ void
 xflushunder(void)
 {
 	gr_flush_rects(xw.buf);
+#ifdef WAYLAND
+	wmaterial(0, win.h);
+#endif
 }
 
 /* The second pass of a row: the text over its pictures, if it has them. */

@@ -227,6 +227,8 @@ imlib_create_cropped_scaled_image(int sx, int sy, int sw, int sh, int dw, int dh
  * picture is not always drawn in rows the text has just been drawn in.
  */
 void grwl_touch(int y0, int y1);
+void grwl_touch_keep(int y0, int y1);
+int grwl_pending(int y, int *x1, int *x2, uint32_t *c);
 
 /* b over a by f of 256, the four channels of a pixel at once */
 static inline uint32_t
@@ -295,6 +297,103 @@ grwl_over_row(uint32_t *o, const uint32_t *s, int n, uint32_t solid)
 #endif
 	for (; x < n; x++)
 		grwl_put(o + x, s[x] | solid);
+}
+
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#define GRWL_AVX2 1
+/* grwl_over_row_const, eight pixels at a time, where the processor can */
+__attribute__((target("avx2")))
+static int
+grwl_over_row_const_avx2(uint32_t *o, const uint32_t *s, int n, uint32_t c)
+{
+	const __m256i zero = _mm256_setzero_si256();
+	const __m256i full = _mm256_set1_epi32(255), top = _mm256_set1_epi32((int)0xff000000);
+	const __m256i c256 = _mm256_set1_epi32(256);
+	const __m256i d = _mm256_set1_epi32((int)c);
+	const __m256i dlo = _mm256_unpacklo_epi8(d, zero), dhi = _mm256_unpackhi_epi8(d, zero);
+	__m256i p, k, lo, hi, r, none, av;
+	int x = 0;
+
+	for (; x + 8 <= n; x += 8) {
+		p = _mm256_loadu_si256((const __m256i *)(s + x));
+		av = _mm256_srli_epi32(p, 24);
+		if (_mm256_movemask_epi8(_mm256_cmpeq_epi32(av, full)) == -1) {
+			_mm256_storeu_si256((__m256i *)(o + x), p);
+			continue;
+		}
+		none = _mm256_cmpeq_epi32(av, zero);
+		if (_mm256_movemask_epi8(none) == -1) {
+			_mm256_storeu_si256((__m256i *)(o + x), d);
+			continue;
+		}
+		k = _mm256_sub_epi32(c256, _mm256_add_epi32(av, _mm256_srli_epi32(av, 7)));
+		k = _mm256_or_si256(k, _mm256_slli_epi32(k, 16));
+		lo = _mm256_srli_epi16(_mm256_mullo_epi16(dlo, _mm256_unpacklo_epi32(k, k)), 8);
+		hi = _mm256_srli_epi16(_mm256_mullo_epi16(dhi, _mm256_unpackhi_epi32(k, k)), 8);
+		r = _mm256_or_si256(_mm256_add_epi8(_mm256_packus_epi16(lo, hi), p), top);
+		r = _mm256_blendv_epi8(r, d, none);
+		_mm256_storeu_si256((__m256i *)(o + x), r);
+	}
+	return x;
+}
+#endif
+
+/* The same over one colour c (opaque) that the window does not hold yet:
+ * what painting c and then grwl_over_row would leave. */
+static void
+grwl_over_row_const(uint32_t *o, const uint32_t *s, int n, uint32_t solid,
+		uint32_t c)
+{
+	int x = 0;
+	uint32_t px, a;
+#ifdef GRWL_AVX2
+	static int avx2 = -1;
+
+	if (avx2 < 0)
+		avx2 = __builtin_cpu_supports("avx2") != 0;
+	if (avx2 && !solid)
+		x = grwl_over_row_const_avx2(o, s, n, c);
+#endif
+#ifdef __SSE2__
+	const __m128i zero = _mm_setzero_si128();
+	const __m128i full = _mm_set1_epi32(255), top = _mm_set1_epi32((int)0xff000000);
+	const __m128i c256 = _mm_set1_epi32(256);
+	const __m128i d = _mm_set1_epi32((int)c);
+	const __m128i dlo = _mm_unpacklo_epi8(d, zero), dhi = _mm_unpackhi_epi8(d, zero);
+	__m128i p, k, lo, hi, r, none, av;
+
+	for (; x + 4 <= n; x += 4) {
+		p = _mm_loadu_si128((const __m128i *)(s + x));
+		if (solid) {
+			_mm_storeu_si128((__m128i *)(o + x), _mm_or_si128(p, top));
+			continue;
+		}
+		av = _mm_srli_epi32(p, 24);
+		if (_mm_movemask_epi8(_mm_cmpeq_epi32(av, full)) == 0xffff) {
+			_mm_storeu_si128((__m128i *)(o + x), p);
+			continue;
+		}
+		none = _mm_cmpeq_epi32(av, zero);
+		if (_mm_movemask_epi8(none) == 0xffff) {
+			_mm_storeu_si128((__m128i *)(o + x), d);
+			continue;
+		}
+		k = _mm_sub_epi32(c256, _mm_add_epi32(av, _mm_srli_epi32(av, 7)));
+		k = _mm_or_si128(k, _mm_slli_epi32(k, 16));
+		lo = _mm_srli_epi16(_mm_mullo_epi16(dlo, _mm_unpacklo_epi32(k, k)), 8);
+		hi = _mm_srli_epi16(_mm_mullo_epi16(dhi, _mm_unpackhi_epi32(k, k)), 8);
+		r = _mm_or_si128(_mm_add_epi8(_mm_packus_epi16(lo, hi), p), top);
+		r = _mm_or_si128(_mm_and_si128(none, d), _mm_andnot_si128(none, r));
+		_mm_storeu_si128((__m128i *)(o + x), r);
+	}
+#endif
+	for (; x < n; x++) {
+		px = s[x] | solid;
+		a = px >> 24;
+		o[x] = a == 255 ? px : !a ? c
+			: 0xff000000 | (px + grwl_lerp(c, 0, a + (a >> 7)));
+	}
 }
 
 /*
@@ -439,11 +538,30 @@ grwl_scale(pixman_image_t *dst, pixman_image_t *pix, int pw, int ph, double xs,
 		/* its own size: rows as they are, the edge pixel repeated past
 		 * the pixmap's end */
 		int inside = sx < pw ? (sw < pw - sx ? sw : pw - sx) : 0;
+		int p1, p2;
+		uint32_t pc;
 
 		for (y = 0; y < sh; y++) {
 			y0 = sy + y < ph ? sy + y : ph - 1;
 			r0 = src + (size_t)y0 * sstride;
 			o = out + (size_t)(wy + y) * ostride + wx;
+			if (grwl_pending(wy + y, &p1, &p2, &pc)) {
+				/* its background was put off: painted here, once */
+				if (p1 <= wx && wx + sw <= p2) {
+					for (x = p1 - wx; x < 0; x++)
+						o[x] = pc;
+					grwl_over_row_const(o, r0 + sx, inside, solid, pc);
+					for (x = inside; x < sw; x++) {
+						o[x] = pc;
+						grwl_put(o + x, r0[pw - 1] | solid);
+					}
+					for (x = sw; x < p2 - wx; x++)
+						o[x] = pc;
+					continue;
+				}
+				for (x = p1 - wx; x < p2 - wx; x++)
+					o[x] = pc;
+			}
 			grwl_over_row(o, r0 + sx, inside, solid);
 			for (x = inside; x < sw; x++)
 				grwl_put(o + x, r0[pw - 1] | solid);
@@ -549,7 +667,10 @@ grwl_draw(pixman_image_t *dst, pixman_image_t *pix, int pw, int ph, int dw,
 		sw = dw - sx;
 	if (sh > dh - sy)
 		sh = dh - sy;
-	if (sw > 0 && sh > 0)
+	/* at its own size it takes the backgrounds put off under it */
+	if (sw > 0 && sh > 0 && !reverse && xs == 1 && ys == 1)
+		grwl_touch_keep(wy, wy + sh);
+	else if (sw > 0 && sh > 0)
 		grwl_touch(wy, wy + sh);
 	if (sw > 0 && sh > 0 && !reverse)
 		grwl_scale(dst, pix, pw, ph, xs, ys, sx, sy, wx, wy, sw, sh);
