@@ -62,8 +62,8 @@ pastestr(const char *s)
 }
 
 /* All that the owner of a selection writes to the pipe. */
-static void
-pastefd(int fd)
+static char *
+readfd(int fd, size_t *lenp)
 {
 	char *data = NULL;
 	size_t len = 0, cap = 0;
@@ -86,28 +86,53 @@ pastefd(int fd)
 		len += n;
 	}
 	close(fd);
+	*lenp = len;
+	return data;
+}
+
+static void
+pastefd(int fd)
+{
+	size_t len;
+	char *data = readfd(fd, &len);
+
 	paste(data, len);
 	free(data);
 }
 
-/* The best kind of text an offer has: an index into textmimes plus one. */
+/* The best kind of text an offer has: an index into textmimes plus one,
+ * and OFFERURIS when it also carries a file list (drag and drop). */
+#define OFFERURIS 0x100
+
 static void
 offerrank(void *proxy, const char *mime)
 {
 	intptr_t i, have = (intptr_t)wl_proxy_get_user_data(proxy);
+	intptr_t rank = have & 0xff;
 
+	if (!strcmp(mime, "text/uri-list"))
+		wl_proxy_set_user_data(proxy, (void *)(have | OFFERURIS));
 	for (i = 0; i < LEN(textmimes); i++) {
-		if (!strcmp(mime, textmimes[i]) && (!have || i + 1 < have))
-			wl_proxy_set_user_data(proxy, (void *)(i + 1));
+		if (!strcmp(mime, textmimes[i]) && (!rank || i + 1 < rank))
+			wl_proxy_set_user_data(proxy, (void *)((have & OFFERURIS) | (i + 1)));
 	}
 }
 
 static const char *
 offermime(void *proxy)
 {
-	intptr_t have = proxy ? (intptr_t)wl_proxy_get_user_data(proxy) : 0;
+	intptr_t have = proxy ? (intptr_t)wl_proxy_get_user_data(proxy) & 0xff : 0;
 
 	return have ? textmimes[have - 1] : NULL;
+}
+
+/* What a drop is taken as: files first, then text. */
+static const char *
+dropmime(struct wl_data_offer *o)
+{
+	if (o && ((intptr_t)wl_proxy_get_user_data((struct wl_proxy *)o) & OFFERURIS))
+		return "text/uri-list";
+	return offermime(o);
 }
 
 static void
@@ -143,7 +168,15 @@ ddenter(void *data, struct wl_data_device *dd, uint32_t serial,
 		struct wl_surface *s, wl_fixed_t x, wl_fixed_t y,
 		struct wl_data_offer *o)
 {
+	if (xw.dndoffer && xw.dndoffer != o)
+		wl_data_offer_destroy(xw.dndoffer);
 	xw.dndoffer = o;
+	if (!o)
+		return;
+	wl_data_offer_accept(o, serial, dropmime(o));
+	if (wl_data_offer_get_version(o) >= 3)
+		wl_data_offer_set_actions(o, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY,
+		                          WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
 }
 
 static void
@@ -163,6 +196,23 @@ ddmotion(void *data, struct wl_data_device *dd, uint32_t time, wl_fixed_t x,
 static void
 dddrop(void *data, struct wl_data_device *dd)
 {
+	struct wl_data_offer *o = xw.dndoffer;
+	const char *mime = dropmime(o);
+	int fds[2];
+	size_t len;
+	char *got;
+
+	if (!o || !mime || pipe2(fds, O_CLOEXEC) < 0)
+		return;
+	wl_data_offer_receive(o, mime, fds[1]);
+	close(fds[1]);
+	got = readfd(fds[0], &len);
+	dropped(got, len, !strcmp(mime, "text/uri-list"));
+	free(got);
+	if (wl_data_offer_get_version(o) >= 3)
+		wl_data_offer_finish(o);
+	wl_data_offer_destroy(o);
+	xw.dndoffer = NULL;
 }
 
 static void

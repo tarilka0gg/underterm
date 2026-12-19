@@ -1,4 +1,5 @@
 /* See LICENSE for license details. */
+#include <ctype.h>
 #include <errno.h>
 #include <math.h>
 #include <limits.h>
@@ -111,6 +112,13 @@ typedef struct {
 	Drawable buf;
 	GlyphFontSpec *specbuf; /* font spec buffer used for rendering */
 	Atom xembed, wmdeletewin, netwmname, netwmiconname, netwmpid;
+	/* drag and drop (XDND): the source, its version, what we take */
+	Atom xdndaware, xdndenter, xdndposition, xdndstatus, xdndleave;
+	Atom xdnddrop, xdndfinished, xdndselection, xdndcopy, xdndtypelist;
+	Atom xdnduris, xdndtext;
+	Window xdndsrc;
+	int xdndver;
+	Atom xdndtype;
 	struct {
 		XIM xim;
 		XIC xic;
@@ -220,6 +228,8 @@ static void bpress(XEvent *);
 static void bmotion(XEvent *);
 static void propnotify(XEvent *);
 static void selnotify(XEvent *);
+static void xdndmessage(XClientMessageEvent *);
+static void xdndreceive(Atom);
 static void selclear_(XEvent *);
 static void selrequest(XEvent *);
 static void setsel(char *, Time);
@@ -678,6 +688,106 @@ bpress(XEvent *e)
 	}
 }
 
+/* A dropped file list (text/uri-list) as shell words: a file:// address
+ * becomes its path, quoted where the shell would split or expand it.
+ * out has room for 6 * len + 8 bytes. */
+static size_t
+droppaths(const char *in, size_t len, char *out)
+{
+	const char *p = in, *end = in + len, *nl, *a, *b;
+	char *w, *dec = xmalloc(len + 1);
+	size_t n = 0, m, k;
+	int quote;
+
+	for (; p < end; p = nl + 1) {
+		if (!(nl = memchr(p, '\n', end - p)))
+			nl = end;
+		a = p, b = nl;
+		while (b > a && (b[-1] == '\r' || b[-1] == ' '))
+			b--;
+		if (a == b || *a == '#')
+			continue;
+		if (b - a > 7 && !strncmp(a, "file://", 7)) {
+			a += 7;
+			while (a < b && *a != '/')	/* the host, if any */
+				a++;
+			/* with %XX decoded */
+			w = dec;
+			for (m = 0; a < b; a++) {
+				int c = 0;
+
+				if (*a == '%' && b - a > 2 && isxdigit((uchar)a[1]) &&
+				    isxdigit((uchar)a[2])) {
+					char hex[3] = { a[1], a[2], 0 };
+					c = strtol(hex, NULL, 16);
+				}
+				if (c) {	/* %00 is kept as it is */
+					w[m++] = c;
+					a += 2;
+				} else {
+					w[m++] = *a;
+				}
+			}
+		} else {
+			w = (char *)a, m = b - a;
+		}
+		if (!m)
+			continue;
+		quote = 0;
+		for (k = 0; k < m; k++)
+			if (!w[k] || !strchr("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+			                     "0123456789/._-+,:@%=", w[k]))
+				quote = 1;
+		if (n)
+			out[n++] = ' ';
+		if (quote)
+			out[n++] = '\'';
+		for (k = 0; k < m; k++) {
+			if (w[k] == '\'') {
+				memcpy(out + n, "'\\''", 4);
+				n += 4;
+			} else {
+				out[n++] = w[k];
+			}
+		}
+		if (quote)
+			out[n++] = '\'';
+	}
+	if (n)
+		out[n++] = ' ';
+	free(dec);
+	return n;
+}
+
+/* What was dropped on the window goes to the program as a paste: files as
+ * their paths, text as it is. */
+static void
+dropped(const char *data, size_t len, int uris)
+{
+	char *buf, *r;
+	size_t n;
+
+	if (!len)
+		return;
+	buf = xmalloc(6 * len + 8);
+	if (uris) {
+		n = droppaths(data, len, buf);
+	} else {
+		memcpy(buf, data, len);
+		n = len;
+		for (r = buf; (r = memchr(r, '\n', buf + n - r)); )
+			*r++ = '\r';
+	}
+	if (n) {
+		if (IS_SET(MODE_BRCKTPASTE))
+			ttywrite("\033[200~", 6, 0);
+		ttywrite(buf, n, 1);
+		if (IS_SET(MODE_BRCKTPASTE))
+			ttywrite("\033[201~", 6, 0);
+	}
+	free(buf);
+}
+
 void
 propnotify(XEvent *e)
 {
@@ -692,6 +802,102 @@ propnotify(XEvent *e)
 	}
 }
 
+/* ---- drag and drop, XDND ---- */
+
+static void
+xdndsend(Atom type, long l1, long l2, long l4)
+{
+	XEvent ev = { .xclient = {
+		.type = ClientMessage, .display = xw.dpy, .window = xw.xdndsrc,
+		.message_type = type, .format = 32,
+		.data.l = { xw.win, l1, l2, 0, l4 },
+	} };
+
+	XSendEvent(xw.dpy, xw.xdndsrc, False, NoEventMask, &ev);
+	XFlush(xw.dpy);
+}
+
+/* The best of the offered types: files, then text. */
+static void
+xdndpick(Atom t)
+{
+	if (t == xw.xdnduris)
+		xw.xdndtype = t;
+	else if (xw.xdndtype != xw.xdnduris &&
+	         (t == xsel.xtarget || t == xw.xdndtext ||
+	          (t == XA_STRING && xw.xdndtype == None)))
+		xw.xdndtype = t;
+}
+
+void
+xdndmessage(XClientMessageEvent *m)
+{
+	Atom type, *list;
+	int format;
+	ulong n, rem, i;
+
+	if (m->message_type == xw.xdndenter) {
+		xw.xdndsrc = m->data.l[0];
+		xw.xdndver = (ulong)m->data.l[1] >> 24;
+		xw.xdndtype = None;
+		if (m->data.l[1] & 1) {
+			if (XGetWindowProperty(xw.dpy, xw.xdndsrc, xw.xdndtypelist,
+			                       0, 64, False, XA_ATOM, &type, &format,
+			                       &n, &rem, (uchar **)&list) == Success) {
+				if (type == XA_ATOM && format == 32)
+					for (i = 0; i < n; i++)
+						xdndpick(list[i]);
+				XFree(list);
+			}
+		} else {
+			for (i = 2; i < 5; i++)
+				xdndpick(m->data.l[i]);
+		}
+	} else if (m->message_type == xw.xdndposition) {
+		if (m->data.l[0] != xw.xdndsrc)
+			return;
+		xdndsend(xw.xdndstatus, xw.xdndtype != None, 0,
+		         xw.xdndtype != None ? xw.xdndcopy : None);
+	} else if (m->message_type == xw.xdndleave) {
+		xw.xdndsrc = None;
+		xw.xdndtype = None;
+	} else if (m->message_type == xw.xdnddrop) {
+		if (m->data.l[0] != xw.xdndsrc)
+			return;
+		if (xw.xdndtype == None) {
+			xdndsend(xw.xdndfinished, 0, None, 0);
+			return;
+		}
+		XConvertSelection(xw.dpy, xw.xdndselection, xw.xdndtype,
+		                  xw.xdndselection, xw.win,
+		                  xw.xdndver >= 1 ? m->data.l[2] : CurrentTime);
+	}
+}
+
+void
+xdndreceive(Atom property)
+{
+	Atom type;
+	int format;
+	ulong n, rem;
+	uchar *data;
+
+	if (property != None &&
+	    XGetWindowProperty(xw.dpy, xw.win, property, 0, 0x1000000, True,
+	                       AnyPropertyType, &type, &format, &n, &rem,
+	                       &data) == Success) {
+		dropped((char *)data, n * format / 8, type == xw.xdnduris);
+		XFree(data);
+	}
+	if (xw.xdndver >= 2)
+		xdndsend(xw.xdndfinished, property != None, property != None ?
+		         xw.xdndcopy : None, 0);
+	else
+		xdndsend(xw.xdndfinished, 0, 0, 0);
+	xw.xdndsrc = None;
+	xw.xdndtype = None;
+}
+
 void
 selnotify(XEvent *e)
 {
@@ -703,6 +909,11 @@ selnotify(XEvent *e)
 	incratom = XInternAtom(xw.dpy, "INCR", 0);
 
 	ofs = 0;
+	if (e->type == SelectionNotify &&
+	    e->xselection.selection == xw.xdndselection) {
+		xdndreceive(e->xselection.property);
+		return;
+	}
 	if (e->type == SelectionNotify)
 		property = e->xselection.property;
 	else if (e->type == PropertyNotify)
@@ -1429,6 +1640,23 @@ xinit(int cols, int rows)
 	xw.netwmname = XInternAtom(xw.dpy, "_NET_WM_NAME", False);
 	xw.netwmiconname = XInternAtom(xw.dpy, "_NET_WM_ICON_NAME", False);
 	XSetWMProtocols(xw.dpy, xw.win, &xw.wmdeletewin, 1);
+
+	{
+		static const char *names[] = { "XdndAware", "XdndEnter",
+			"XdndPosition", "XdndStatus", "XdndLeave", "XdndDrop",
+			"XdndFinished", "XdndSelection", "XdndActionCopy",
+			"XdndTypeList", "text/uri-list", "text/plain;charset=utf-8" };
+		Atom a[LEN(names)];
+		long version = 5;
+
+		XInternAtoms(xw.dpy, (char **)names, LEN(names), False, a);
+		xw.xdndaware = a[0], xw.xdndenter = a[1], xw.xdndposition = a[2];
+		xw.xdndstatus = a[3], xw.xdndleave = a[4], xw.xdnddrop = a[5];
+		xw.xdndfinished = a[6], xw.xdndselection = a[7], xw.xdndcopy = a[8];
+		xw.xdndtypelist = a[9], xw.xdnduris = a[10], xw.xdndtext = a[11];
+		XChangeProperty(xw.dpy, xw.win, xw.xdndaware, XA_ATOM, 32,
+		                PropModeReplace, (uchar *)&version, 1);
+	}
 
 	xw.netwmpid = XInternAtom(xw.dpy, "_NET_WM_PID", False);
 	XChangeProperty(xw.dpy, xw.win, xw.netwmpid, XA_CARDINAL, 32,
@@ -2659,6 +2887,11 @@ cmessage(XEvent *e)
 		} else if (e->xclient.data.l[1] == XEMBED_FOCUS_OUT) {
 			win.mode &= ~MODE_FOCUSED;
 		}
+	} else if (e->xclient.message_type == xw.xdndenter ||
+	           e->xclient.message_type == xw.xdndposition ||
+	           e->xclient.message_type == xw.xdndleave ||
+	           e->xclient.message_type == xw.xdnddrop) {
+		xdndmessage(&e->xclient);
 	} else if (e->xclient.data.l[0] == xw.wmdeletewin) {
 		ttyhangup();
 		gr_deinit();

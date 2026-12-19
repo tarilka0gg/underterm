@@ -24,7 +24,7 @@ gone = ['clipcopy', 'clippaste', 'selpaste', 'propnotify', 'selnotify', 'xclipco
         'xinit', 'xsetenv', 'xseticontitle', 'xsettitle', 'xstartdraw', 'xscroll',
         'xfinishdraw', 'xximspot', 'expose', 'visibility', 'unmap', 'xsetpointermotion',
         'xseturgency', 'xbell', 'focus', 'kpress', 'cmessage', 'resize', 'run', 'main',
-        'xdrawundercurl']
+        'xdrawundercurl', 'xdndsend', 'xdndpick', 'xdndmessage', 'xdndreceive']
 for f in gone:
     m = re.search(r'\n(?:/\*(?:[^*]|\*(?!/))*\*/\n)?(?:static )?[A-Za-z_][\w \*]*\n' + f + r'\([^)]*\)\n\{\n.*?\n\}\n', s, re.S)
     if not m:
@@ -35,7 +35,7 @@ for f in gone:
 # prototypes of what is gone or has other arguments
 for f in ['xgeommasktogravity', 'ximopen', 'ximinstantiate', 'ximdestroy', 'xicdestroy',
           'expose', 'visibility', 'unmap', 'kpress', 'cmessage', 'resize', 'focus',
-          'propnotify', 'selnotify', 'selclear_', 'selrequest']:
+          'propnotify', 'selnotify', 'selclear_', 'selrequest', 'xdndmessage', 'xdndreceive']:
     s, n = re.subn(r'\nstatic [\w \*]*\b' + f + r'\([^;]*\);', '', s)
     if n != 1:
         sys.exit('prototype of %s: %d' % (f, n))

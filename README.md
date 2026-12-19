@@ -37,6 +37,7 @@ What each has, as shipped:
 | Pictures (kitty graphics protocol) | yes, also from shared memory | no | yes (it is kitty's protocol) | no |
 | Scrollback | 100,000 lines, re-wrapped on resize | none without a patch | 2,000 lines by default | 10,000 lines by default |
 | Settings | a small file on Wayland; `config.h` and a rebuild for keys | `config.h` and a rebuild | a file, read again on request | a file, read again when it changes |
+| Drag and drop of files and text | yes, files as quoted paths | no | yes | yes |
 | Tabs and splits | no | no | yes | no |
 | Ligatures | no | no | yes | no |
 | Kitty keyboard protocol | no | no | yes | yes |
