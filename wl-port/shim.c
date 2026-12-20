@@ -146,7 +146,15 @@ XftDrawSetClipRectangles(XftDraw *d, int x, int y, const XRectangle *r, int n)
 	clipbox.x2 = MIN(x + r->x + r->width, win.w);
 	clipbox.y2 = MIN(y + r->y + r->height, win.h);
 	clipped = 1;
-	pixman_region32_init_rects(&reg, &clipbox, 1);
+	/* a row outside the window (the terminal is larger than it for a
+	 * moment) clips all away */
+	if (clipbox.x2 <= clipbox.x1 || clipbox.y2 <= clipbox.y1) {
+		clipbox.x2 = clipbox.x1;
+		clipbox.y2 = clipbox.y1;
+		pixman_region32_init(&reg);
+	} else {
+		pixman_region32_init_rects(&reg, &clipbox, 1);
+	}
 	pixman_image_set_clip_region32(xw.buf, &reg);
 	pixman_region32_fini(&reg);
 	/* whatever is drawn within is taken as changed */
@@ -416,6 +424,9 @@ XftTextExtentsUtf8(Display *d, XftFont *f, const FcChar8 *s, int len,
  * A size in pixels is one of an unscaled window; one in points is taken
  * at 96 dots an inch.
  */
+/* the size in pixels of the text, for fonts of bitmaps beside it */
+static double textpx;
+
 static void
 XftDefaultSubstitute(Display *d, int scr, FcPattern *p)
 {
@@ -471,6 +482,16 @@ XftFontOpenPattern(Display *d, FcPattern *p)
 		return NULL;
 	}
 	FcPatternGetDouble(p, FC_PIXEL_SIZE, 0, &psize);
+	/*
+	 * A font of bitmaps only (colour emoji) comes matched at the size of
+	 * its bitmaps (109 for Noto Color Emoji): as a fallback it is drawn
+	 * at the size of the text (the last font of outlines opened, which
+	 * the terminal's own are, opened first).
+	 */
+	if (FT_IS_SCALABLE(f->face))
+		textpx = psize;
+	else if (textpx > 0)
+		psize = textpx;
 	f->scale = 1;
 	if (FT_IS_SCALABLE(f->face)) {
 		FT_Set_Char_Size(f->face, psize * 64, psize * 64, 0, 0);

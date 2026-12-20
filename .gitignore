@@ -6,3 +6,6 @@ config.h
 underterm
 underterm-x11
 tests/bin/
+android/gen/
+android/obj/
+android/out/

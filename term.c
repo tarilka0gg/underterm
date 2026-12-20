@@ -1086,6 +1086,51 @@ too_many_retries:
 	fprintf(stderr, "Could not write %zu bytes to tty\n", n);
 }
 
+/*
+ * The tty is one the caller opened (the Android build: a socket to the
+ * app, which carries it to a shell on another machine).
+ */
+void
+ttyuse(int fd)
+{
+	cmdfd = fd;
+	cmdnb = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) == 0;
+}
+
+/* The scrollback is let go (not on the alternate screen, which has none). */
+void
+tclearhist(void)
+{
+	if (IS_SET(MODE_ALTSCREEN))
+		return;
+	selclear();
+	if (term.scr)
+		tfulldirt();
+	term.scr = term.histn = 0;
+	term.histgen++;
+}
+
+/* All the text of the scrollback and the screen, as a selection of it. */
+char *
+tgetall(void)
+{
+	Selection keep = sel;
+	char *s;
+
+	sel.type = SEL_REGULAR;
+	sel.snap = 0;
+	sel.alt = IS_SET(MODE_ALTSCREEN);
+	sel.mode = SEL_IDLE;
+	sel.ob.x = 0;
+	sel.ob.y = IS_SET(MODE_ALTSCREEN) ? 0 : -term.histn;
+	sel.oe.x = term.col - 1;
+	sel.oe.y = term.row - 1;
+	selnormalize();
+	s = getsel();
+	sel = keep;
+	return s;
+}
+
 void
 ttyresize(int tw, int th)
 {
@@ -2631,13 +2676,7 @@ csihandle(void)
 			tclearregion(0, 0, term.col-1, term.row-1);
 			break;
 		case 3: /* the scrollback */
-			if (!IS_SET(MODE_ALTSCREEN)) {
-				selclear();
-				if (term.scr)
-					tfulldirt();
-				term.scr = term.histn = 0;
-				term.histgen++;
-			}
+			tclearhist();
 			break;
 		default:
 			goto unknown;

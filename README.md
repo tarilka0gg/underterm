@@ -98,6 +98,17 @@ sudo make install
 
 `make install` also installs the terminal description `underterm.info` (with `tic` from ncurses), a desktop entry and an icon.
 
+### Android
+
+The same core, drawn into an Android view, is the terminal of [homectl](https://github.com/tarilka0gg/homectl)'s phone app. It builds into three shared libraries for each ABI (arm64-v8a, x86_64; Android 8.0 and newer) with the Android NDK, meson and cmake:
+
+```sh
+ANDROID_NDK=/path/to/ndk sh android/deps.sh    # FreeType, HarfBuzz, fontconfig, expat, pixman, libpng, once
+ANDROID_NDK=/path/to/ndk sh android/build.sh   # libutdeps.so, libutcore.so, libuthost.so in android/out/<abi>
+```
+
+`deps.sh` takes the libraries' release archives (`freetype-2.15.0.tar.xz` and the others named at its top) from `$DISTDIR`, `/var/cache/distfiles` by default, and builds them in `~/.cache/underterm-android`; it downloads nothing. The interface for the app is `android/android.h` (the core) and the JNI functions in `android/host.c`.
+
 ## Settings
 
 Two optional files in `~/.config/underterm/`. Both are read at start and again whenever they change: open windows take the new font, padding, colours and the rest at once. A line left out means the value of `config.h`.
@@ -160,7 +171,7 @@ or start ssh with a description every machine has: `TERM=xterm-256color ssh host
 
 ## What it does not have
 
-Tabs and splits (use the window manager), ligatures, clickable links, the kitty keyboard protocol and input methods on Wayland.
+Tabs and splits (use the window manager).
 
 ## How the source is laid out
 
@@ -168,6 +179,7 @@ Tabs and splits (use the window manager), ligatures, clickable links, the kitty 
 - `x.c`: the X11 window and drawing.
 - `wl-port/`: the Wayland window and drawing. `wl-port/mkwl.py` makes `wl.c` at build time from `x.c`, taking out what talks to X and putting these parts in, so shared drawing logic lives in one place.
 - `graphics.c`: the kitty graphics protocol; `wl-port/grwl.h` is its drawing on Wayland.
+- `android/`: the same for Android: `android/mkandroid.py` makes `gen/android.c` from `x.c` with the Wayland drawing and `android/code.c`; `android/host.c` runs any number of terminals in one process and draws them into Android surfaces.
 - `tests/`: the terminal core run without a window against random streams, and the picture routines against reference results.
 
 ## Where it comes from
