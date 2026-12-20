@@ -103,33 +103,33 @@ unsigned int tabspaces = 8;
 
 /* Terminal colors (16 first used in escape sequence) */
 static const char *colorname[] = {
-	/* 8 normal colors */
-	"black",
-	"red3",
-	"green3",
-	"yellow3",
-	"blue2",
-	"magenta3",
-	"cyan3",
-	"gray90",
+	/* 8 normal colors (xterm's; X names would need rgb.txt on Wayland) */
+	"#000000", /* black   */
+	"#cd0000", /* red3    */
+	"#00cd00", /* green3  */
+	"#cdcd00", /* yellow3 */
+	"#0000ee", /* blue2   */
+	"#cd00cd", /* magenta3 */
+	"#00cdcd", /* cyan3   */
+	"#e5e5e5", /* gray90  */
 
 	/* 8 bright colors */
-	"gray50",
-	"red",
-	"green",
-	"yellow",
+	"#7f7f7f", /* gray50  */
+	"#ff0000", /* red     */
+	"#00ff00", /* green   */
+	"#ffff00", /* yellow  */
 	"#5c5cff",
-	"magenta",
-	"cyan",
-	"white",
+	"#ff00ff", /* magenta */
+	"#00ffff", /* cyan    */
+	"#ffffff", /* white   */
 
 	[255] = 0,
 
 	/* more colors can be added after 255 to use with DefaultXX */
 	"#cccccc",
 	"#555555",
-	"gray90", /* default foreground colour */
-	"black", /* default background colour */
+	"#e5e5e5", /* default foreground colour (gray90) */
+	"#000000", /* default background colour (black) */
 };
 
 

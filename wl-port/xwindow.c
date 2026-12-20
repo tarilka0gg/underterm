@@ -47,6 +47,17 @@ typedef struct {
 	struct wl_data_source *clipsrc;   /* we hold the clipboard */
 	struct wl_data_offer *seloffer;   /* someone else's clipboard */
 	struct wl_data_offer *dndoffer;
+	int inside; /* the pointer is over the window */
+	/* the key being handled: without Shift, in the first layout, and
+	 * whether it is pressed (1) or repeats (2), for the kitty protocol */
+	KeySym kunshifted, kbase;
+	int ktype;
+	/* the input method (text-input-v3): what it is composing, shown at the
+	 * cursor (spotx, spoty), and what it sent and is not yet done */
+	struct zwp_text_input_manager_v3 *timgr;
+	struct zwp_text_input_v3 *ti;
+	int tion, spotx, spoty, prerow;
+	char *preedit, *nextpreedit, *nextcommit;
 	struct zwp_primary_selection_device_v1 *psd;
 	struct zwp_primary_selection_source_v1 *prisrc;
 	struct zwp_primary_selection_offer_v1 *prioffer;

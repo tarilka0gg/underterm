@@ -14,6 +14,7 @@ void xdrawline_back(Line a, int b, int c, int d) {}
 void xdrawline_front(Line a, int b, int c, int d) {}
 void xflushunder(void) {}
 void xfinishdraw(void) {}
+void xdrawtoast(void) {}
 void xfinishimagedraw(void) {}
 void xstartimagedraw(int *a, int b) {}
 int xgetcolor(int a, unsigned char *b, unsigned char *c, unsigned char *d) { return 1; }

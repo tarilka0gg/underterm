@@ -200,6 +200,9 @@ typedef struct {
 	int scr;      /* rows the view is scrolled back by */
 	int sync;     /* synchronized output (mode 2026) is on */
 	struct timespec synct; /* when it was turned on */
+	/* the kitty keyboard protocol: the flags of each screen, and those
+	 * pushed before them (the oldest go when there are too many) */
+	int kbd[2], kbdstack[2][16], kbdn[2];
 } Term;
 
 /* CSI Escape sequence structs */
@@ -208,6 +211,7 @@ typedef struct {
 	char buf[ESC_BUF_SIZ]; /* raw string */
 	size_t len;            /* raw string length */
 	char priv;
+	char kpriv;            /* '>', '<' or '=' before the arguments of a 'u' */
 	int arg[ESC_ARG_SIZ];
 	int narg;              /* nb of args */
 	char mode[2];
@@ -262,6 +266,8 @@ static void tscrolldown(int, int);
 static void tsetattr(const int *, int);
 static void tsetchar(Rune, const Glyph *, int, int);
 static void tsetdirt(int, int);
+static ushort tlinkid(const char *);
+static void tkbdproto(int, int, int);
 static void tsoftdirt(int, int);
 static void tsetscroll(int, int);
 static void tswapscreen(void);
@@ -285,7 +291,7 @@ static int tselected(int, int);
 static void selscroll(int, int);
 static void selsnap(int *, int *, int);
 
-static size_t utf8decode(const char *, Rune *, size_t);
+size_t utf8decode(const char *, Rune *, size_t);
 static Rune utf8decodebyte(char, size_t *);
 static char utf8encodebyte(Rune, size_t);
 static size_t utf8validate(Rune *, size_t);
@@ -1211,6 +1217,8 @@ treset(void)
 	term.top = 0;
 	term.bot = term.row - 1;
 	term.mode = MODE_WRAP|MODE_UTF8;
+	memset(term.kbd, 0, sizeof(term.kbd));
+	memset(term.kbdn, 0, sizeof(term.kbdn));
 	memset(term.trantbl, CS_USA, sizeof(term.trantbl));
 	term.charset = 0;
 
@@ -1366,8 +1374,8 @@ hpack(PRow *p, const Glyph *l, int len)
 	ushort v;
 	int i, n = 0, wide = 0, w, need;
 
-	if (bufcap < len * 20 + 16) {
-		bufcap = len * 20 + 16;
+	if (bufcap < len * 22 + 18) {
+		bufcap = len * 22 + 18;
 		buf = xrealloc(buf, bufcap);
 	}
 	o = buf;
@@ -1375,7 +1383,8 @@ hpack(PRow *p, const Glyph *l, int len)
 		g = &l[i];
 		w = g->u > 0xff;
 		if (!b || n == 0x7fff || w != wide || g->mode != b->mode ||
-		    g->fg != b->fg || g->bg != b->bg || g->decor != b->decor) {
+		    g->fg != b->fg || g->bg != b->bg || g->decor != b->decor ||
+		    g->link != b->link) {
 			if (b) {
 				v = n | wide << 15;
 				memcpy(cnt, &v, 2);
@@ -1388,7 +1397,8 @@ hpack(PRow *p, const Glyph *l, int len)
 			memcpy(o + 4, &g->fg, 4);
 			memcpy(o + 8, &g->bg, 4);
 			memcpy(o + 12, &g->decor, 4);
-			o += 16;
+			memcpy(o + 16, &g->link, 2);
+			o += 18;
 		}
 		if (wide) {
 			memcpy(o, &g->u, 4);
@@ -1433,7 +1443,8 @@ hunpack(const PRow *p, Glyph *out, int max)
 		memcpy(&g.fg, s + 4, 4);
 		memcpy(&g.bg, s + 8, 4);
 		memcpy(&g.decor, s + 12, 4);
-		s += 16;
+		memcpy(&g.link, s + 16, 2);
+		s += 18;
 		n = v & 0x7fff;
 		wide = v >> 15;
 		for (i = 0; i < n && x < max; i++) {
@@ -1697,6 +1708,9 @@ csiparse(void)
 	if (*p == '?') {
 		csiescseq.priv = 1;
 		p++;
+	} else if ((*p == '>' || *p == '<' || *p == '=') && csiescseq.len > 0 &&
+	           csiescseq.buf[csiescseq.len - 1] == 'u') {
+		csiescseq.kpriv = *p++;
 	}
 
 	csiescseq.buf[csiescseq.len] = '\0';
@@ -1825,6 +1839,7 @@ tclearregion(int x1, int y1, int x2, int y2)
 	blank.fg = term.c.attr.fg;
 	blank.bg = term.c.attr.bg;
 	blank.decor = term.c.attr.decor;
+	blank.link = 0;
 
 	plain = blank.fg == defaultfg && blank.bg == defaultbg &&
 			blank.decor == DECOR_DEFAULT_COLOR;
@@ -2713,8 +2728,10 @@ csihandle(void)
 		tcursor(CURSOR_SAVE);
 		break;
 	case 'u': /* DECRC -- Restore cursor position (ANSI.SYS) */
-		if (csiescseq.priv) {
-			goto unknown;
+		if (csiescseq.priv || csiescseq.kpriv) {
+			tkbdproto(csiescseq.priv ? '?' : csiescseq.kpriv,
+			          csiescseq.narg ? csiescseq.arg[0] : 0,
+			          csiescseq.narg > 1 ? csiescseq.arg[1] : 0);
 		} else {
 			tcursor(CURSOR_LOAD);
 		}
@@ -2851,6 +2868,16 @@ strhandle(void)
 		case 2:
 			if (narg > 1)
 				xsettitle(strescseq.args[1]);
+			return;
+		case 8: /* hyperlink: 8;params;address, an empty address ends it */
+			if (narg > 2) {
+				/* the address may hold ';': put them back */
+				for (j = 3; j < narg; j++)
+					strescseq.args[j][-1] = ';';
+				term.c.attr.link = tlinkid(strescseq.args[2]);
+			} else {
+				term.c.attr.link = 0;
+			}
 			return;
 		case 133: /* shell integration: A, where a prompt starts */
 			if (narg > 1 && strescseq.args[1][0] == 'A' &&
@@ -4154,6 +4181,7 @@ draw(void)
 		if (i < term.row)
 			tsoftdirt(0, term.row-1);
 		drawregion(0, 0, term.col, term.row);
+		xdrawtoast();
 		xfinishdraw();
 		return;
 	}
@@ -4163,6 +4191,7 @@ draw(void)
 	term.ocx = cx;
 	term.ocy = term.c.y;
 	term.curdrawn = 1;
+	xdrawtoast();
 	xfinishdraw();
 	if (ocx != term.ocx || ocy != term.ocy)
 		xximspot(term.ocx, term.ocy);
@@ -4173,6 +4202,190 @@ redraw(void)
 {
 	tfulldirt();
 	draw();
+}
+
+/*
+ * The kitty keyboard protocol, as programs set it: CSI ? u asks for the
+ * flags, CSI > f u pushes them, CSI < n u pops n, CSI = f ; m u sets them
+ * (m 1: these, 2: these too, 3: not these). Each screen has its own.
+ */
+static void
+tkbdproto(int how, int a, int b)
+{
+	int s = IS_SET(MODE_ALTSCREEN) ? 1 : 0, n = term.kbdn[s];
+	char buf[32];
+
+	switch (how) {
+	case '?':
+		snprintf(buf, sizeof(buf), "\033[?%du", term.kbd[s]);
+		ttywrite(buf, strlen(buf), 0);
+		break;
+	case '>':
+		if (n == LEN(term.kbdstack[s])) {
+			memmove(term.kbdstack[s], term.kbdstack[s] + 1,
+			        (n - 1) * sizeof(int));
+			n--;
+		}
+		term.kbdstack[s][n++] = term.kbd[s];
+		term.kbd[s] = a & 31;
+		break;
+	case '<':
+		for (DEFAULT(a, 1); a > 0 && n > 0; a--)
+			term.kbd[s] = term.kbdstack[s][--n];
+		if (n == 0)	/* all that was pushed is popped: off */
+			term.kbd[s] = 0;
+		break;
+	case '=':
+		DEFAULT(b, 1);
+		if (b == 1)
+			term.kbd[s] = a & 31;
+		else if (b == 2)
+			term.kbd[s] |= a & 31;
+		else if (b == 3)
+			term.kbd[s] &= ~a;
+		break;
+	}
+	term.kbdn[s] = n;
+}
+
+/* The flags of the screen shown: 0 when no program asked for the protocol. */
+int
+tkbdflags(void)
+{
+	return term.kbd[IS_SET(MODE_ALTSCREEN) ? 1 : 0];
+}
+
+/* ---- links: OSC 8 addresses by number, and addresses in the text ---- */
+
+static char *linkurl[65536];
+static ushort lastlink;
+
+/* The number of an address (cells keep it): a new one unless it was the
+ * last; after 65535 of them the oldest numbers are taken again. */
+static ushort
+tlinkid(const char *uri)
+{
+	static ushort next;
+
+	if (!*uri)
+		return 0;
+	if (lastlink && !strcmp(linkurl[lastlink], uri))
+		return lastlink;
+	if (++next == 0)
+		next = 1;
+	free(linkurl[next]);
+	linkurl[next] = xstrdup(uri);
+	return lastlink = next;
+}
+
+static int
+urlchar(Rune r)
+{
+	return r > ' ' && r != 0x7f && !(r < 128 && strchr("<>\"`{}|\\^", r));
+}
+
+static int
+hasprefix(const Rune *r, int n, const char *p)
+{
+	int i;
+
+	for (i = 0; p[i]; i++)
+		if (i >= n || r[i] != (uchar)p[i])
+			return 0;
+	return 1;
+}
+
+void
+tdirtrows(int top, int bot)
+{
+	LIMIT(top, 0, term.row-1);
+	LIMIT(bot, 0, term.row-1);
+	tsetdirt(top, bot);
+}
+
+/*
+ * The link at a cell of the screen as shown: the address (to free), and
+ * the first and last cell of it (it may go on over wrapped rows). NULL
+ * when there is none: no OSC 8 link, nor an address written there.
+ */
+char *
+tlinkat(int col, int row, int *x1, int *y1, int *x2, int *y2)
+{
+	static const char *schemes[] = { "https://", "http://", "ftp://",
+		"file://", "mailto:", "www." };
+	Rune *r;
+	Glyph *g;
+	char *url = NULL, *o;
+	int r0 = row, r1 = row, n, k, a, b, p, e, i, open;
+	ushort id;
+
+	if (col < 0 || row < 0 || col >= term.col || row >= term.row)
+		return NULL;
+	while (r0 > 0 && row - r0 < 8 && (TLINE(r0-1)[term.col-1].mode & ATTR_WRAP))
+		r0--;
+	while (r1 < term.row-1 && r1 - row < 8 && (TLINE(r1)[term.col-1].mode & ATTR_WRAP))
+		r1++;
+	n = (r1 - r0 + 1) * term.col;
+	k = (row - r0) * term.col + col;
+	r = xmalloc(n * sizeof(*r));
+	g = xmalloc(n * sizeof(*g));
+	for (i = 0; i < n; i++) {
+		g[i] = TLINE(r0 + i / term.col)[i % term.col];
+		/* the second half of a wide letter goes with it */
+		r[i] = g[i].mode & ATTR_WDUMMY ? 'x' : g[i].mode & ATTR_IMAGE ? ' ' : g[i].u;
+	}
+	if ((id = g[k].link) && linkurl[id]) {
+		for (a = k; a > 0 && g[a-1].link == id; a--)
+			;
+		for (b = k + 1; b < n && g[b].link == id; b++)
+			;
+		url = xstrdup(linkurl[id]);
+	} else if (urlchar(r[k])) {
+		for (a = k; a > 0 && urlchar(r[a-1]); a--)
+			;
+		for (b = k + 1; b < n && urlchar(r[b]); b++)
+			;
+		/* the first address in the word that starts at or before the cell */
+		for (p = a; p <= k; p++) {
+			for (i = 0; i < LEN(schemes); i++)
+				if (hasprefix(r + p, b - p, schemes[i]))
+					break;
+			if (i < LEN(schemes))
+				break;
+		}
+		if (p > k)
+			goto none;
+		/* not the stops after it, nor a bracket it did not open */
+		for (e = b; e > p; e--) {
+			if (!strchr(".,;:!?'\")]}>", r[e-1] < 128 ? r[e-1] : 'a') ||
+			    r[e-1] >= 128)
+				break;
+			if (r[e-1] == ')') {
+				for (open = 0, i = p; i < e - 1; i++)
+					open += (r[i] == '(') - (r[i] == ')');
+				if (open > 0)
+					break;
+			}
+		}
+		if (k >= e || e - p < 8)
+			goto none;
+		a = p, b = e;
+		url = o = xmalloc(8 + 4 * (b - a) + 1);
+		if (hasprefix(r + a, b - a, "www."))
+			o += sprintf(o, "https://");
+		for (i = a; i < b; i++)
+			if (!(g[i].mode & ATTR_WDUMMY))
+				o += utf8encode(r[i], o);
+		*o = '\0';
+	} else {
+		goto none;
+	}
+	*x1 = a % term.col, *y1 = r0 + a / term.col;
+	*x2 = (b - 1) % term.col, *y2 = r0 + (b - 1) / term.col;
+none:
+	free(r);
+	free(g);
+	return url;
 }
 
 Glyph

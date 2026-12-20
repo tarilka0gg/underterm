@@ -12,11 +12,18 @@
 #include <time.h>
 #include <unistd.h>
 #include <libgen.h>
+#include <sys/inotify.h>
+#include <sys/wait.h>
+#include <fcntl.h>
+#include <strings.h>
+#include <wctype.h>
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/cursorfont.h>
 #include <X11/keysym.h>
 #include <X11/Xft/Xft.h>
+#include <hb.h>
+#include <hb-ft.h>
 #include <X11/XKBlib.h>
 
 char *argv0;
@@ -167,6 +174,15 @@ typedef struct {
 
 static inline ushort sixd_to_16bit(int);
 static int xmakeglyphfontspecs(XftGlyphFontSpec *, const Glyph *, int, int, int);
+static void hbunloadfonts(void);
+static void xcopied(const char *);
+#ifdef WAYLAND
+static void wldrawpreedit(void);
+#endif
+static int kittykey(KeySym, KeySym, KeySym, uint, const char *, int, int);
+static int xlinkclick(int, int);
+static int xlinkhover(int, int, int);
+static int toasttick(const struct timespec *, double *);
 static void xdrawglyphfontspecs(const XftGlyphFontSpec *, Glyph, int, int, int);
 static void xdrawglyph(Glyph, int, int);
 static void xdrawimages(Glyph, Line, int x1, int y1, int x2);
@@ -190,6 +206,12 @@ static int boldbright = 1;
 static int faintblend = 0;
 /* the side of a Braille dot, as a part of the room it has */
 static float brailledot = 0.45f;
+/* "->", "==" and the like as the font joins them (HarfBuzz) */
+static int ligatures = 1;
+/* a short notice in the corner when text was copied */
+static int copynotice = 1;
+/* what opens a link that is Ctrl+clicked (the address is its argument) */
+static char *linkopen = "xdg-open";
 
 /* 0: draw cells whole, 1: only their background, 2: only their text */
 static int drawpass = 0;
@@ -228,8 +250,10 @@ static void bpress(XEvent *);
 static void bmotion(XEvent *);
 static void propnotify(XEvent *);
 static void selnotify(XEvent *);
+static void krelease(XEvent *);
 static void xdndmessage(XClientMessageEvent *);
 static void xdndreceive(Atom);
+static void xuserfiles(void);
 static void selclear_(XEvent *);
 static void selrequest(XEvent *);
 static void setsel(char *, Time);
@@ -243,6 +267,7 @@ static void usage(void);
 
 static void (*handler[LASTEvent])(XEvent *) = {
 	[KeyPress] = kpress,
+	[KeyRelease] = krelease,
 	[ClientMessage] = cmessage,
 	[ConfigureNotify] = resize,
 	[VisibilityNotify] = visibility,
@@ -306,6 +331,243 @@ static char *opt_name  = NULL;
 static char *opt_title = NULL;
 
 static uint buttons; /* bit field of pressed buttons */
+static int linkclick; /* the press opened a link: its release does nothing */
+static uint heldkey; /* the key last pressed, while it is held (X11) */
+
+/*
+ * A settings file of the user: the one $`env` names, or
+ * ~/.config/underterm/`name`, or where st-fast had it, ~/.config/st/`name`.
+ * False when there is none.
+ */
+static int
+userfile(const char *env, const char *name, char *path, size_t size)
+{
+	const char *set = getenv(env), *home = getenv("HOME");
+
+	if (set && *set) {
+		snprintf(path, size, "%s", set);
+		return 1;
+	}
+	if (!home)
+		return 0;
+	snprintf(path, size, "%s/.config/underterm/%s", home, name);
+	if (access(path, R_OK) == 0)
+		return 1;
+	snprintf(path, size, "%s/.config/st/%s", home, name);
+	return access(path, R_OK) == 0;
+}
+
+/*
+ * Colours from a file, over those of config.h: $UNDERTERM_COLORS, or
+ * ~/.config/underterm/colors. Lines as in a Ghostty theme: "palette = N=#rrggbb",
+ * "background = #rrggbb", "foreground", "cursor-color", "cursor-text".
+ */
+static char *usercol[260];
+static char colorfile[PATH_MAX]; /* where they were read from, links followed */
+static char configfile[PATH_MAX];
+
+/* Room left around the text, in pixels: ours (padx0, pady0 as set, at scale 1). */
+static int padx, pady, padx0, pady0;
+
+/* config.h's values, taken again when a line leaves the file */
+static char *font0, *linkopen0;
+static int boldbright0 = -1, faintblend0, ligatures0, copynotice0;
+static float brailledot0;
+
+/*
+ * Settings of this machine, over those of config.h: $UNDERTERM_CONFIG, or
+ * ~/.config/underterm/config. "key = value" lines: font (a fontconfig pattern),
+ * padding-x, padding-y, bold-is-bright (true/false), braille-dot (0.1-1).
+ * Read again when it changes: what is not in it is as config.h has it.
+ */
+static int
+istrue(const char *v)
+{
+	return !strcmp(v, "true") || !strcmp(v, "yes") || !strcmp(v, "on") || atoi(v);
+}
+
+static void
+loaduserconfig(void)
+{
+	char path[PATH_MAX], line[512], key[32], val[400];
+	FILE *f;
+
+	if (boldbright0 < 0) {
+		font0 = font;
+		boldbright0 = boldbright;
+		faintblend0 = faintblend;
+		brailledot0 = brailledot;
+		ligatures0 = ligatures;
+		copynotice0 = copynotice;
+		linkopen0 = linkopen;
+	}
+	if (font != font0)
+		free(font);
+	font = font0;
+	boldbright = boldbright0;
+	faintblend = faintblend0;
+	brailledot = brailledot0;
+	ligatures = ligatures0;
+	copynotice = copynotice0;
+	if (linkopen != linkopen0)
+		free(linkopen);
+	linkopen = linkopen0;
+	padx0 = pady0 = 0;
+	configfile[0] = '\0';
+	if (!userfile("UNDERTERM_CONFIG", "config", path, sizeof(path)))
+		return;
+	if (!realpath(path, configfile))
+		configfile[0] = '\0';
+	if (!(f = fopen(path, "r")))
+		return;
+	while (fgets(line, sizeof(line), f)) {
+		if (line[0] == '#' ||
+		    sscanf(line, " %31[a-z-] = %399[^\n]", key, val) != 2)
+			continue;
+		if (!strcmp(key, "font")) {
+			if (font != font0)
+				free(font);
+			font = xstrdup(val);
+		}
+		else if (!strcmp(key, "padding-x"))
+			padx0 = MAX(0, atoi(val));
+		else if (!strcmp(key, "padding-y"))
+			pady0 = MAX(0, atoi(val));
+		else if (!strcmp(key, "bold-is-bright"))
+			boldbright = istrue(val);
+		else if (!strcmp(key, "faint-blend"))
+			faintblend = istrue(val);
+		else if (!strcmp(key, "ligatures"))
+			ligatures = istrue(val);
+		else if (!strcmp(key, "copy-notice"))
+			copynotice = istrue(val);
+		else if (!strcmp(key, "link-open")) {
+			if (linkopen != linkopen0)
+				free(linkopen);
+			linkopen = xstrdup(val);
+		}
+		else if (!strcmp(key, "braille-dot"))
+			brailledot = MIN(1.0, MAX(0.1, atof(val)));
+	}
+	fclose(f);
+}
+
+static void
+loadusercolors(void)
+{
+	char path[PATH_MAX], line[256], key[32], val[64];
+	FILE *f;
+	int n;
+
+	for (n = 0; n < (int)LEN(usercol); n++) {
+		free(usercol[n]);
+		usercol[n] = NULL;
+	}
+	colorfile[0] = '\0';
+	if (!userfile("UNDERTERM_COLORS", "colors", path, sizeof(path)))
+		return;
+	if (!realpath(path, colorfile))
+		colorfile[0] = '\0';
+	if (!(f = fopen(path, "r")))
+		return;
+	while (fgets(line, sizeof(line), f)) {
+		if (sscanf(line, " palette = %d = %63s", &n, val) == 2) {
+			;
+		} else if (sscanf(line, " %31[a-z-] = %63s", key, val) == 2) {
+			n = !strcmp(key, "background") ? (int)defaultbg
+			  : !strcmp(key, "foreground") ? (int)defaultfg
+			  : !strcmp(key, "cursor-color") ? (int)defaultcs
+			  : !strcmp(key, "cursor-text") ? (int)defaultrcs : -1;
+		} else {
+			continue;
+		}
+		if (n < 0 || n >= (int)LEN(usercol) || val[0] != '#')
+			continue;
+		free(usercol[n]);
+		usercol[n] = xstrdup(val);
+	}
+	fclose(f);
+}
+
+/*
+ * The two files are watched (their directories: such files are replaced,
+ * not written in place, and a link may be pointed elsewhere): a change
+ * shows in the windows open.
+ */
+static int userwatch = -1;
+
+static void
+watchuserfiles(void)
+{
+	char dir[PATH_MAX];
+	const char *home = getenv("HOME");
+
+	if (userwatch >= 0)
+		close(userwatch);
+	if ((userwatch = inotify_init1(IN_NONBLOCK | IN_CLOEXEC)) < 0)
+		return;
+	if (colorfile[0]) {
+		snprintf(dir, sizeof(dir), "%s", colorfile);
+		inotify_add_watch(userwatch, dirname(dir), IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE);
+	}
+	if (configfile[0]) {
+		snprintf(dir, sizeof(dir), "%s", configfile);
+		inotify_add_watch(userwatch, dirname(dir), IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE);
+	}
+	if (home) {
+		snprintf(dir, sizeof(dir), "%s/.config/underterm", home);
+		inotify_add_watch(userwatch, dir, IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE);
+	}
+}
+
+static int
+samename(const char *name, const char *path)
+{
+	const char *b = strrchr(path, '/');
+
+	return path[0] && !strcmp(name, b ? b + 1 : path);
+}
+
+/* What changed: 1 the colours, 2 the settings. */
+static int
+userfileschanged(void)
+{
+	char buf[4096];
+	struct inotify_event *ev;
+	ssize_t n, i;
+	int what = 0;
+
+	while ((n = read(userwatch, buf, sizeof(buf))) > 0) {
+		for (i = 0; i + (ssize_t)sizeof(*ev) <= n; i += sizeof(*ev) + ev->len) {
+			ev = (struct inotify_event *)(buf + i);
+			if (!ev->len)
+				continue;
+			if (samename(ev->name, colorfile) || !strcmp(ev->name, "colors"))
+				what |= 1;
+			if (samename(ev->name, configfile) || !strcmp(ev->name, "config"))
+				what |= 2;
+		}
+	}
+	return what;
+}
+
+/* The files read again; true when the font is another. */
+static int
+reloaduserfiles(int what)
+{
+	char *old = xstrdup(font);
+	int newfont = 0;
+
+	if (what & 2) {
+		loaduserconfig();
+		newfont = !opt_font && strcmp(old, font);
+	}
+	if (what & 1)
+		loadusercolors();
+	free(old);
+	watchuserfiles();
+	return newfont;
+}
 
 void
 clipcopy(const Arg *dummy)
@@ -319,6 +581,7 @@ clipcopy(const Arg *dummy)
 		xsel.clipboard = xstrdup(xsel.primary);
 		clipboard = XInternAtom(xw.dpy, "CLIPBOARD", 0);
 		XSetSelectionOwner(xw.dpy, clipboard, xw.win, CurrentTime);
+		xcopied(xsel.clipboard);
 	}
 }
 
@@ -334,7 +597,8 @@ copyorint(const Arg *dummy)
 		selclear();
 	} else {
 		free(sel);
-		ttywrite("\003", 1, 1);
+		if (!kittykey('c', 'c', 'c', ControlMask, "\003", 1, 1))
+			ttywrite("\003", 1, 1);
 	}
 }
 
@@ -655,6 +919,13 @@ bpress(XEvent *e)
 
 	if (1 <= btn && btn <= 11)
 		buttons |= 1 << (btn-1);
+
+	/* Ctrl+click on a link opens it, whatever the program asked for */
+	if (btn == Button1 && (e->xbutton.state & ControlMask) &&
+	    !(e->xbutton.state & ShiftMask) && xlinkclick(evcol(e), evrow(e))) {
+		linkclick = 1;
+		return;
+	}
 
 	/* left button always selects, even when the application grabs the mouse */
 	if (IS_SET(MODE_MOUSE) && btn != Button1 && !(e->xbutton.state & forcemousemod)) {
@@ -1088,6 +1359,11 @@ brelease(XEvent *e)
 	if (1 <= btn && btn <= 11)
 		buttons &= ~(1 << (btn-1));
 
+	if (btn == Button1 && linkclick) {
+		linkclick = 0;
+		return;
+	}
+
 	if (IS_SET(MODE_MOUSE) && btn != Button1 && !(e->xbutton.state & forcemousemod)) {
 		mousereport(e);
 		return;
@@ -1105,10 +1381,15 @@ brelease(XEvent *e)
 		}
 	}
 	if (btn == Button1) {
+		char *s;
+
 		mousesel(e, 1);
-		/* a finished selection also goes to the clipboard (Ctrl+V pastes it) */
-		if (xsel.primary)
+		/* a finished selection also goes to the clipboard (Ctrl+V pastes
+		 * it); a click that selected nothing leaves it as it was */
+		if ((s = getsel())) {
+			free(s);
 			xclipcopy();
+		}
 	}
 }
 
@@ -1136,13 +1417,13 @@ cresize(int width, int height)
 	if (height != 0)
 		win.h = height;
 
-	col = (win.w - 2 * borderpx) / win.cw;
-	row = (win.h - 2 * borderpx) / win.ch;
+	col = (win.w - 2 * MAX(borderpx, padx)) / win.cw;
+	row = (win.h - 2 * MAX(borderpx, pady)) / win.ch;
 	col = MAX(1, col);
 	row = MAX(1, row);
 
-	win.hborderpx = (win.w - col * win.cw) * anysize_halign / 100;
-	win.vborderpx = (win.h - row * win.ch) * anysize_valign / 100;
+	win.hborderpx = padx + (win.w - 2 * padx - col * win.cw) * anysize_halign / 100;
+	win.vborderpx = pady + (win.h - 2 * pady - row * win.ch) * anysize_valign / 100;
 
 	tresize(col, row);
 	xresize(col, row);
@@ -1189,7 +1470,7 @@ xloadcolor(int i, const char *name, Color *ncolor)
 			return XftColorAllocValue(xw.dpy, xw.vis,
 			                          xw.cmap, &color, ncolor);
 		} else
-			name = colorname[i];
+			name = usercol[i] ? usercol[i] : colorname[i];
 	}
 
 	return XftColorAllocName(xw.dpy, xw.vis, xw.cmap, name, ncolor);
@@ -1480,6 +1761,7 @@ xunloadfont(Font *f)
 void
 xunloadfonts(void)
 {
+	hbunloadfonts();
 	/* Free the loaded fonts in the font cache.  */
 	while (frclen > 0)
 		XftFontClose(xw.dpy, frc[--frclen].font);
@@ -1562,16 +1844,21 @@ xinit(int cols, int rows)
 	if (!FcInit())
 		die("could not init fontconfig.\n");
 
+	loaduserconfig();
+	padx = padx0;
+	pady = pady0;
 	usedfont = (opt_font == NULL)? font : opt_font;
 	xloadfonts(usedfont, 0);
 
 	/* colors */
 	xw.cmap = XDefaultColormap(xw.dpy, xw.scr);
+	loadusercolors();
 	xloadcols();
+	watchuserfiles();
 
 	/* adjust fixed window geometry */
-	win.w = 2 * win.hborderpx + 2 * borderpx + cols * win.cw;
-	win.h = 2 * win.vborderpx + 2 * borderpx + rows * win.ch;
+	win.w = 2 * win.hborderpx + 2 * MAX(borderpx, padx) + cols * win.cw;
+	win.h = 2 * win.vborderpx + 2 * MAX(borderpx, pady) + rows * win.ch;
 	if (xw.gm & XNegative)
 		xw.l += DisplayWidth(xw.dpy, xw.scr) - win.w - 2;
 	if (xw.gm & YNegative)
@@ -1640,6 +1927,8 @@ xinit(int cols, int rows)
 	xw.netwmname = XInternAtom(xw.dpy, "_NET_WM_NAME", False);
 	xw.netwmiconname = XInternAtom(xw.dpy, "_NET_WM_ICON_NAME", False);
 	XSetWMProtocols(xw.dpy, xw.win, &xw.wmdeletewin, 1);
+	/* a held key repeats as presses alone, with one release at the end */
+	XkbSetDetectableAutoRepeat(xw.dpy, True, NULL);
 
 	{
 		static const char *names[] = { "XdndAware", "XdndEnter",
@@ -1702,6 +1991,480 @@ charindex(XftFont *f, Rune rune)
 	return asciicache[i].idx[rune] - 1;
 }
 
+
+/* ---- keys in the kitty keyboard protocol, for the programs that ask ---- */
+
+static const struct { KeySym sym; unsigned int code; char final; } kittyfn[] = {
+	{ XK_Escape, 27, 'u' }, { XK_Return, 13, 'u' }, { XK_Tab, 9, 'u' },
+	{ XK_ISO_Left_Tab, 9, 'u' }, { XK_BackSpace, 127, 'u' },
+	{ XK_Insert, 2, '~' }, { XK_Delete, 3, '~' },
+	{ XK_Left, 1, 'D' }, { XK_Right, 1, 'C' }, { XK_Up, 1, 'A' }, { XK_Down, 1, 'B' },
+	{ XK_Prior, 5, '~' }, { XK_Next, 6, '~' }, { XK_Home, 1, 'H' }, { XK_End, 1, 'F' },
+	{ XK_Caps_Lock, 57358, 'u' }, { XK_Scroll_Lock, 57359, 'u' },
+	{ XK_Num_Lock, 57360, 'u' }, { XK_Print, 57361, 'u' }, { XK_Pause, 57362, 'u' },
+	{ XK_Menu, 57363, 'u' },
+	{ XK_F1, 1, 'P' }, { XK_F2, 1, 'Q' }, { XK_F3, 13, '~' }, { XK_F4, 1, 'S' },
+	{ XK_F5, 15, '~' }, { XK_F6, 17, '~' }, { XK_F7, 18, '~' }, { XK_F8, 19, '~' },
+	{ XK_F9, 20, '~' }, { XK_F10, 21, '~' }, { XK_F11, 23, '~' }, { XK_F12, 24, '~' },
+	{ XK_KP_0, 57399, 'u' }, { XK_KP_1, 57400, 'u' }, { XK_KP_2, 57401, 'u' },
+	{ XK_KP_3, 57402, 'u' }, { XK_KP_4, 57403, 'u' }, { XK_KP_5, 57404, 'u' },
+	{ XK_KP_6, 57405, 'u' }, { XK_KP_7, 57406, 'u' }, { XK_KP_8, 57407, 'u' },
+	{ XK_KP_9, 57408, 'u' }, { XK_KP_Decimal, 57409, 'u' }, { XK_KP_Divide, 57410, 'u' },
+	{ XK_KP_Multiply, 57411, 'u' }, { XK_KP_Subtract, 57412, 'u' },
+	{ XK_KP_Add, 57413, 'u' }, { XK_KP_Enter, 57414, 'u' }, { XK_KP_Equal, 57415, 'u' },
+	{ XK_KP_Separator, 57416, 'u' }, { XK_KP_Left, 57417, 'u' },
+	{ XK_KP_Right, 57418, 'u' }, { XK_KP_Up, 57419, 'u' }, { XK_KP_Down, 57420, 'u' },
+	{ XK_KP_Prior, 57421, 'u' }, { XK_KP_Next, 57422, 'u' }, { XK_KP_Home, 57423, 'u' },
+	{ XK_KP_End, 57424, 'u' }, { XK_KP_Insert, 57425, 'u' }, { XK_KP_Delete, 57426, 'u' },
+	{ XK_KP_Begin, 1, 'E' },
+	{ XK_Shift_L, 57441, 'u' }, { XK_Control_L, 57442, 'u' }, { XK_Alt_L, 57443, 'u' },
+	{ XK_Super_L, 57444, 'u' }, { XK_Hyper_L, 57445, 'u' }, { XK_Meta_L, 57446, 'u' },
+	{ XK_Shift_R, 57447, 'u' }, { XK_Control_R, 57448, 'u' }, { XK_Alt_R, 57449, 'u' },
+	{ XK_Super_R, 57450, 'u' }, { XK_Hyper_R, 57451, 'u' }, { XK_Meta_R, 57452, 'u' },
+	{ XK_ISO_Level3_Shift, 57453, 'u' }, { XK_ISO_Level5_Shift, 57454, 'u' },
+};
+
+/* The character a key symbol stands for; 0 for one that is none. */
+static uint32_t
+ksymchar(KeySym k)
+{
+#ifdef WAYLAND
+	return xkb_keysym_to_utf32(k);
+#else
+	if ((k >= 0x20 && k <= 0x7e) || (k >= 0xa0 && k <= 0xff))
+		return k;
+	if ((k & 0xff000000) == 0x01000000)
+		return k & 0xffffff;
+	return 0;
+#endif
+}
+
+/*
+ * A key, as the kitty keyboard protocol has it, when the program in the
+ * window asked for the protocol: true when that was sent (or the key is
+ * to send nothing), false when it goes the usual way. sym is the key as
+ * typed, unshifted the same key without Shift, base the key in the first
+ * layout; text is what it types; type 1 a press, 2 a repeat, 3 a release.
+ */
+static int
+kittykey(KeySym sym, KeySym unshifted, KeySym base, uint state,
+         const char *text, int len, int type)
+{
+	int f = tkbdflags(), i, n, fi = -1, textkey, enterlike, ismod;
+	uint m = 0, mm;
+	uint32_t key, shifted = 0, basech = 0, cp[16];
+	char buf[256], *p = buf, *e = buf + sizeof(buf);
+	const char *s;
+	Rune r;
+	size_t k;
+
+	if (!f)
+		return 0;
+	if (state & ShiftMask)
+		m |= 1;
+	if (state & Mod1Mask)
+		m |= 2;
+	if (state & ControlMask)
+		m |= 4;
+	if (state & Mod4Mask)
+		m |= 8;
+	if (state & LockMask)
+		m |= 64;
+	if (state & Mod2Mask)
+		m |= 128;
+	for (i = 0; i < LEN(kittyfn); i++) {
+		if (kittyfn[i].sym == sym) {
+			fi = i;
+			break;
+		}
+	}
+	ismod = fi >= 0 && kittyfn[fi].code >= 57441;
+	if (ismod || (fi >= 0 && kittyfn[fi].code >= 57358 && kittyfn[fi].code <= 57360)) {
+		/* modifier and lock keys: only when all keys are asked for, with
+		 * the modifiers as they are after the key */
+		if (!(f & 8))
+			return 1;
+		if (ismod) {
+			uint bit = sym == XK_Shift_L || sym == XK_Shift_R ? 1
+			         : sym == XK_Control_L || sym == XK_Control_R ? 4
+			         : sym == XK_Alt_L || sym == XK_Alt_R ||
+			           sym == XK_Meta_L || sym == XK_Meta_R ? 2
+			         : sym == XK_Super_L || sym == XK_Super_R ? 8 : 0;
+			m = type == 3 ? m & ~bit : m | bit;
+		}
+	}
+	if (type == 2 && !(f & 2))
+		type = 1;
+
+	/* what it types, as characters (none for control ones) */
+	for (n = 0, k = 0; k < (size_t)len && n < (int)LEN(cp); ) {
+		size_t l = utf8decode(text + k, &r, len - k);
+
+		if (!l)
+			break;
+		k += l;
+		if (r < 0x20 || (r >= 0x7f && r <= 0x9f)) {
+			n = 0;
+			break;
+		}
+		cp[n++] = r;
+	}
+	textkey = fi < 0 || (kittyfn[fi].code >= 57399 && kittyfn[fi].code <= 57416 && n > 0);
+	enterlike = fi >= 0 && (kittyfn[fi].code == 13 || kittyfn[fi].code == 9 ||
+	            kittyfn[fi].code == 127);
+	if (fi >= 0 && !textkey) {
+		key = kittyfn[fi].code;
+	} else if (fi >= 0) {
+		key = kittyfn[fi].code;
+	} else {
+		key = ksymchar(unshifted);
+		if (!key && n == 1)
+			key = towlower(cp[0]);
+		if (!key)
+			return type == 3;
+	}
+	mm = m & ~(64 | 128);
+
+	if (type == 3) {
+		if (!(f & 2))
+			return 1;
+		if ((textkey || enterlike) && !(f & 8))
+			return 1;
+	}
+	if (!(f & 8)) {
+		/* text, Enter, Tab, Backspace and keys without a number of their
+		 * own (arrows, F keys) unmodified are as they always were */
+		if (textkey && !(mm & ~1u))
+			return 0;
+		if (enterlike && !mm)
+			return 0;
+		if (fi >= 0 && kittyfn[fi].final != 'u' && !mm && type == 1)
+			return 0;
+		if (textkey)
+			m = mm;	/* no lock keys with text */
+	}
+
+	p += snprintf(p, e - p, "\033[");
+	if (fi < 0 || kittyfn[fi].final == 'u' || kittyfn[fi].code != 1 || m || type != 1)
+		p += snprintf(p, e - p, "%u", key);
+	if (textkey && fi < 0 && (f & 4)) {
+		if ((m & 1) && (shifted = ksymchar(sym)) == key)
+			shifted = 0;
+		if ((basech = ksymchar(base)) == key)
+			basech = 0;
+		if (shifted || basech) {
+			p += snprintf(p, e - p, ":");
+			if (shifted)
+				p += snprintf(p, e - p, "%u", shifted);
+			if (basech)
+				p += snprintf(p, e - p, ":%u", basech);
+		}
+	}
+	s = (f & 8) && (f & 16) && type != 3 && n > 0 ? "" : NULL;
+	if (m || type != 1 || s) {
+		p += snprintf(p, e - p, ";%u", m + 1);
+		if (type != 1)
+			p += snprintf(p, e - p, ":%d", type);
+	}
+	if (s) {
+		for (i = 0; i < n; i++)
+			p += snprintf(p, e - p, "%c%u", i ? ':' : ';', cp[i]);
+	}
+	p += snprintf(p, e - p, "%c", fi >= 0 ? kittyfn[fi].final : 'u');
+	ttywrite(buf, p - buf, 1);
+	return 1;
+}
+
+/* ---- links: Ctrl+click opens one, Ctrl over one underlines it ---- */
+
+/* the link the pointer is over while Ctrl is held: its first and last cell */
+static struct { int on, x1, y1, x2, y2; } hover;
+
+/* An address to open: of the kinds a browser or mailer takes, and a
+ * file:// one only of this machine. */
+static int
+linkok(const char *url)
+{
+	static const char *ok[] = { "https://", "http://", "ftp://", "mailto:" };
+	char host[256];
+	const char *h, *e;
+	int i;
+
+	for (i = 0; i < LEN(ok); i++)
+		if (!strncasecmp(url, ok[i], strlen(ok[i])))
+			return 1;
+	if (strncasecmp(url, "file://", 7))
+		return 0;
+	h = url + 7;
+	if (!(e = strchr(h, '/')))
+		return 0;
+	if (e == h || (e - h == 9 && !strncasecmp(h, "localhost", 9)))
+		return 1;
+	return gethostname(host, sizeof(host)) == 0 &&
+	       strlen(host) == (size_t)(e - h) && !strncasecmp(h, host, e - h);
+}
+
+/* The link opened by its own program, apart from us (no zombie is left). */
+static void
+xopenurl(const char *url)
+{
+	pid_t pid;
+
+	if (!linkok(url) || !linkopen || !*linkopen)
+		return;
+	if ((pid = fork()) == 0) {
+		setsid();
+		if (fork() == 0) {
+			int fd = open("/dev/null", O_RDWR);
+
+			if (fd >= 0) {
+				dup2(fd, 0);
+				dup2(fd, 1);
+				dup2(fd, 2);
+			}
+			execlp(linkopen, linkopen, url, (char *)NULL);
+			_exit(127);
+		}
+		_exit(0);
+	}
+	if (pid > 0)
+		waitpid(pid, NULL, 0);
+}
+
+/* Ctrl+click: the link under the pointer, if any, is opened. */
+static int
+xlinkclick(int col, int row)
+{
+	int x1, y1, x2, y2;
+	char *url = tlinkat(col, row, &x1, &y1, &x2, &y2);
+
+	if (!url)
+		return 0;
+	xopenurl(url);
+	free(url);
+	return 1;
+}
+
+/* Where the pointer is, with Ctrl held or not: the link under it is
+ * underlined. True when that changed (the window is to be drawn). */
+static int
+xlinkhover(int col, int row, int ctrl)
+{
+	int x1, y1, x2, y2, on = 0;
+	char *url = ctrl ? tlinkat(col, row, &x1, &y1, &x2, &y2) : NULL;
+
+	if (url) {
+		free(url);
+		on = 1;
+	}
+	if (on == hover.on && (!on || (x1 == hover.x1 && y1 == hover.y1 &&
+	    x2 == hover.x2 && y2 == hover.y2)))
+		return 0;
+	if (hover.on)
+		tdirtrows(hover.y1, hover.y2);
+	hover.on = on;
+	if (on) {
+		hover.x1 = x1, hover.y1 = y1, hover.x2 = x2, hover.y2 = y2;
+		tdirtrows(y1, y2);
+	}
+	return 1;
+}
+
+/* The line under the link the pointer is over, after the text is drawn. */
+static void
+xdrawhover(void)
+{
+	int y, a, b, cols = win.tw / win.cw;
+	int thick = MAX(1, (int)roundf(dc.font.height / 18.0));
+	Color *fg = &dc.col[defaultfg];
+
+	if (!hover.on)
+		return;
+	for (y = hover.y1; y <= hover.y2; y++) {
+		a = y == hover.y1 ? hover.x1 : 0;
+		b = y == hover.y2 ? hover.x2 : cols - 1;
+		XftDrawRect(xw.draw, fg, win.hborderpx + a * win.cw,
+		            win.vborderpx + y * win.ch + dc.font.ascent +
+		            MAX(1, (int)roundf(dc.font.height / 9.0)),
+		            (b - a + 1) * win.cw, thick);
+	}
+}
+
+/* ---- a notice in the window's corner, for a moment ---- */
+
+static char toast[64];
+static struct timespec toastend;
+
+static void
+xtoast(const char *msg)
+{
+	snprintf(toast, sizeof(toast), " %s ", msg);
+	clock_gettime(CLOCK_MONOTONIC, &toastend);
+	toastend.tv_nsec += 400000000L;
+	toastend.tv_sec += 1 + toastend.tv_nsec / 1000000000L;
+	toastend.tv_nsec %= 1000000000L;
+#ifdef WAYLAND
+	xw.need = 1;
+#endif
+}
+
+/* Text went to the clipboard: say so (if the user's file does not say no). */
+static void
+xcopied(const char *s)
+{
+	char msg[48];
+	size_t n = 0;
+
+	if (!copynotice || !s)
+		return;
+	for (; *s; s++)
+		n += ((uchar)*s & 0xc0) != 0x80;
+	snprintf(msg, sizeof(msg), "Copied %zu character%s", n, n == 1 ? "" : "s");
+	xtoast(msg);
+}
+
+/* True when the notice is gone now (all is drawn again); otherwise
+ * *timeout is no later than when it goes. */
+static int
+toasttick(const struct timespec *now, double *timeout)
+{
+	double left;
+
+	if (!toast[0])
+		return 0;
+	left = TIMEDIFF(toastend, (*now));
+	if (left <= 0) {
+		toast[0] = '\0';
+		return 1;
+	}
+	*timeout = *timeout < 0 ? left : MIN(*timeout, left);
+	return 0;
+}
+
+/* The notice, over the bottom right of the text, in reversed colours. */
+void
+xdrawtoast(void)
+{
+	Glyph g[LEN(toast)];
+	XftGlyphFontSpec specs[LEN(toast)];
+	int i, n = strlen(toast), cols = win.tw / win.cw, rows = win.th / win.ch;
+	int x, y, num;
+
+	xdrawhover();
+#ifdef WAYLAND
+	wldrawpreedit();
+#endif
+	if (!n || cols < n + 1 || rows < 1)
+		return;
+	x = cols - n - 1;
+	y = rows - 1;
+	for (i = 0; i < n; i++)
+		g[i] = (Glyph){ .u = (uchar)toast[i], .mode = ATTR_REVERSE | ATTR_BOLD,
+		                .fg = defaultfg, .bg = defaultbg };
+	num = xmakeglyphfontspecs(specs, g, n, x, y);
+	xdrawglyphfontspecs(specs, g[0], num, x, y);
+}
+
+/* ---- ligatures: the text of a run shaped by HarfBuzz ---- */
+
+static struct { XftFont *xfont; hb_font_t *hb; } hbfonts[8];
+static int nhbfonts;
+
+static hb_font_t *
+hbfont(XftFont *f)
+{
+	FT_Face face;
+	int i;
+
+	for (i = 0; i < nhbfonts; i++)
+		if (hbfonts[i].xfont == f)
+			return hbfonts[i].hb;
+	if (nhbfonts == LEN(hbfonts) || !(face = XftLockFace(f)))
+		return NULL;
+	hbfonts[nhbfonts].xfont = f;
+	hbfonts[nhbfonts].hb = hb_ft_font_create_referenced(face);
+	return hbfonts[nhbfonts++].hb;
+}
+
+void
+hbunloadfonts(void)
+{
+	while (nhbfonts > 0) {
+		nhbfonts--;
+		hb_font_destroy(hbfonts[nhbfonts].hb);
+		XftUnlockFace(hbfonts[nhbfonts].xfont);
+	}
+}
+
+static int
+ligchar(Rune r)
+{
+	return r < 128 && r > ' ' && strchr("!#$%&*+-./:;<=>?@\\^_|~[](){}'\"`,", r);
+}
+
+/* The glyphs of cells [0, n) of one font and look, as the font joins them. */
+static void
+hbshaperun(XftGlyphFontSpec *specs, const Rune *runes, int n)
+{
+	static hb_buffer_t *buf;
+	static const hb_feature_t nokern = { HB_TAG('k','e','r','n'), 0, 0, (unsigned)-1 };
+	static FT_UInt *got;
+	static int gotcap;
+	hb_glyph_info_t *info;
+	hb_font_t *font;
+	unsigned int i, ng;
+	FT_UInt space;
+	int join = 0;
+
+	for (i = 0; i + 1 < (unsigned)n && !join; i++)
+		join = ligchar(runes[i]) && ligchar(runes[i + 1]);
+	if (!join || !(font = hbfont(specs[0].font)))
+		return;
+	if (!buf)
+		buf = hb_buffer_create();
+	hb_buffer_clear_contents(buf);
+	hb_buffer_add_utf32(buf, runes, n, 0, n);
+	hb_buffer_set_direction(buf, HB_DIRECTION_LTR);
+	hb_buffer_guess_segment_properties(buf);
+	hb_shape(font, buf, &nokern, 1);
+	info = hb_buffer_get_glyph_infos(buf, &ng);
+	if (n > gotcap) {
+		gotcap = n;
+		got = xrealloc(got, gotcap * sizeof(*got));
+	}
+	memset(got, 0, n * sizeof(*got));
+	for (i = 0; i < ng; i++) {
+		if (!info[i].codepoint || info[i].cluster >= (unsigned)n)
+			return;	/* the font lacks something: as it was */
+		if (!got[info[i].cluster])
+			got[info[i].cluster] = info[i].codepoint;
+	}
+	/* cells joined into the glyph of one before them show nothing */
+	space = charindex(specs[0].font, ' ');
+	for (i = 0; i < (unsigned)n; i++)
+		specs[i].glyph = got[i] ? got[i] : space;
+}
+
+/* Runs of one font and look in the specs of a row segment, shaped. */
+static void
+hbligatures(XftGlyphFontSpec *specs, const Rune *runes, const Glyph **cells,
+            int n)
+{
+	int i, j;
+
+	for (i = 0; i < n; i = j) {
+		for (j = i + 1; j < n && specs[j].font && specs[j].font == specs[i].font &&
+		     !ATTRCMP(*cells[j], *cells[i]) &&
+		     !(cells[j]->mode & (ATTR_WIDE | ATTR_IMAGE)); j++)
+			;
+		if (specs[i].font && j - i >= 2 &&
+		    (specs[i].font == dc.font.match || specs[i].font == dc.bfont.match ||
+		     specs[i].font == dc.ifont.match || specs[i].font == dc.ibfont.match) &&
+		    !(cells[i]->mode & (ATTR_WIDE | ATTR_IMAGE)))
+			hbshaperun(specs + i, runes + i, j - i);
+	}
+}
+
 int
 xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x, int y)
 {
@@ -1717,6 +2480,15 @@ xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x
 	FcFontSet *fcsets[] = { NULL };
 	FcCharSet *fccharset;
 	int i, f, numspecs = 0;
+	static Rune *runes;
+	static const Glyph **cells;
+	static int cap;
+
+	if (len > cap) {
+		cap = len;
+		runes = xrealloc(runes, cap * sizeof(*runes));
+		cells = xrealloc(cells, cap * sizeof(*cells));
+	}
 
 	for (i = 0, xp = winx, yp = winy + font->ascent; i < len; ++i) {
 		/* Fetch rune and mode for current glyph. */
@@ -1740,6 +2512,8 @@ xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x
 			specs[numspecs].x = (short)xp;
 			specs[numspecs].y = (short)winy;
 			xp += win.cw * ((mode & ATTR_WIDE) ? 2.0f : 1.0f);
+			runes[numspecs] = rune;
+			cells[numspecs] = &glyphs[i];
 			numspecs++;
 			continue;
 		}
@@ -1771,6 +2545,8 @@ xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x
 			specs[numspecs].x = (short)xp;
 			specs[numspecs].y = (short)yp;
 			xp += runewidth;
+			runes[numspecs] = rune;
+			cells[numspecs] = &glyphs[i];
 			numspecs++;
 			continue;
 		}
@@ -1845,9 +2621,13 @@ xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x
 		specs[numspecs].x = (short)xp;
 		specs[numspecs].y = (short)yp;
 		xp += runewidth;
+		runes[numspecs] = rune;
+		cells[numspecs] = &glyphs[i];
 		numspecs++;
 	}
 
+	if (ligatures && numspecs > 1)
+		hbligatures(specs, runes, cells, numspecs);
 	return numspecs;
 }
 
@@ -2849,6 +3629,17 @@ kpress(XEvent *ev)
 		}
 	}
 
+	/* 2. the kitty keyboard protocol, for a program that asked */
+	if (tkbdflags()) {
+		int g = XkbGroupForCoreState(e->state), type = e->keycode == heldkey ? 2 : 1;
+
+		heldkey = e->keycode;
+		if (kittykey(ksym, XkbKeycodeToKeysym(xw.dpy, e->keycode, g, 0),
+		             XkbKeycodeToKeysym(xw.dpy, e->keycode, 0, 0), e->state,
+		             buf, len, type))
+			return;
+	}
+
 	/* 2. custom keys from config.h */
 	if ((customkey = kmap(ksym, e->state))) {
 		ttywrite(customkey, strlen(customkey), 1);
@@ -2871,6 +3662,25 @@ kpress(XEvent *ev)
 		}
 	}
 	ttywrite(buf, len, 1);
+}
+
+/* A key let go: told only to a program that asked for releases. */
+void
+krelease(XEvent *ev)
+{
+	XKeyEvent *e = &ev->xkey;
+	KeySym ksym = XLookupKeysym(e, 0);
+	int g = XkbGroupForCoreState(e->state);
+	char buf[64];
+	int len;
+
+	if (e->keycode == heldkey)
+		heldkey = 0;
+	if (!(tkbdflags() & 2) || IS_SET(MODE_KBDLOCK))
+		return;
+	len = XLookupString(e, buf, sizeof buf, &ksym, NULL);
+	kittykey(ksym, XkbKeycodeToKeysym(xw.dpy, e->keycode, g, 0),
+	         XkbKeycodeToKeysym(xw.dpy, e->keycode, 0, 0), e->state, buf, len, 3);
 }
 
 void
@@ -2908,6 +3718,27 @@ resize(XEvent *e)
 	cresize(e->xconfigure.width, e->xconfigure.height);
 }
 
+/* The user's files changed: what they set now shows. */
+void
+xuserfiles(void)
+{
+	int what = userfileschanged();
+
+	if (!what)
+		return;
+	if (reloaduserfiles(what)) {
+		usedfont = font;
+		defaultfontsize = 0;
+		xunloadfonts();
+		xloadfonts(usedfont, 0);
+	}
+	padx = padx0;
+	pady = pady0;
+	xloadcols();
+	cresize(0, 0);
+	redraw();
+}
+
 void
 run(void)
 {
@@ -2942,6 +3773,8 @@ run(void)
 		FD_ZERO(&rfd);
 		FD_SET(ttyfd, &rfd);
 		FD_SET(xfd, &rfd);
+		if (userwatch >= 0)
+			FD_SET(userwatch, &rfd);
 
 		/*
 		 * Requests out before sleeping, when any were made since the
@@ -2969,7 +3802,7 @@ run(void)
 		seltv.tv_nsec = 1E6 * (timeout - 1E3 * seltv.tv_sec);
 		tv = timeout >= 0 ? &seltv : NULL;
 
-		if (pselect(MAX(xfd, ttyfd)+1, &rfd, NULL, NULL, tv, NULL) < 0) {
+		if (pselect(MAX(MAX(xfd, ttyfd), userwatch)+1, &rfd, NULL, NULL, tv, NULL) < 0) {
 			if (errno == EINTR)
 				continue;
 			die("select failed: %s\n", strerror(errno));
@@ -2978,6 +3811,8 @@ run(void)
 
 		if (FD_ISSET(ttyfd, &rfd))
 			ttyread();
+		if (userwatch >= 0 && FD_ISSET(userwatch, &rfd))
+			xuserfiles();
 
 		xev = 0;
 		while (FD_ISSET(xfd, &rfd) ? XPending(xw.dpy)
@@ -3030,7 +3865,10 @@ run(void)
 			}
 		}
 
-		draw();
+		if (toasttick(&now, &timeout))
+			redraw();
+		else
+			draw();
 		XFlush(xw.dpy);
 		drawing = 0;
 	}

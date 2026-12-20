@@ -21,6 +21,10 @@
 #include <sys/prctl.h>
 #include <sys/select.h>
 #include <sys/timerfd.h>
+#include <sys/wait.h>
+#include <strings.h>
+#include <wctype.h>
+#include <wchar.h>
 #include <time.h>
 #include <unistd.h>
 #include <libgen.h>
@@ -43,6 +47,7 @@
 #include "fractional-scale-v1.h"
 #include "primary-selection-unstable-v1.h"
 #include "cursor-shape-v1.h"
+#include "text-input-unstable-v3.h"
 
 /* the X names config.h and the code taken from x.c use */
 typedef uint32_t KeySym;
@@ -90,3 +95,5 @@ typedef struct { XftFont *font; FT_UInt glyph; short x, y; } XftGlyphFontSpec;
 #define XftColorFree(d, v, c, col)
 #define XftXlfdParse(s, a, b) NULL
 
+#include <hb.h>
+#include <hb-ft.h>

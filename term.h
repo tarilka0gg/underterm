@@ -79,6 +79,7 @@ typedef uint_least32_t Rune;
 typedef struct {
 	Rune u;           /* character code */
 	ushort mode;      /* attribute flags */
+	ushort link;      /* a link (OSC 8) the cell belongs to: tlinkat; 0 none */
 	uint32_t fg;      /* foreground  */
 	uint32_t bg;      /* background  */
 	uint32_t decor;   /* decoration (like underline) */
@@ -127,8 +128,12 @@ int selected(int, int);
 char *getsel(void);
 
 Glyph getglyphat(int, int);
+char *tlinkat(int, int, int *, int *, int *, int *);
+void tdirtrows(int, int);
+int tkbdflags(void);
 
 size_t utf8encode(Rune, char *);
+size_t utf8decode(const char *, Rune *, size_t);
 
 void *xmalloc(size_t);
 void *xrealloc(void *, size_t);

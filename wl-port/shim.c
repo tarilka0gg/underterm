@@ -3,106 +3,6 @@
  * from a fontconfig pattern, glyphs and rectangles put on the picture of
  * the window (xw.buf) with pixman.
  */
-/*
- * A settings file of the user: the one $`env` names, or
- * ~/.config/underterm/`name`, or where st-fast had it, ~/.config/st/`name`.
- * False when there is none.
- */
-static int
-userfile(const char *env, const char *name, char *path, size_t size)
-{
-	const char *set = getenv(env), *home = getenv("HOME");
-
-	if (set && *set) {
-		snprintf(path, size, "%s", set);
-		return 1;
-	}
-	if (!home)
-		return 0;
-	snprintf(path, size, "%s/.config/underterm/%s", home, name);
-	if (access(path, R_OK) == 0)
-		return 1;
-	snprintf(path, size, "%s/.config/st/%s", home, name);
-	return access(path, R_OK) == 0;
-}
-
-/*
- * Colours from a file, over those of config.h: $UNDERTERM_COLORS, or
- * ~/.config/underterm/colors. Lines as in a Ghostty theme: "palette = N=#rrggbb",
- * "background = #rrggbb", "foreground", "cursor-color", "cursor-text".
- */
-static char *usercol[260];
-static char colorfile[PATH_MAX]; /* where they were read from, links followed */
-
-/* Room left around the text, in pixels: ours (padx0, pady0 as set, at scale 1). */
-static int padx, pady, padx0, pady0;
-
-/*
- * Settings of this machine, over those of config.h: $UNDERTERM_CONFIG, or
- * ~/.config/underterm/config. "key = value" lines: font (a fontconfig pattern),
- * padding-x, padding-y, bold-is-bright (true/false), braille-dot (0.1-1).
- */
-static void
-loaduserconfig(void)
-{
-	char path[PATH_MAX], line[512], key[32], val[400];
-	FILE *f;
-
-	if (!userfile("UNDERTERM_CONFIG", "config", path, sizeof(path)))
-		return;
-	if (!(f = fopen(path, "r")))
-		return;
-	while (fgets(line, sizeof(line), f)) {
-		if (line[0] == '#' ||
-		    sscanf(line, " %31[a-z-] = %399[^\n]", key, val) != 2)
-			continue;
-		if (!strcmp(key, "font"))
-			font = xstrdup(val);
-		else if (!strcmp(key, "padding-x"))
-			padx0 = MAX(0, atoi(val));
-		else if (!strcmp(key, "padding-y"))
-			pady0 = MAX(0, atoi(val));
-		else if (!strcmp(key, "bold-is-bright"))
-			boldbright = !strcmp(val, "true") || atoi(val);
-		else if (!strcmp(key, "faint-blend"))
-			faintblend = !strcmp(val, "true") || atoi(val);
-		else if (!strcmp(key, "braille-dot"))
-			brailledot = MIN(1.0, MAX(0.1, atof(val)));
-	}
-	fclose(f);
-}
-
-static void
-loadusercolors(void)
-{
-	char path[PATH_MAX], line[256], key[32], val[64];
-	FILE *f;
-	int n;
-
-	if (!userfile("UNDERTERM_COLORS", "colors", path, sizeof(path)))
-		return;
-	if (!realpath(path, colorfile))
-		colorfile[0] = '\0';
-	if (!(f = fopen(path, "r")))
-		return;
-	while (fgets(line, sizeof(line), f)) {
-		if (sscanf(line, " palette = %d = %63s", &n, val) == 2) {
-			;
-		} else if (sscanf(line, " %31[a-z-] = %63s", key, val) == 2) {
-			n = !strcmp(key, "background") ? (int)defaultbg
-			  : !strcmp(key, "foreground") ? (int)defaultfg
-			  : !strcmp(key, "cursor-color") ? (int)defaultcs
-			  : !strcmp(key, "cursor-text") ? (int)defaultrcs : -1;
-		} else {
-			continue;
-		}
-		if (n < 0 || n >= (int)LEN(usercol) || val[0] != '#')
-			continue;
-		free(usercol[n]);
-		usercol[n] = xstrdup(val);
-	}
-	fclose(f);
-}
 
 static void wsync(int, int);
 
@@ -632,3 +532,11 @@ XftFontOpenPattern(Display *d, FcPattern *p)
 	return f;
 }
 
+/* The face under a font, for HarfBuzz: ours stays open as long as the font. */
+static FT_Face
+XftLockFace(XftFont *f)
+{
+	return f->face;
+}
+
+#define XftUnlockFace(f)

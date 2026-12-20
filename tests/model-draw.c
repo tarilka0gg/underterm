@@ -5,6 +5,7 @@ static Glyph shadow[128][512]; static char cur[128][512]; static long moved, dra
 int gr_image_count(void) { return 0; }
 int xstartdraw(void) { return 1; }
 void xfinishdraw(void) {}
+void xdrawtoast(void) {}
 static char selsh[128][512];
 void xdrawline_back(Line l, int x1, int y, int x2) { int x; for (x = x1; x < x2; x++) { shadow[y][x] = l[x]; cur[y][x] = 0; selsh[y][x] = selected(x, y); } drawn++; }
 static int dbg;

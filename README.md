@@ -18,9 +18,16 @@ What it does:
 - **Scrollback** of 100,000 lines (set at build time) that scrolls line by line and re-wraps when the window changes size.
 - **Synchronized output**, so full-screen programs redraw without tearing.
 - **Prompt marks** (OSC 133): Ctrl+Shift+Up and Ctrl+Shift+Down jump to the prompt before and after.
+- **Ligatures**: `->`, `=>`, `!=` and the like as the font joins them (HarfBuzz); only runs with such pairs are shaped, so plain text costs nothing more.
+- **Kitty keyboard protocol**, for programs that ask for it (Neovim, Helix, fish, kakoune): Ctrl+I apart from Tab, key releases, all modifiers.
+- **Clickable links**: Ctrl+click opens an address written in the text or a link a program marked (OSC 8, as `ls --hyperlink` prints); on Wayland, holding Ctrl over one underlines it.
+- **A notice when text is copied**, in the bottom right corner for a moment.
+- **Drag and drop**: dropped files come in as their paths, quoted for the shell.
+- **Input methods** for other scripts: text-input-v3 on Wayland (fcitx5, IBus), XIM on X11.
+- **Settings read again when they change**: edit the settings or colour file and the open windows follow.
 - **True colour**, 256 colours, bold, faint, italic, underline styles and colours, wide and combining characters, colour emoji.
 - **Quiet when idle:** nothing is drawn and nothing wakes up while the screen does not change; a spare buffer is given back after two seconds.
-- On Wayland: fractional scaling, Braille and block characters drawn by the terminal itself (no gaps in art), a settings file and a colour file that is read again when it changes, Ctrl shortcuts that work on non-Latin keyboard layouts, primary selection and clipboard.
+- On Wayland: fractional scaling, Braille and block characters drawn by the terminal itself (no gaps in art), Ctrl shortcuts that work on non-Latin keyboard layouts, primary selection and clipboard.
 
 In process lists (`ps`, `btop`) both programs appear under the short name `undtrm`.
 
@@ -36,12 +43,12 @@ What each has, as shipped:
 | Draws with | CPU | CPU (Xft) | GPU (OpenGL) | GPU (OpenGL) |
 | Pictures (kitty graphics protocol) | yes, also from shared memory | no | yes (it is kitty's protocol) | no |
 | Scrollback | 100,000 lines, re-wrapped on resize | none without a patch | 2,000 lines by default | 10,000 lines by default |
-| Settings | a small file on Wayland; `config.h` and a rebuild for keys | `config.h` and a rebuild | a file, read again on request | a file, read again when it changes |
+| Settings | a small file, read again when it changes; `config.h` and a rebuild for keys | `config.h` and a rebuild | a file, read again on request | a file, read again when it changes |
 | Drag and drop of files and text | yes, files as quoted paths | no | yes | yes |
 | Tabs and splits | no | no | yes | no |
-| Ligatures | no | no | yes | no |
-| Kitty keyboard protocol | no | no | yes | yes |
-| Clickable links | no | no | yes | yes |
+| Ligatures | yes | no | yes | no |
+| Kitty keyboard protocol | yes | no | yes | yes |
+| Clickable links | yes, Ctrl+click (also OSC 8) | no | yes | yes |
 
 Measured on one machine (Intel i7-14650HX laptop, niri on Wayland, a 1013x1066 window at scale 1.25, JetBrains Mono, each terminal with its default settings apart from the font):
 
@@ -70,7 +77,7 @@ tar xf underterm-1.0.1-linux-x86_64.tar.xz
 underterm-1.0.1-linux-x86_64/install.sh      # into ~/.local: programs, terminal description, menu entry, icon
 ```
 
-It needs glibc 2.38 or newer (Ubuntu 24.04, Debian 13, Fedora 39 and later) and the usual desktop libraries: Wayland, xkbcommon, pixman, fontconfig, freetype and libpng for `underterm`; Xlib, Xft and imlib2 for `underterm-x11`.
+It needs glibc 2.38 or newer (Ubuntu 24.04, Debian 13, Fedora 39 and later) and the usual desktop libraries: Wayland, xkbcommon, pixman, fontconfig, freetype, HarfBuzz and libpng for `underterm`; Xlib, Xft, HarfBuzz and imlib2 for `underterm-x11`.
 
 ## Build
 
@@ -86,14 +93,14 @@ sudo make install
 
 | Build | Needs |
 |---|---|
-| Wayland | wayland-client and wayland-cursor 1.21 or newer, wayland-protocols 1.32 or newer, wayland-scanner, xkbcommon, pixman, fontconfig, freetype, libpng, zlib; at build time also python3 and the Xlib headers (for key names; nothing of X is linked) |
-| X11 | Xlib, Xft, Xrender, Xext, xcb, xcb-shm, imlib2, fontconfig, freetype, zlib |
+| Wayland | wayland-client and wayland-cursor 1.21 or newer, wayland-protocols 1.32 or newer, wayland-scanner, xkbcommon, pixman, fontconfig, freetype, HarfBuzz, libpng, zlib; at build time also python3 and the Xlib headers (for key names; nothing of X is linked) |
+| X11 | Xlib, Xft, Xrender, Xext, xcb, xcb-shm, imlib2, fontconfig, freetype, HarfBuzz, zlib |
 
 `make install` also installs the terminal description `underterm.info` (with `tic` from ncurses), a desktop entry and an icon.
 
-## Settings (Wayland)
+## Settings
 
-Two optional files in `~/.config/underterm/`, read at start; the colour file is read again whenever it changes.
+Two optional files in `~/.config/underterm/`. Both are read at start and again whenever they change: open windows take the new font, padding, colours and the rest at once. A line left out means the value of `config.h`.
 
 `config`:
 
@@ -104,6 +111,12 @@ padding-y = 10
 bold-is-bright = false
 faint-blend = true
 braille-dot = 0.36
+# "->" and the like joined, as the font does it
+ligatures = true
+# "Copied 12 characters" in the corner after a copy
+copy-notice = true
+# what opens a Ctrl+clicked link
+link-open = xdg-open
 ```
 
 `colors`, in the syntax of a Ghostty theme (it may be a link to one):
@@ -115,7 +128,7 @@ foreground = #f2ecff
 cursor-color = #f2ecff
 ```
 
-`$UNDERTERM_CONFIG` and `$UNDERTERM_COLORS` name other files. The X11 program takes everything from `config.h`.
+`$UNDERTERM_CONFIG` and `$UNDERTERM_COLORS` name other files. Both programs read them; padding and Braille drawing apply to the Wayland one.
 
 ## Keys
 
@@ -127,6 +140,7 @@ cursor-color = #f2ecff
 | Shift+PageUp / PageDown, wheel | scroll back |
 | Ctrl+Shift+Up / Down | to the prompt before / after |
 | Ctrl+- / Ctrl+= / Ctrl+0 | smaller / larger / default font |
+| Ctrl+click | opens the link under the pointer |
 
 For the prompt jump the shell has to mark its prompts. In zsh:
 

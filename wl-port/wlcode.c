@@ -319,6 +319,7 @@ clipcopy(const Arg *dummy)
 	if (xsel.primary == NULL)
 		return;
 	xsel.clipboard = xstrdup(xsel.primary);
+	xcopied(xsel.clipboard);
 	if (!xw.ddm || !xw.dd)
 		return;
 	xw.clipsrc = wl_data_device_manager_create_data_source(xw.ddm);
@@ -791,10 +792,132 @@ xsettitle(char *p)
 		xdg_toplevel_set_title(xw.toplevel, p);
 }
 
+/* The cursor is somewhere else: the input method shows its window there. */
+static void
+wlimspot(void)
+{
+	if (!xw.ti || !xw.tion)
+		return;
+	zwp_text_input_v3_set_cursor_rectangle(xw.ti,
+			(win.hborderpx + xw.spotx * win.cw) * 120 / xw.scale,
+			(win.vborderpx + xw.spoty * win.ch) * 120 / xw.scale,
+			win.cw * 120 / xw.scale, win.ch * 120 / xw.scale);
+	zwp_text_input_v3_commit(xw.ti);
+}
+
 void
 xximspot(int x, int y)
 {
+	xw.spotx = x;
+	xw.spoty = y;
+	wlimspot();
 }
+
+/* What the input method is composing, at the cursor, underlined. */
+static void
+wldrawpreedit(void)
+{
+	Glyph g[256];
+	XftGlyphFontSpec specs[256];
+	const char *s;
+	int n = 0, x = xw.spotx, y = xw.spoty, cols = win.tw / win.cw, num, w;
+	size_t l;
+	Rune r;
+
+	if (!xw.preedit || !*xw.preedit)
+		return;
+	for (s = xw.preedit; *s && n < (int)LEN(g) - 1; s += l) {
+		if (!(l = utf8decode(s, &r, strlen(s))))
+			break;
+		w = wcwidth(r) == 2 ? 2 : 1;
+		if (x + n + w > cols)
+			break;
+		g[n++] = (Glyph){ .u = r, .mode = ATTR_UNDERLINE | (w == 2 ? ATTR_WIDE : 0),
+		                  .fg = defaultfg, .bg = defaultbg,
+		                  .decor = DECOR_DEFAULT_COLOR };
+		if (w == 2)
+			g[n++] = (Glyph){ .mode = ATTR_WDUMMY };
+	}
+	if (!n)
+		return;
+	num = xmakeglyphfontspecs(specs, g, n, x, y);
+	xdrawglyphfontspecs(specs, g[0], num, x, y);
+}
+
+static void
+tienter(void *data, struct zwp_text_input_v3 *ti, struct wl_surface *s)
+{
+	zwp_text_input_v3_enable(ti);
+	zwp_text_input_v3_set_content_type(ti,
+			ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE,
+			ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_TERMINAL);
+	xw.tion = 1;
+	wlimspot();	/* commits */
+}
+
+static void
+tileave(void *data, struct zwp_text_input_v3 *ti, struct wl_surface *s)
+{
+	zwp_text_input_v3_disable(ti);
+	zwp_text_input_v3_commit(ti);
+	xw.tion = 0;
+	if (xw.preedit) {
+		free(xw.preedit);
+		xw.preedit = NULL;
+		tdirtrows(xw.prerow, xw.prerow);
+		xw.need = 1;
+	}
+}
+
+static void
+tipreedit(void *data, struct zwp_text_input_v3 *ti, const char *text,
+		int32_t begin, int32_t end)
+{
+	free(xw.nextpreedit);
+	xw.nextpreedit = text ? xstrdup(text) : NULL;
+}
+
+static void
+ticommit(void *data, struct zwp_text_input_v3 *ti, const char *text)
+{
+	free(xw.nextcommit);
+	xw.nextcommit = text ? xstrdup(text) : NULL;
+}
+
+static void
+tidelete(void *data, struct zwp_text_input_v3 *ti, uint32_t before,
+		uint32_t after)
+{
+	/* a terminal has no text around the cursor to give */
+}
+
+static void
+tidone(void *data, struct zwp_text_input_v3 *ti, uint32_t serial)
+{
+	if (xw.preedit)
+		tdirtrows(xw.prerow, xw.prerow);
+	free(xw.preedit);
+	xw.preedit = xw.nextpreedit;
+	xw.nextpreedit = NULL;
+	xw.prerow = xw.spoty;
+	if (xw.nextcommit) {
+		ttywrite(xw.nextcommit, strlen(xw.nextcommit), 1);
+		free(xw.nextcommit);
+		xw.nextcommit = NULL;
+	}
+	if (xw.preedit)
+		tdirtrows(xw.prerow, xw.prerow);
+	xw.need = 1;
+}
+
+static const struct zwp_text_input_v3_listener tilistener = {
+	.enter = tienter,
+	.leave = tileave,
+	.preedit_string = tipreedit,
+	.commit_string = ticommit,
+	.delete_surrounding_text = tidelete,
+	.done = tidone,
+};
 
 void
 xsetpointermotion(int set)
@@ -814,6 +937,8 @@ xbell(void)
 
 /* ---- the keyboard ---- */
 
+static int wlhover(void);
+
 void
 kpress(KeySym ksym, uint state, char *buf, int len)
 {
@@ -831,6 +956,10 @@ kpress(KeySym ksym, uint state, char *buf, int len)
 			return;
 		}
 	}
+
+	/* 2. the kitty keyboard protocol, for a program that asked */
+	if (kittykey(ksym, xw.kunshifted, xw.kbase, state, buf, len, xw.ktype))
+		return;
 
 	/* 2. custom keys from config.h */
 	if ((customkey = kmap(ksym, state))) {
@@ -856,6 +985,37 @@ kpress(KeySym ksym, uint state, char *buf, int len)
 	ttywrite(buf, len, 1);
 }
 
+/* The key in its layout without Shift, and in the first layout. */
+static void
+wlkeybase(xkb_keycode_t code)
+{
+	const xkb_keysym_t *syms;
+	xkb_layout_index_t l = xkb_state_key_get_layout(xw.xstate, code);
+
+	xw.kunshifted = xkb_keymap_key_get_syms_by_level(xw.keymap, code, l, 0,
+			&syms) > 0 ? syms[0] : 0;
+	xw.kbase = xkb_keymap_key_get_syms_by_level(xw.keymap, code, 0, 0,
+			&syms) > 0 ? syms[0] : 0;
+}
+
+/* A key let go: told only to a program that asked for releases. */
+static void
+wlkeyup(xkb_keycode_t code)
+{
+	char buf[64];
+	int len;
+
+	if (!(tkbdflags() & 2) || IS_SET(MODE_KBDLOCK))
+		return;
+	wlkeybase(code);
+	len = xkb_state_key_get_utf8(xw.xstate, code, buf, sizeof(buf));
+	if (len >= (int)sizeof(buf))
+		len = 0;
+	kittykey(xkb_state_key_get_one_sym(xw.xstate, code), xw.kunshifted,
+	         xw.kbase, xw.mods, buf, len, 3);
+	xw.need = 1;
+}
+
 /* A key went down, or is held and repeats. */
 static void
 wlkey(xkb_keycode_t code)
@@ -863,6 +1023,8 @@ wlkey(xkb_keycode_t code)
 	char buf[64];
 	int len = -1;
 	xkb_keysym_t sym = xkb_state_key_get_one_sym(xw.xstate, code);
+
+	wlkeybase(code);
 
 	if (xw.cstate && xkb_compose_state_feed(xw.cstate, sym) == XKB_COMPOSE_FEED_ACCEPTED) {
 		switch (xkb_compose_state_get_status(xw.cstate)) {
@@ -978,6 +1140,7 @@ kbkey(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t time,
 	if (state != WL_KEYBOARD_KEY_STATE_PRESSED) {
 		if (code == xw.repkey)
 			wlrepeat(0);
+		wlkeyup(code);
 		return;
 	}
 	xw.serial = serial;
@@ -1007,6 +1170,9 @@ kbmods(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t depressed,
 				XKB_STATE_MODS_EFFECTIVE) > 0)
 			xw.mods |= names[i].mask;
 	}
+	/* Ctrl pressed or let go over a link */
+	if (wlhover())
+		xw.need = 1;
 }
 
 static void
@@ -1042,10 +1208,27 @@ ptrevent(int type, uint button, uint32_t time)
 	} else if (buttons || (xw.ptrmotion && IS_SET(MODE_MOUSE))) {
 		/* as X sends motion: with a button held, or when asked for */
 		bmotion(&e);
-	} else {
+	} else if (!wlhover()) {
 		return;
 	}
 	xw.need = 1;
+}
+
+/* The link under the pointer, with Ctrl held, is underlined and the
+ * pointer is a hand over it. True when that changed. */
+static int
+wlhover(void)
+{
+	XEvent e = { .xbutton = { .x = xw.px, .y = xw.py } };
+	int was = hover.on;
+
+	if (!xw.inside || !xlinkhover(evcol(&e), evrow(&e), xw.mods & ControlMask))
+		return 0;
+	if (was != hover.on && xw.shapedev)
+		wp_cursor_shape_device_v1_set_shape(xw.shapedev, xw.ptrserial,
+				hover.on ? WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER
+				         : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT);
+	return 1;
 }
 
 static void
@@ -1083,6 +1266,8 @@ ptrenter(void *data, struct wl_pointer *p, uint32_t serial,
 	xw.ptrserial = serial;
 	xw.px = wl_fixed_to_double(x) * xw.scale / 120;
 	xw.py = wl_fixed_to_double(y) * xw.scale / 120;
+	xw.inside = 1;
+	hover.on = 0;
 	ptrcursor();
 }
 
@@ -1090,6 +1275,11 @@ static void
 ptrleave(void *data, struct wl_pointer *p, uint32_t serial,
 		struct wl_surface *s)
 {
+	if (hover.on) {
+		xlinkhover(0, 0, 0);
+		xw.need = 1;
+	}
+	xw.inside = 0;
 }
 
 static void
@@ -1319,6 +1509,8 @@ regglobal(void *data, struct wl_registry *r, uint32_t name, const char *iface,
 		xw.psm = wl_registry_bind(r, name, &zwp_primary_selection_device_manager_v1_interface, 1);
 	else if (!strcmp(iface, wp_cursor_shape_manager_v1_interface.name))
 		xw.shapemgr = wl_registry_bind(r, name, &wp_cursor_shape_manager_v1_interface, 1);
+	else if (!strcmp(iface, zwp_text_input_manager_v3_interface.name))
+		xw.timgr = wl_registry_bind(r, name, &zwp_text_input_manager_v3_interface, 1);
 }
 
 static void
@@ -1331,50 +1523,24 @@ static const struct wl_registry_listener reglistener = {
 	.global_remove = regremove,
 };
 
-/*
- * The file of colours is watched (its directory: such files are replaced,
- * not written in place): a theme that changes shows in the windows open.
- */
-static int colorwatch = -1;
-
+/* The user's files changed: what they set now shows. */
 static void
-wlwatchcolors(void)
+wluserfiles(void)
 {
-	char dir[PATH_MAX];
+	int what = userfileschanged();
 
-	if (!colorfile[0])
+	if (!what)
 		return;
-	snprintf(dir, sizeof(dir), "%s", colorfile);
-	if ((colorwatch = inotify_init1(IN_NONBLOCK | IN_CLOEXEC)) < 0)
-		return;
-	if (inotify_add_watch(colorwatch, dirname(dir),
-			IN_CLOSE_WRITE | IN_MOVED_TO) < 0) {
-		close(colorwatch);
-		colorwatch = -1;
+	if (reloaduserfiles(what)) {
+		usedfont = font;
+		defaultfontsize = 0;
+		xunloadfonts();
+		xloadfonts(usedfont, 0);
 	}
-}
-
-static void
-wlcolorschanged(void)
-{
-	char buf[4096];
-	const char *name = strrchr(colorfile, '/');
-	struct inotify_event *ev;
-	ssize_t n, i;
-	int ours = 0;
-
-	name = name ? name + 1 : colorfile;
-	while ((n = read(colorwatch, buf, sizeof(buf))) > 0) {
-		for (i = 0; i + (ssize_t)sizeof(*ev) <= n; i += sizeof(*ev) + ev->len) {
-			ev = (struct inotify_event *)(buf + i);
-			if (ev->len && !strcmp(ev->name, name))
-				ours = 1;
-		}
-	}
-	if (!ours)
-		return;
-	loadusercolors();
+	padx = (padx0 * xw.scale + 60) / 120;
+	pady = (pady0 * xw.scale + 60) / 120;
 	xloadcols();
+	wlsize(0, 0, 1);
 	redraw();
 	xw.need = 1;
 }
@@ -1414,7 +1580,7 @@ xinit(int cols, int rows)
 	/* colors */
 	loadusercolors();
 	xloadcols();
-	wlwatchcolors();
+	watchuserfiles();
 
 	win.w = 2 * borderpx + cols * win.cw;
 	win.h = 2 * borderpx + rows * win.ch;
@@ -1426,6 +1592,7 @@ xinit(int cols, int rows)
 			XKB_COMPOSE_COMPILE_NO_FLAGS);
 	if (xw.ctable)
 		xw.cstate = xkb_compose_state_new(xw.ctable, XKB_COMPOSE_STATE_NO_FLAGS);
+	xw.ktype = 1;
 	xw.repfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
 	xw.rate = 25;
 	xw.delay = 400;
@@ -1440,6 +1607,10 @@ xinit(int cols, int rows)
 					xw.psm, xw.seat);
 			zwp_primary_selection_device_v1_add_listener(xw.psd,
 					&psdlistener, NULL);
+		}
+		if (xw.timgr) {
+			xw.ti = zwp_text_input_manager_v3_get_text_input(xw.timgr, xw.seat);
+			zwp_text_input_v3_add_listener(xw.ti, &tilistener, NULL);
 		}
 	}
 
@@ -1495,7 +1666,7 @@ run(void)
 	/* the window is on the screen once it has a first picture: drawn now,
 	 * not when the program in it first writes (a quiet one left it unseen) */
 	xw.need = 1;
-	maxfd = MAX(MAX(MAX(wfd, ttyfd), xw.repfd), colorwatch);
+	maxfd = MAX(MAX(MAX(wfd, ttyfd), xw.repfd), userwatch);
 
 	for (timeout = -1, drawing = 0, lastblink = (struct timespec){0};;) {
 		/* what is already read is handled before sleeping */
@@ -1508,8 +1679,8 @@ run(void)
 		FD_SET(ttyfd, &rfd);
 		FD_SET(wfd, &rfd);
 		FD_SET(xw.repfd, &rfd);
-		if (colorwatch >= 0)
-			FD_SET(colorwatch, &rfd);
+		if (userwatch >= 0)
+			FD_SET(userwatch, &rfd);
 
 		if (xw.need)
 			timeout = 0;
@@ -1555,13 +1726,18 @@ run(void)
 		if (wl_display_dispatch_pending(xw.dpy) < 0)
 			die("the connection to the compositor was lost\n");
 		if (FD_ISSET(xw.repfd, &rfd) &&
-		    read(xw.repfd, &expired, sizeof(expired)) > 0 && xw.repkey)
+		    read(xw.repfd, &expired, sizeof(expired)) > 0 && xw.repkey) {
+			xw.ktype = 2;
 			wlkey(xw.repkey);
+			xw.ktype = 1;
+		}
 
 		if (FD_ISSET(ttyfd, &rfd))
 			ttyread();
-		if (colorwatch >= 0 && FD_ISSET(colorwatch, &rfd))
-			wlcolorschanged();
+		if (userwatch >= 0 && FD_ISSET(userwatch, &rfd)) {
+			wluserfiles();
+			maxfd = MAX(maxfd, userwatch);
+		}
 
 		xev = xw.need;
 		xw.need = 0;
@@ -1614,7 +1790,10 @@ run(void)
 			}
 		}
 
-		draw();
+		if (toasttick(&now, &timeout))
+			redraw();
+		else
+			draw();
 		drawing = 0;
 	}
 }

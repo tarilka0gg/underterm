@@ -20,14 +20,14 @@ HISTSIZE = 100000
 STCPPFLAGS = -DVERSION=\"$(VERSION)\" -D_XOPEN_SOURCE=600 -DHISTSIZE=$(HISTSIZE)
 
 # Wayland
-WLPKGS = wayland-client wayland-cursor xkbcommon pixman-1 fontconfig freetype2 libpng zlib
+WLPKGS = wayland-client wayland-cursor xkbcommon pixman-1 fontconfig freetype2 harfbuzz libpng zlib
 WLPROTODIR = /usr/share/wayland-protocols
 WLCFLAGS = -O2 -DWAYLAND -Iwlobj -I. `$(PKG_CONFIG) --cflags $(WLPKGS)` \
 	$(STCPPFLAGS) -D_GNU_SOURCE $(CPPFLAGS) $(CFLAGS)
 WLLIBS = -lm -lrt -lutil `$(PKG_CONFIG) --libs $(WLPKGS)` $(LDFLAGS)
 
 # X11
-X11PKGS = imlib2 zlib fontconfig freetype2
+X11PKGS = imlib2 zlib fontconfig freetype2 harfbuzz
 X11CFLAGS = -O3 -flto -I$(X11INC) `$(PKG_CONFIG) --cflags $(X11PKGS)` \
 	$(STCPPFLAGS) $(CPPFLAGS) $(CFLAGS)
 X11LIBS = -O3 -flto -L$(X11LIB) -lm -lrt -lX11 -lXext -lutil -lXft -lXrender \
