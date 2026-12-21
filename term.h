@@ -96,6 +96,7 @@ typedef union {
 } Arg;
 
 void die(const char *, ...);
+void complain(const char *, ...);
 void redraw(void);
 void draw(void);
 

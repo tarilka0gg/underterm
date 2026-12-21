@@ -772,6 +772,33 @@ die(const char *errstr, ...)
 	exit(1);
 }
 
+/*
+ * What a program sent that is not known here: said only when asked for,
+ * with UNDERTERM_DEBUG set. (It went to stderr always: a window started
+ * from another terminal wrote all of it there.)
+ */
+static int
+complaining(void)
+{
+	static int on = -1;
+
+	if (on < 0)
+		on = getenv("UNDERTERM_DEBUG") != NULL;
+	return on;
+}
+
+void
+complain(const char *fmt, ...)
+{
+	va_list ap;
+
+	if (!complaining())
+		return;
+	va_start(ap, fmt);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+}
+
 void
 execsh(char *cmd, char **args)
 {
@@ -2393,7 +2420,7 @@ tdefcolor(const int *attr, uint32_t sub, int *npar, int l)
 	switch (attr[*npar + 1]) {
 	case 2: /* direct color in RGB space */
 		if (*npar + 4 >= l) {
-			fprintf(stderr,
+			complain(
 				"erresc(38): Incorrect number of parameters (%d)\n",
 				*npar);
 			break;
@@ -2403,21 +2430,21 @@ tdefcolor(const int *attr, uint32_t sub, int *npar, int l)
 		b = attr[*npar + 4];
 		*npar += 4;
 		if (!BETWEEN(r, 0, 255) || !BETWEEN(g, 0, 255) || !BETWEEN(b, 0, 255))
-			fprintf(stderr, "erresc: bad rgb color (%u,%u,%u)\n",
+			complain( "erresc: bad rgb color (%u,%u,%u)\n",
 				r, g, b);
 		else
 			idx = TRUECOLOR(r, g, b);
 		break;
 	case 5: /* indexed color */
 		if (*npar + 2 >= l) {
-			fprintf(stderr,
+			complain(
 				"erresc(38): Incorrect number of parameters (%d)\n",
 				*npar);
 			break;
 		}
 		*npar += 2;
 		if (!BETWEEN(attr[*npar], 0, 255))
-			fprintf(stderr, "erresc: bad fgcolor %d\n", attr[*npar]);
+			complain( "erresc: bad fgcolor %d\n", attr[*npar]);
 		else
 			idx = attr[*npar];
 		break;
@@ -2426,8 +2453,8 @@ tdefcolor(const int *attr, uint32_t sub, int *npar, int l)
 	case 3: /* direct color in CMY space */
 	case 4: /* direct color in CMYK space */
 	default:
-		fprintf(stderr,
-		         "erresc(38): gfx attr %d unknown\n", attr[*npar]);
+		complain(
+		        "erresc(38): gfx attr %d unknown\n", attr[*npar]);
 		break;
 	}
 
@@ -2479,7 +2506,7 @@ tsetattr(const int *attr, uint32_t sub, int l)
 					term.c.attr.mode &= ~ATTR_UNDERLINE;
 					tsetdecorstyle(&term.c.attr, 0);
 				} else {
-					fprintf(stderr,
+					complain(
 						"erresc: unknown underline "
 						"style %d\n",
 						idx);
@@ -2553,7 +2580,7 @@ tsetattr(const int *attr, uint32_t sub, int l)
 			} else if (BETWEEN(attr[i], 100, 107)) {
 				term.c.attr.bg = attr[i] - 100 + 8;
 			} else {
-				fprintf(stderr,
+				complain(
 					"erresc(default): gfx attr %d unknown\n",
 					attr[i]);
 				csidump();
@@ -2683,7 +2710,7 @@ tsetmode(int priv, int set, const int *args, int narg)
 				      codes. */
 				break;
 			default:
-				fprintf(stderr,
+				complain(
 					"erresc: unknown private set/reset mode %d\n",
 					*args);
 				break;
@@ -2705,7 +2732,7 @@ tsetmode(int priv, int set, const int *args, int narg)
 				MODBIT(term.mode, set, MODE_CRLF);
 				break;
 			default:
-				fprintf(stderr,
+				complain(
 					"erresc: unknown set/reset mode %d\n",
 					*args);
 				break;
@@ -2732,7 +2759,7 @@ csihandle(void)
 	switch (csiescseq.mode[0]) {
 	default:
 	unknown:
-		fprintf(stderr, "erresc: unknown csi ");
+		complain( "erresc: unknown csi ");
 		csidump();
 		/* die(""); */
 		break;
@@ -2995,6 +3022,8 @@ csidump(void)
 	size_t i;
 	uint c;
 
+	if (!complaining())
+		return;
 	fprintf(stderr, "ESC[");
 	for (i = 0; i < csiescseq.len; i++) {
 		c = csiescseq.buf[i] & 0xff;
@@ -3027,7 +3056,7 @@ osc_color_response(int num, int index, int is_osc4)
 	unsigned char r, g, b;
 
 	if (xgetcolor(is_osc4 ? num : index, &r, &g, &b)) {
-		fprintf(stderr, "erresc: failed to fetch %s color %d\n",
+		complain( "erresc: failed to fetch %s color %d\n",
 		        is_osc4 ? "osc4" : "osc",
 		        is_osc4 ? num : index);
 		return;
@@ -3098,7 +3127,7 @@ strhandle(void)
 					xsetsel(dec);
 					xclipcopy();
 				} else {
-					fprintf(stderr, "erresc: invalid base64\n");
+					complain( "erresc: invalid base64\n");
 				}
 			}
 			return;
@@ -3114,7 +3143,7 @@ strhandle(void)
 			if (!strcmp(p, "?")) {
 				osc_color_response(par, osc_table[j].idx, 0);
 			} else if (xsetcolorname(osc_table[j].idx, p)) {
-				fprintf(stderr, "erresc: invalid %s color: %s\n",
+				complain( "erresc: invalid %s color: %s\n",
 				        osc_table[j].str, p);
 			} else {
 				tfulldirt();
@@ -3135,7 +3164,7 @@ strhandle(void)
 					xloadcols();
 					return; /* color reset without parameter */
 				}
-				fprintf(stderr, "erresc: invalid color j=%d, p=%s\n",
+				complain( "erresc: invalid color j=%d, p=%s\n",
 				        j, p ? p : "(null)");
 			} else {
 				/*
@@ -3153,7 +3182,7 @@ strhandle(void)
 			if ((j = par - 110) < 0 || j >= LEN(osc_table))
 				break; /* shouldn't be possible */
 			if (xsetcolorname(osc_table[j].idx, NULL)) {
-				fprintf(stderr, "erresc: %s color not found\n", osc_table[j].str);
+				complain( "erresc: %s color not found\n", osc_table[j].str);
 			} else {
 				tfulldirt();
 			}
@@ -3197,7 +3226,7 @@ strhandle(void)
 		return;
 	}
 
-	fprintf(stderr, "erresc: unknown str ");
+	complain( "erresc: unknown str ");
 	strdump();
 }
 
@@ -3229,6 +3258,8 @@ strdump(void)
 	size_t i;
 	uint c;
 
+	if (!complaining())
+		return;
 	fprintf(stderr, "ESC%c", strescseq.type);
 	for (i = 0; i < strescseq.len; i++) {
 		c = strescseq.buf[i] & 0xff;
@@ -3363,7 +3394,7 @@ tdeftran(char ascii)
 	char *p;
 
 	if ((p = strchr(cs, ascii)) == NULL) {
-		fprintf(stderr, "esc unhandled charset: ESC ( %c\n", ascii);
+		complain( "esc unhandled charset: ESC ( %c\n", ascii);
 	} else {
 		term.trantbl[term.icharset] = vcs[p - cs];
 	}
@@ -3589,7 +3620,7 @@ eschandle(uchar ascii)
 			term.esc |= ESC_SKIP;
 			return 0;
 		}
-		fprintf(stderr, "erresc: unknown sequence ESC 0x%02X '%c'\n",
+		complain( "erresc: unknown sequence ESC 0x%02X '%c'\n",
 			(uchar) ascii, isprint(ascii)? ascii:'.');
 		break;
 	}

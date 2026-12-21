@@ -1620,7 +1620,7 @@ static int gr_load_raw_pixel_data_compressed(DATA32 *data, FILE *file,
 		int ret = inflate(&strm, Z_SYNC_FLUSH);
 		if (ret == Z_MEM_ERROR || ret == Z_DATA_ERROR) {
 			error = 1;
-			fprintf(stderr,
+			complain(
 				"error: could not decompress the image, error "
 				"%s\n",
 				ret == Z_MEM_ERROR ? "Z_MEM_ERROR"
@@ -1677,7 +1677,7 @@ static Imlib_Image gr_load_raw_pixel_data(ImageFrame *frame,
 					  const char *filename) {
 	size_t total_pixels = frame->data_pix_width * frame->data_pix_height;
 	if (total_pixels * 4 > graphics_max_single_image_ram_size) {
-		fprintf(stderr,
+		complain(
 			"error: image %u frame %u is too big too load: %zu > %u\n",
 			frame->image->image_id, frame->index, total_pixels * 4,
 			graphics_max_single_image_ram_size);
@@ -1686,7 +1686,7 @@ static Imlib_Image gr_load_raw_pixel_data(ImageFrame *frame,
 
 	FILE* file = fopen(filename, "rb");
 	if (!file) {
-		fprintf(stderr,
+		complain(
 			"error: could not open image file: %s\n",
 			sanitized_filename(filename));
 		return NULL;
@@ -1695,7 +1695,7 @@ static Imlib_Image gr_load_raw_pixel_data(ImageFrame *frame,
 	Imlib_Image image = imlib_create_image(frame->data_pix_width,
 					       frame->data_pix_height);
 	if (!image) {
-		fprintf(stderr,
+		complain(
 			"error: could not create an image of size %d x %d\n",
 			frame->data_pix_width, frame->data_pix_height);
 		fclose(file);
@@ -1766,7 +1766,7 @@ static void gr_load_imlib_object(ImageFrame *frame) {
 	if (frame->disk_size == 0) {
 		if (frame->status != STATUS_RAM_LOADING_ERROR &&
 		    frame->status >= STATUS_UPLOADING_SUCCESS) {
-			fprintf(stderr,
+			complain(
 				"error: cached image was deleted: %u frame %u\n",
 				frame->image->image_id, frame->index);
 		}
@@ -1777,7 +1777,7 @@ static void gr_load_imlib_object(ImageFrame *frame) {
 	// Prevent recursive dependences between frames.
 	if (frame->ram_loading_in_progress) {
 		if (frame->status != STATUS_RAM_LOADING_ERROR) {
-			fprintf(stderr,
+			complain(
 				"error: recursive loading of image %u frame "
 				"%u\n",
 				frame->image->image_id, frame->index);
@@ -1794,7 +1794,7 @@ static void gr_load_imlib_object(ImageFrame *frame) {
 					frame->background_frame_index);
 		if (!bg_frame) {
 			if (frame->status != STATUS_RAM_LOADING_ERROR) {
-				fprintf(stderr,
+				complain(
 					"error: could not find background "
 					"frame %d for image %u frame %d\n",
 					frame->background_frame_index,
@@ -1806,7 +1806,7 @@ static void gr_load_imlib_object(ImageFrame *frame) {
 		gr_load_imlib_object(bg_frame);
 		if (!bg_frame->imlib_object) {
 			if (frame->status != STATUS_RAM_LOADING_ERROR) {
-				fprintf(stderr,
+				complain(
 					"error: could not load background "
 					"frame %d for image %u frame %d\n",
 					frame->background_frame_index,
@@ -1836,7 +1836,7 @@ static void gr_load_imlib_object(ImageFrame *frame) {
 
 	if (!frame_data_image) {
 		if (frame->status != STATUS_RAM_LOADING_ERROR) {
-			fprintf(stderr, "error: could not load image: %s\n",
+			complain("error: could not load image: %s\n",
 				sanitized_filename(filename));
 		}
 		frame->status = STATUS_RAM_LOADING_ERROR;
@@ -1852,7 +1852,7 @@ static void gr_load_imlib_object(ImageFrame *frame) {
 	if (frame_data_width * frame_data_height * 4 >
 	    graphics_max_single_image_ram_size) {
 		if (frame->status != STATUS_RAM_LOADING_ERROR) {
-			fprintf(stderr,
+			complain(
 				"error: image %u frame %u is too big too load: "
 				"%d x %d * 4 = %d > %u\n",
 				frame->image->image_id, frame->index,
@@ -2183,7 +2183,7 @@ static void gr_release_shared_frame(ImageFrame *frame) {
 	if (!frame->shm_map)
 		return;
 	if (gr_shm_unmap(frame->shm_map, frame->shm_map_size) != 0)
-		fprintf(stderr, "munmap failed: %s\n", strerror(errno));
+		complain("munmap failed: %s\n", strerror(errno));
 	frame->shm_map = NULL;
 	frame->shm_pixels = NULL;
 	frame->shm_map_size = 0;
@@ -2357,7 +2357,7 @@ void gr_compute_pixmap_transformation(ImagePlacement *placement) {
 	} else {
 		if (mode != SCALE_MODE_CONTAIN &&
 		    mode != SCALE_MODE_NONE_OR_CONTAIN) {
-			fprintf(stderr,
+			complain(
 				"warning: unknown scale mode %u, using "
 				"'contain' instead\n",
 				mode);
@@ -2429,7 +2429,7 @@ Imlib_Image gr_create_scaled_image_object(ImagePlacement *placement,
 	int pixmap_h = placement->pixmap_transformation.pixmap_h;
 
 	if (pixmap_w * pixmap_h * 4 > graphics_max_single_image_ram_size) {
-		fprintf(stderr,
+		complain(
 			"error: placement %u/%u would be too big to load: %d x "
 			"%d x 4 > %u\n",
 			placement->image->image_id, placement->placement_id,
@@ -2438,7 +2438,7 @@ Imlib_Image gr_create_scaled_image_object(ImagePlacement *placement,
 	}
 
 	if (pixmap_w == 0 || pixmap_h == 0)
-		fprintf(stderr, "warning: image of zero size\n");
+		complain("warning: image of zero size\n");
 
 	imlib_context_set_image(frame->imlib_object);
 	imlib_context_set_anti_alias(1);
@@ -2574,7 +2574,7 @@ Pixmap gr_load_pixmap(ImagePlacement *placement, int frameidx, int cw, int ch) {
 
 	// Load the imlib object for the frame.
 	if (!frame) {
-		fprintf(stderr,
+		complain(
 			"error: could not find frame %u for image %u\n",
 			frameidx, img->image_id);
 		return 0;
@@ -2747,7 +2747,7 @@ Pixmap gr_load_pixmap(ImagePlacement *placement, int frameidx, int cw, int ch) {
 			      XMatchVisualInfo(disp, DefaultScreen(disp), 24,
 					       TrueColor, &visinfo);
 	if (!visual_found) {
-		fprintf(stderr,
+		complain(
 			"error: could not find 32-bit TrueColor visual\n");
 		// Proceed anyway.
 		visinfo.visual = NULL;
@@ -2755,7 +2755,7 @@ Pixmap gr_load_pixmap(ImagePlacement *placement, int frameidx, int cw, int ch) {
 	XImage *ximage = XCreateImage(disp, visinfo.visual, 32, ZPixmap, 0,
 				      (char *)data, pixmap_w, pixmap_h, 32, 0);
 	if (!ximage) {
-		fprintf(stderr, "error: could not create XImage\n");
+		complain("error: could not create XImage\n");
 		imlib_image_put_back_data(data);
 		if (!direct)
 			imlib_free_image();
@@ -2803,13 +2803,13 @@ Pixmap gr_load_pixmap(ImagePlacement *placement, int frameidx, int cw, int ch) {
 static int gr_create_cache_dir() {
 	strncpy(cache_dir, graphics_cache_dir_template, sizeof(cache_dir));
 	if (!mkdtemp(cache_dir)) {
-		fprintf(stderr,
+		complain(
 			"error: could not create temporary dir from template "
 			"%s\n",
 			sanitized_filename(cache_dir));
 		return 0;
 	}
-	fprintf(stderr, "Graphics cache directory: %s\n", cache_dir);
+	complain("Graphics cache directory: %s\n", cache_dir);
 	return 1;
 }
 
@@ -2818,7 +2818,7 @@ static void gr_make_sure_tmpdir_exists() {
 	struct stat st;
 	if (stat(cache_dir, &st) == 0 && S_ISDIR(st.st_mode))
 		return;
-	fprintf(stderr,
+	complain(
 		"error: %s is not a directory, will need to create a new "
 		"graphics cache directory\n",
 		sanitized_filename(cache_dir));
@@ -3131,11 +3131,11 @@ void gr_preview_image(uint32_t image_id, const char *exec) {
 			       image_id);
 	}
 	if (len > 255) {
-		fprintf(stderr, "error: command too long: %s\n", command);
+		complain("error: command too long: %s\n", command);
 		snprintf(command, 255, "xmessage 'error: command too long'");
 	}
 	if (system(command) != 0) {
-		fprintf(stderr, "error: could not execute command %s\n",
+		complain("error: could not execute command %s\n",
 			command);
 	}
 }
@@ -3768,7 +3768,7 @@ static void gr_createresponse(uint32_t image_id, uint32_t image_number,
 	if (!image_id && !image_number && !placement_id) {
 		// Nobody expects the response in this case, so just print it to
 		// stderr.
-		fprintf(stderr,
+		complain(
 			"error: No image id or image number or placement_id, "
 			"but still there is a response: %s\n",
 			msg);
@@ -3829,7 +3829,7 @@ static void gr_reporterror_cmd(GraphicsCommand *cmd, const char *format, ...) {
 	vsnprintf(errmsg, MAX_GRAPHICS_RESPONSE_LEN, format, args);
 	va_end(args);
 
-	fprintf(stderr, "%s  in command: %s\n", errmsg, cmd->command);
+	complain("%s  in command: %s\n", errmsg, cmd->command);
 	if (cmd->quiet < 2)
 		gr_createresponse(cmd->image_id, cmd->image_number,
 				  cmd->placement_id, errmsg);
@@ -3845,12 +3845,12 @@ static void gr_reporterror_frame(ImageFrame *frame, const char *format, ...) {
 	va_end(args);
 
 	if (!frame) {
-		fprintf(stderr, "%s\n", errmsg);
+		complain("%s\n", errmsg);
 		gr_createresponse(0, 0, 0, errmsg);
 	} else {
 		uint32_t id = frame->image->query_id ? frame->image->query_id
 						     : frame->image->image_id;
-		fprintf(stderr, "%s  id=%u\n", errmsg, id);
+		complain("%s  id=%u\n", errmsg, id);
 		if (frame->quiet < 2)
 			gr_createresponse(id, frame->image->image_number,
 					  frame->image->initial_placement_id,
@@ -3991,17 +3991,17 @@ static int gr_transmission_continuation_is_allowed(GraphicsCommand *cmd,
 	// contradictions, and the time since the last upload activity is small.
 
 	if (cmd->size && cmd->size != frame->expected_size) {
-		fprintf(stderr, "warning: Not resuming interrupted upload "
+		complain("warning: Not resuming interrupted upload "
 				"because of expected size mismatch\n");
 		return 0;
 	}
 	if (cmd->format && cmd->format != frame->format) {
-		fprintf(stderr, "warning: Not resuming interrupted upload "
+		complain("warning: Not resuming interrupted upload "
 				"because of format mismatch\n");
 		return 0;
 	}
 	if (cmd->compression && cmd->compression != frame->compression) {
-		fprintf(stderr, "warning: Not resuming interrupted upload "
+		complain("warning: Not resuming interrupted upload "
 				"because of compression mismatch\n");
 		return 0;
 	}
@@ -4016,14 +4016,14 @@ static int gr_transmission_continuation_is_allowed(GraphicsCommand *cmd,
 	    (cmd->gap && cmd->gap != frame->gap) ||
 	    (cmd->replace_instead_of_blending &&
 	     cmd->replace_instead_of_blending != !frame->blend)) {
-		fprintf(stderr, "warning: Not resuming interrupted upload "
+		complain("warning: Not resuming interrupted upload "
 				"because of frame parameters mismatch\n");
 		return 0;
 	}
 
 	Milliseconds now = gr_now_ms();
 	if (now - frame->atime > graphics_direct_transmission_timeout_ms) {
-		fprintf(stderr, "warning: Not resuming interrupted upload "
+		complain("warning: Not resuming interrupted upload "
 				"because of time out\n");
 		return 0;
 	}
@@ -4251,7 +4251,7 @@ static void gr_copy_imagefile(ImageFrame *frame, GraphicsCommand *cmd) {
 	else if (st.st_size > graphics_max_single_image_file_size)
 		stat_error = "The file is too large";
 	if (stat_error) {
-		fprintf(stderr, "Could not load the file %s: %s\n",
+		complain("Could not load the file %s: %s\n",
 			sanitized_filename(frame->original_filename),
 			stat_error);
 		if (cmd)
@@ -4263,7 +4263,7 @@ static void gr_copy_imagefile(ImageFrame *frame, GraphicsCommand *cmd) {
 
 	// Check the expected size if specified.
 	if (frame->expected_size && frame->expected_size != st.st_size) {
-		fprintf(stderr,
+		complain(
 			"Could not load, the size doesn't match: %s expected "
 			"%u vs actual %ld\n",
 			sanitized_filename(frame->original_filename),
@@ -4280,7 +4280,7 @@ static void gr_copy_imagefile(ImageFrame *frame, GraphicsCommand *cmd) {
 	// the evicted image file. Check that the modification time matches.
 	if (frame->original_file_mtime &&
 	    frame->original_file_mtime != st.st_mtime) {
-		fprintf(stderr, "Could not load, the mtime doesn't match: %s\n",
+		complain("Could not load, the mtime doesn't match: %s\n",
 			sanitized_filename(frame->original_filename));
 		frame->status = STATUS_UPLOADING_ERROR;
 		frame->uploading_failure = ERROR_MTIME_MISMATCH;
@@ -4310,7 +4310,7 @@ static void gr_copy_imagefile(ImageFrame *frame, GraphicsCommand *cmd) {
 	if (len > MAX_FILENAME_SIZE + 255 ||
 	    symlink(frame->original_filename, tmp_filename_symlink) ||
 	    system(command) != 0) {
-		fprintf(stderr,
+		complain(
 			"Could not copy the image "
 			"%s (symlink %s) to %s",
 			sanitized_filename(frame->original_filename),
@@ -4433,7 +4433,7 @@ static ImageFrame *gr_handle_transmit_command(GraphicsCommand *cmd) {
 					   strerror(errno));
 			frame->status = STATUS_UPLOADING_ERROR;
 			frame->uploading_failure = ERROR_CANNOT_OPEN_SHM;
-			fprintf(stderr, "shm_open failed for %s\n",
+			complain("shm_open failed for %s\n",
 				sanitized_filename(original_filename));
 			shm_unlink(original_filename);
 			free(original_filename);
@@ -4455,7 +4455,7 @@ static ImageFrame *gr_handle_transmit_command(GraphicsCommand *cmd) {
 					   strerror(errno));
 			frame->status = STATUS_UPLOADING_ERROR;
 			frame->uploading_failure = ERROR_CANNOT_OPEN_SHM;
-			fprintf(stderr,
+			complain(
 				"mmap failed for size = %ld, offset = %ld\n",
 				size, offset);
 			close(fd);
@@ -4501,7 +4501,7 @@ static ImageFrame *gr_handle_transmit_command(GraphicsCommand *cmd) {
 		gr_close_disk_cache_file(frame);
 		// Unmap the data
 		if (gr_shm_unmap(data, size) != 0)
-			fprintf(stderr, "munmap failed: %s\n", strerror(errno));
+			complain("munmap failed: %s\n", strerror(errno));
 		// Try to load and redraw existing instances.
 		gr_schedule_image_redraw(frame->image);
 		frame = gr_loadimage_and_report(frame);
@@ -4655,7 +4655,7 @@ static void gr_handle_delete_command(GraphicsCommand *cmd) {
 		if (!del_data.image_id)
 			del_data.image_id = cmd->image_id;
 		if (!del_data.image_id) {
-			fprintf(stderr,
+			complain(
 				"ERROR: image id is not specified in the "
 				"delete command\n");
 			kv_destroy(del_data.placements_to_delete);
@@ -4664,7 +4664,7 @@ static void gr_handle_delete_command(GraphicsCommand *cmd) {
 		del_data.placement_id = cmd->placement_id;
 		gr_for_each_image_cell(gr_deletion_callback, &del_data);
 	} else {
-		fprintf(stderr,
+		complain(
 			"WARNING: unsupported value of the d key: '%c'. The "
 			"command is ignored.\n",
 			cmd->delete_specifier);
@@ -5106,15 +5106,15 @@ int gr_parse_command(char *buf, size_t len) {
 		gr_handle_command(&cmd);
 
 	if (graphics_debug_mode) {
-		fprintf(stderr, "Response: ");
+		complain("Response: ");
 		for (const char *resp = graphics_command_result.response;
 		     *resp != '\0'; ++resp) {
 			if (isprint(*resp))
-				fprintf(stderr, "%c", *resp);
+				complain("%c", *resp);
 			else
-				fprintf(stderr, "(0x%x)", *resp);
+				complain("(0x%x)", *resp);
 		}
-		fprintf(stderr, "\n");
+		complain("\n");
 	}
 
 	// Make sure that we suppress response if needed. Usually cmd.quiet is
