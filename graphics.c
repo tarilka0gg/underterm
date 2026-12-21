@@ -1951,6 +1951,90 @@ static void gr_premultiply_alpha(DATA32 *data, size_t num_pixels) {
 	}
 }
 
+/*
+ * Mappings of shared memory objects, kept a little after their frame is
+ * gone. A video sender writes a ring of a few objects again and again, each
+ * frame under a new name but the same object: mapped anew every frame, each
+ * frame's first read went through page faults and a cold TLB (underterm
+ * spent its time waiting on those reads). A kept mapping holds its object,
+ * so the same device and inode are the same object.
+ */
+#define GR_SHM_KEPT 6
+static struct {
+	dev_t dev;
+	ino_t ino;
+	off_t offset;
+	size_t size;
+	void *map;
+	int refs;
+	Milliseconds used;
+} gr_shm_kept[GR_SHM_KEPT];
+
+/// mmap of `fd` read-only, shared, or a mapping of the same object kept.
+static void *gr_shm_map(int fd, size_t size, off_t offset) {
+	struct stat st;
+	int known = fstat(fd, &st) == 0;
+	for (int i = 0; known && i < GR_SHM_KEPT; i++) {
+		if (gr_shm_kept[i].map && gr_shm_kept[i].dev == st.st_dev &&
+		    gr_shm_kept[i].ino == st.st_ino &&
+		    gr_shm_kept[i].offset == offset &&
+		    gr_shm_kept[i].size == size) {
+			gr_shm_kept[i].refs++;
+			gr_shm_kept[i].used = gr_now_ms();
+			return gr_shm_kept[i].map;
+		}
+	}
+	void *map = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, offset);
+	if (map == MAP_FAILED || !known)
+		return map;
+	// the free place, else the one unused longest
+	int at = -1;
+	for (int i = 0; i < GR_SHM_KEPT; i++) {
+		if (gr_shm_kept[i].refs)
+			continue;
+		if (at < 0 || !gr_shm_kept[i].map ||
+		    (gr_shm_kept[at].map &&
+		     gr_shm_kept[i].used < gr_shm_kept[at].used))
+			at = i;
+	}
+	if (at < 0)
+		return map;
+	if (gr_shm_kept[at].map)
+		munmap(gr_shm_kept[at].map, gr_shm_kept[at].size);
+	gr_shm_kept[at].dev = st.st_dev;
+	gr_shm_kept[at].ino = st.st_ino;
+	gr_shm_kept[at].offset = offset;
+	gr_shm_kept[at].size = size;
+	gr_shm_kept[at].map = map;
+	gr_shm_kept[at].refs = 1;
+	gr_shm_kept[at].used = gr_now_ms();
+	return map;
+}
+
+/// The end of a gr_shm_map: a kept mapping stays for the next frame.
+static int gr_shm_unmap(void *map, size_t size) {
+	for (int i = 0; i < GR_SHM_KEPT; i++) {
+		if (gr_shm_kept[i].map == map && gr_shm_kept[i].refs) {
+			gr_shm_kept[i].refs--;
+			gr_shm_kept[i].used = gr_now_ms();
+			return 0;
+		}
+	}
+	return munmap(map, size);
+}
+
+/// Lets go of kept mappings no frame has used for `ms` (all: 0).
+static void gr_shm_forget(Milliseconds ms) {
+	Milliseconds now = gr_now_ms();
+	for (int i = 0; i < GR_SHM_KEPT; i++) {
+		if (gr_shm_kept[i].map && !gr_shm_kept[i].refs &&
+		    now - gr_shm_kept[i].used >= ms) {
+			munmap(gr_shm_kept[i].map, gr_shm_kept[i].size);
+			gr_shm_kept[i].map = NULL;
+		}
+	}
+}
+
 /// Keeps a whole raw RGB(A) frame as the mapped shared memory it came in:
 /// no cache file, no conversion yet (see `gr_shm_to_argb`). Returns 0 for
 /// frames that need the general path (compressed, partial, composed with a
@@ -2098,7 +2182,7 @@ static XRenderPictFormat *gr_rgba_format(Display *disp) {
 static void gr_release_shared_frame(ImageFrame *frame) {
 	if (!frame->shm_map)
 		return;
-	if (munmap(frame->shm_map, frame->shm_map_size) != 0)
+	if (gr_shm_unmap(frame->shm_map, frame->shm_map_size) != 0)
 		fprintf(stderr, "munmap failed: %s\n", strerror(errno));
 	frame->shm_map = NULL;
 	frame->shm_pixels = NULL;
@@ -2783,6 +2867,7 @@ void gr_deinit() {
 		kh_destroy(id2image, images);
 		images = NULL;
 	}
+	gr_shm_forget(0);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -3397,6 +3482,8 @@ void gr_flush_rects(Drawable buf) {
 /// Finish image drawing. This functions will draw all the rectangles left to
 /// draw.
 void gr_finish_drawing(Drawable buf) {
+	// a video that stopped: its objects need not be held
+	gr_shm_forget(1000);
 #ifndef WAYLAND
 	if (gr_shm_fd_usable == 1)
 		gr_expire_segs(XGetXCBConnection(imlib_context_get_display()),
@@ -4362,8 +4449,7 @@ static ImageFrame *gr_handle_transmit_command(GraphicsCommand *cmd) {
 		size_t offset = cmd->offset - (cmd->offset % page_size);
 		size_t size = frame->expected_size + (cmd->offset - offset);
 		// Map the shared memory object.
-		void *data =
-			mmap(NULL, size, PROT_READ, MAP_SHARED, fd, offset);
+		void *data = gr_shm_map(fd, size, offset);
 		if (data == MAP_FAILED) {
 			gr_reporterror_cmd(cmd, "EBADF: mmap: %s",
 					   strerror(errno));
@@ -4414,7 +4500,7 @@ static ImageFrame *gr_handle_transmit_command(GraphicsCommand *cmd) {
 		// Close the cache file.
 		gr_close_disk_cache_file(frame);
 		// Unmap the data
-		if (munmap(data, size) != 0)
+		if (gr_shm_unmap(data, size) != 0)
 			fprintf(stderr, "munmap failed: %s\n", strerror(errno));
 		// Try to load and redraw existing instances.
 		gr_schedule_image_redraw(frame->image);
