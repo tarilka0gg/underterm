@@ -108,6 +108,38 @@ static void replies(void) {
 	expect("keyboard flags", answers("\033[?u", "\033[?0u"));
 }
 
+static void modes(void) {
+	pid_t dead; int i;
+	fresh(""); answer("");
+	expect("modes not set", answers("\033[?1$p\033[?1003$p\033[?1049$p\033[?2004$p", "\033[?1;2$y\033[?1003;2$y\033[?1049;2$y\033[?2004;2$y"));
+	expect("modes set", answers("\033[?1003;1004;1006;2004;2026;1049h\033[?1003$p\033[?1006$p\033[?1049$p\033[?2026$p\033[?25$p\033[?7$p",
+		"\033[?1003;1$y\033[?1006;1$y\033[?1049;1$y\033[?2026;1$y\033[?25;1$y\033[?7;1$y"));
+	expect("modes not known", answers("\033[?2027$p\033[?31337$p\033[99$p", "\033[?2027;0$y\033[?31337;0$y\033[99;0$y"));
+	put("\033[?25l\033[?1h\033=\033[4h");
+	fresh("");
+	expect("ESC c turns every mode off", winmode == 0 && !IS_SET(MODE_ALTSCREEN) && !IS_SET(MODE_INSERT) && !term.sync);
+	fresh("\033[5;10r\033[?6h\033[?7l\033[4h\033[?1h\033[?25l\033[1;31mabc\033[!p");
+	expect("CSI ! p", winmode == 0 && term.bot == term.row - 1 && IS_SET(MODE_WRAP) && !IS_SET(MODE_INSERT) && A.mode == 0 && A.fg == defaultfg && term.line[4][0].u == 'a');
+
+	/* a program that is gone, and one that is not (this one) */
+	if (!(dead = fork())) { setpgid(0, 0); _exit(0); }
+	waitpid(dead, NULL, 0);
+	put("\033c$ gh dash\033[>1u\033[?1049h\033[>1u\033[?1003;1006;1004h\033[?25l\033[5;9r\033[31mtext");
+	for (i = 0; i < OWN_COUNT; i++) term.owner[i] = getpgrp();
+	put("\033]133;A\007");
+	expect("a program that runs keeps its modes", tkbdflags() == 1 && xmodeset(MODE_MOUSEMANY) && xmodeset(MODE_FOCUS) && xmodeset(MODE_HIDE) && IS_SET(MODE_ALTSCREEN));
+	for (i = 0; i < OWN_COUNT; i++) term.owner[i] = dead;
+	expect("the keyboard of a killed one", tkbdflags() == 0);
+	expect("the mouse and focus of a killed one", !xmodeset(MODE_MOUSE | MODE_MOUSESGR | MODE_FOCUS));
+	expect("the screen stays until the next prompt", IS_SET(MODE_ALTSCREEN) && xmodeset(MODE_HIDE));
+	put("\033]133;A\007");
+	expect("and then goes", !IS_SET(MODE_ALTSCREEN) && !xmodeset(MODE_HIDE) && term.bot == term.row - 1 && A.fg == defaultfg && term.line[0][2].u == 'g' && term.c.x == 9);
+	expect("its keyboard on the main screen too", term.kbd[0] == 0 && term.kbdn[0] == 0);
+	fresh("\033[?1000h");
+	expect("not known who: kept", (tleftmodes(), xmodeset(MODE_MOUSEBTN)));
+	fresh("");
+}
+
 int main(void) {
 	if (!setlocale(LC_CTYPE, "C.UTF-8")) { fprintf(stderr, "no UTF-8 locale\n"); return 1; }
 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, ptys)) { perror("socketpair"); return 1; }
@@ -118,6 +150,7 @@ int main(void) {
 	privates();
 	notprinted();
 	replies();
+	modes();
 	if (!fails) puts("model-parse: sequences are understood, left out and answered as they should be");
 	return fails != 0;
 }

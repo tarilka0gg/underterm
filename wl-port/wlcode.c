@@ -1114,6 +1114,8 @@ kbenter(void *data, struct wl_keyboard *k, uint32_t serial,
 	xw.serial = serial;
 	win.mode |= MODE_FOCUSED;
 	if (IS_SET(MODE_FOCUS))
+		tleftmodes();
+	if (IS_SET(MODE_FOCUS))
 		ttywrite("\033[I", 3, 0);
 	xw.need = 1;
 }
@@ -1124,6 +1126,8 @@ kbleave(void *data, struct wl_keyboard *k, uint32_t serial,
 {
 	wlrepeat(0);
 	win.mode &= ~MODE_FOCUSED;
+	if (IS_SET(MODE_FOCUS))
+		tleftmodes();
 	if (IS_SET(MODE_FOCUS))
 		ttywrite("\033[O", 3, 0);
 	xw.need = 1;

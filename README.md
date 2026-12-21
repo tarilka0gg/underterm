@@ -20,6 +20,7 @@ What it does:
 - **Prompt marks** (OSC 133): Ctrl+Shift+Up and Ctrl+Shift+Down jump to the prompt before and after.
 - **Ligatures**: `->`, `=>`, `!=` and the like as the font joins them (HarfBuzz); only runs with such pairs are shaped, so plain text costs nothing more.
 - **Kitty keyboard protocol**, for programs that ask for it (Neovim, Helix, fish, kakoune): Ctrl+I apart from Tab, key releases, all modifiers.
+- **Nothing left behind by a program that was killed** or a connection that broke: the mouse, focus and keyboard reports it had asked for stop instead of being typed into the shell (`35;24;7M…`), and with prompt marks its screen is left too.
 - **Clickable links**: Ctrl+click opens an address written in the text or a link a program marked (OSC 8, as `ls --hyperlink` prints); on Wayland, holding Ctrl over one underlines it.
 - **A notice when text is copied**, in the bottom right corner for a moment.
 - **Drag and drop**: dropped files come in as their paths, quoted for the shell.

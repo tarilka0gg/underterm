@@ -135,6 +135,7 @@ Glyph getglyphat(int, int);
 char *tlinkat(int, int, int *, int *, int *, int *);
 void tdirtrows(int, int);
 int tkbdflags(void);
+void tleftmodes(void);
 
 size_t utf8encode(Rune, char *);
 size_t utf8decode(const char *, Rune *, size_t);

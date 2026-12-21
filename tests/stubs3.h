@@ -19,7 +19,9 @@ void xloadcols(void) {}
 int xsetcolorname(int a, const char *b) { return 0; }
 int xsetcursor(int a) { return 0; }
 void xseticontitle(char *a) {}
-void xsetmode(int a, unsigned int b) {}
+static unsigned winmode;
+void xsetmode(int set, unsigned int f) { MODBIT(winmode, set, f); }
+int xmodeset(unsigned int f) { return (winmode & f) != 0; }
 void xsetpointermotion(int a) {}
 void xsetsel(char *a) {}
 void xsettitle(char *a) {}

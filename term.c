@@ -81,6 +81,18 @@ enum term_mode {
 	MODE_UTF8        = 1 << 6,
 };
 
+/* what a program that is killed leaves on */
+enum mode_owner {
+	OWN_KBD,         /* the keyboard protocol of the main screen */
+	OWN_ALTKBD,      /* ... and of the alternate one */
+	OWN_MOUSE,
+	OWN_FOCUS,
+	OWN_KEYS,        /* application cursor keys and keypad */
+	OWN_HIDE,        /* the hidden cursor */
+	OWN_ALTSCREEN,
+	OWN_COUNT
+};
+
 enum cursor_movement {
 	CURSOR_SAVE,
 	CURSOR_LOAD
@@ -214,6 +226,8 @@ typedef struct {
 	/* the kitty keyboard protocol: the flags of each screen, and those
 	 * pushed before them (the oldest go when there are too many) */
 	int kbd[2], kbdstack[2][16], kbdn[2];
+	/* who turned these on: the foreground process group at that time */
+	pid_t owner[OWN_COUNT];
 } Term;
 
 /* CSI Escape sequence structs */
@@ -280,6 +294,10 @@ static void tsetchar(Rune, const Glyph *, int, int);
 static void tsetdirt(int, int);
 static ushort tlinkid(const char *);
 static void tkbdproto(int, int, int);
+static void town(int);
+static void tsoftreset(void);
+static void tpromptreset(void);
+static int tmodestate(int, int);
 static void tsoftdirt(int, int);
 static void tsetscroll(int, int);
 static void tswapscreen(void);
@@ -1312,6 +1330,90 @@ treset(void)
 		tclearregion(0, 0, term.col-1, term.row-1);
 		tswapscreen();
 	}
+}
+
+/*
+ * The soft reset (CSI ! p): how text is written and keys are sent is as at
+ * the start; what is on the screen, the cursor's place and the modes the
+ * program reads the mouse with stay.
+ */
+static void
+tsoftreset(void)
+{
+	term.c.attr = (Glyph){ .fg = defaultfg, .bg = defaultbg,
+			.decor = DECOR_DEFAULT_COLOR };
+	term.c.state &= ~CURSOR_ORIGIN;
+	term.top = 0;
+	term.bot = term.row - 1;
+	MODBIT(term.mode, 1, MODE_WRAP);
+	MODBIT(term.mode, 0, MODE_INSERT);
+	memset(term.trantbl, CS_USA, sizeof(term.trantbl));
+	term.charset = 0;
+	xsetmode(0, MODE_HIDE | MODE_APPCURSOR | MODE_APPKEYPAD);
+}
+
+/* The program in the foreground turns a mode on. */
+static void
+town(int which)
+{
+	pid_t p = tcgetpgrp(cmdfd);
+
+	term.owner[which] = p > 0 ? p : 0;
+}
+
+/*
+ * Whether the program that turned a mode on is gone (0: not known): there
+ * is no such process group, or the shell the window was opened with is in
+ * the foreground again (a killed program's children may live on).
+ */
+static int
+tgone(int which)
+{
+	pid_t p = term.owner[which];
+
+	if (p <= 0)
+		return 0;
+	if (kill(-p, 0) < 0 && errno == ESRCH)
+		return 1;
+	return p != pid && pid > 0 && tcgetpgrp(cmdfd) == pid;
+}
+
+/*
+ * A program that was killed, or a connection that broke, leaves the mouse,
+ * the focus and the keyboard reported to a shell that takes it for typed
+ * text. Asked before any of it is sent: what was turned on by a program
+ * that is no more is off.
+ */
+void
+tleftmodes(void)
+{
+	int i;
+
+	for (i = OWN_KBD; i <= OWN_ALTKBD; i++) {
+		if ((term.kbd[i] || term.kbdn[i]) && tgone(i))
+			term.kbd[i] = term.kbdn[i] = 0;
+	}
+	if (xmodeset(MODE_MOUSE) && tgone(OWN_MOUSE)) {
+		xsetpointermotion(0);
+		xsetmode(0, MODE_MOUSE | MODE_MOUSESGR);
+	}
+	if (xmodeset(MODE_FOCUS) && tgone(OWN_FOCUS))
+		xsetmode(0, MODE_FOCUS);
+}
+
+/* A shell is about to prompt: the rest of what a killed program left. */
+static void
+tpromptreset(void)
+{
+	tleftmodes();
+	if (IS_SET(MODE_ALTSCREEN) && tgone(OWN_ALTSCREEN)) {
+		tsetmode(1, 0, (const int[]){ 1049 }, 1);
+		tsoftreset();
+	}
+	if (xmodeset(MODE_HIDE) && tgone(OWN_HIDE))
+		xsetmode(0, MODE_HIDE);
+	if (xmodeset(MODE_APPCURSOR | MODE_APPKEYPAD) && tgone(OWN_KEYS))
+		xsetmode(0, MODE_APPCURSOR | MODE_APPKEYPAD);
 }
 
 void
@@ -2616,6 +2718,8 @@ tsetmode(int priv, int set, const int *args, int narg)
 			switch (*args) {
 			case 1: /* DECCKM -- Cursor key */
 				xsetmode(set, MODE_APPCURSOR);
+				if (set)
+					town(OWN_KEYS);
 				break;
 			case 5: /* DECSCNM -- Reverse video */
 				xsetmode(set, MODE_REVERSE);
@@ -2638,30 +2742,42 @@ tsetmode(int priv, int set, const int *args, int narg)
 			case 12: /* att610 -- Start blinking cursor (IGNORED) */
 				break;
 			case 25: /* DECTCEM -- Text Cursor Enable Mode */
+				if (!set && !xmodeset(MODE_HIDE))
+					town(OWN_HIDE);
 				xsetmode(!set, MODE_HIDE);
 				break;
 			case 9:    /* X10 mouse compatibility mode */
 				xsetpointermotion(0);
 				xsetmode(0, MODE_MOUSE);
 				xsetmode(set, MODE_MOUSEX10);
+				if (set)
+					town(OWN_MOUSE);
 				break;
 			case 1000: /* 1000: report button press */
 				xsetpointermotion(0);
 				xsetmode(0, MODE_MOUSE);
 				xsetmode(set, MODE_MOUSEBTN);
+				if (set)
+					town(OWN_MOUSE);
 				break;
 			case 1002: /* 1002: report motion on button press */
 				xsetpointermotion(0);
 				xsetmode(0, MODE_MOUSE);
 				xsetmode(set, MODE_MOUSEMOTION);
+				if (set)
+					town(OWN_MOUSE);
 				break;
 			case 1003: /* 1003: enable all mouse motions */
 				xsetpointermotion(set);
 				xsetmode(0, MODE_MOUSE);
 				xsetmode(set, MODE_MOUSEMANY);
+				if (set)
+					town(OWN_MOUSE);
 				break;
 			case 1004: /* 1004: send focus events to tty */
 				xsetmode(set, MODE_FOCUS);
+				if (set)
+					town(OWN_FOCUS);
 				break;
 			case 1006: /* 1006: extended reporting mode */
 				xsetmode(set, MODE_MOUSESGR);
@@ -2683,6 +2799,8 @@ tsetmode(int priv, int set, const int *args, int narg)
 					tclearregion(0, 0, term.col-1,
 							term.row-1);
 				}
+				if (set)
+					town(OWN_ALTSCREEN);
 				if (set ^ alt) /* set is always 1 or 0 */
 					tswapscreen();
 				if (*args != 1049)
@@ -2739,6 +2857,37 @@ tsetmode(int priv, int set, const int *args, int narg)
 			}
 		}
 	}
+}
+
+/* A mode as DECRQM tells it: 1 set, 2 not set, 0 not known here. */
+static int
+tmodestate(int priv, int n)
+{
+	static const struct { int n; uint flag; } win[] = {
+		{ 1, MODE_APPCURSOR }, { 5, MODE_REVERSE }, { 9, MODE_MOUSEX10 },
+		{ 1000, MODE_MOUSEBTN }, { 1002, MODE_MOUSEMOTION },
+		{ 1003, MODE_MOUSEMANY }, { 1004, MODE_FOCUS },
+		{ 1006, MODE_MOUSESGR }, { 1034, MODE_8BIT },
+		{ 2004, MODE_BRCKTPASTE },
+	};
+	int i, on = -1;
+
+	for (i = 0; priv && i < LEN(win); i++) {
+		if (win[i].n == n)
+			on = xmodeset(win[i].flag);
+	}
+	switch (priv ? n : -n) {
+	case 6: on = (term.c.state & CURSOR_ORIGIN) != 0; break;
+	case 7: on = IS_SET(MODE_WRAP); break;
+	case 25: on = !xmodeset(MODE_HIDE); break;
+	case 47: case 1047: case 1049: on = IS_SET(MODE_ALTSCREEN); break;
+	case 2026: on = term.sync != 0; break;
+	case -2: on = xmodeset(MODE_KBDLOCK); break;
+	case -4: on = IS_SET(MODE_INSERT); break;
+	case -12: on = !IS_SET(MODE_ECHO); break;
+	case -20: on = IS_SET(MODE_CRLF); break;
+	}
+	return on < 0 ? 0 : on ? 1 : 2;
 }
 
 void
@@ -2850,12 +2999,18 @@ csihandle(void)
 		tputtab(csiescseq.arg[0]);
 		break;
 	case '$':
-		/* DECRQM: only synchronized output is answered as known */
-		if (csiescseq.mode[1] != 'p' || !csiescseq.priv)
+		if (csiescseq.mode[1] != 'p')
 			goto unknown;
-		len = snprintf(buf, sizeof(buf), "\033[?%d;%d$y", csiescseq.arg[0],
-				csiescseq.arg[0] == 2026 ? (term.sync ? 1 : 2) : 0);
+		/* DECRQM: is a mode set (1), not set (2) or not known (0) */
+		len = snprintf(buf, sizeof(buf), "\033[%s%d;%d$y",
+				csiescseq.priv ? "?" : "", csiescseq.arg[0],
+				tmodestate(csiescseq.priv, csiescseq.arg[0]));
 		ttywrite(buf, len, 0);
+		break;
+	case '!':
+		if (csiescseq.mode[1] != 'p')
+			goto unknown;
+		tsoftreset(); /* DECSTR */
 		break;
 	case 'J': /* ED -- Clear screen */
 		switch (csiescseq.arg[0]) {
@@ -3069,7 +3224,7 @@ osc_color_response(int num, int index, int is_osc4)
 		        n < 0 ? "snprintf failed" : "truncation occurred",
 		        is_osc4 ? "osc4" : "osc");
 	} else {
-		ttywrite(buf, n, 1);
+		ttywrite(buf, n, 0);
 	}
 }
 
@@ -3116,6 +3271,8 @@ strhandle(void)
 			}
 			return;
 		case 133: /* shell integration: A, where a prompt starts */
+			if (narg > 1 && strescseq.args[1][0] == 'A')
+				tpromptreset();
 			if (narg > 1 && strescseq.args[1][0] == 'A' &&
 			    !IS_SET(MODE_ALTSCREEN))
 				term.line[term.c.y][0].mode |= ATTR_PROMPT;
@@ -3596,10 +3753,15 @@ eschandle(uchar ascii)
 		treset();
 		resettitle();
 		xloadcols();
-		xsetmode(0, MODE_HIDE);
+		term.sync = 0;
+		xsetpointermotion(0);
+		xsetmode(0, MODE_HIDE | MODE_MOUSE | MODE_MOUSESGR | MODE_FOCUS |
+				MODE_BRCKTPASTE | MODE_APPCURSOR | MODE_APPKEYPAD |
+				MODE_8BIT | MODE_KBDLOCK | MODE_REVERSE);
 		break;
 	case '=': /* DECPAM -- Application keypad */
 		xsetmode(1, MODE_APPKEYPAD);
+		town(OWN_KEYS);
 		break;
 	case '>': /* DECPNM -- Normal keypad */
 		xsetmode(0, MODE_APPKEYPAD);
@@ -4542,6 +4704,7 @@ tkbdproto(int how, int a, int b)
 		ttywrite(buf, strlen(buf), 0);
 		break;
 	case '>':
+		town(OWN_KBD + s);
 		if (n == LEN(term.kbdstack[s])) {
 			memmove(term.kbdstack[s], term.kbdstack[s] + 1,
 			        (n - 1) * sizeof(int));
@@ -4558,6 +4721,8 @@ tkbdproto(int how, int a, int b)
 		break;
 	case '=':
 		DEFAULT(b, 1);
+		if (a)
+			town(OWN_KBD + s);
 		if (b == 1)
 			term.kbd[s] = a & 31;
 		else if (b == 2)
@@ -4573,7 +4738,11 @@ tkbdproto(int how, int a, int b)
 int
 tkbdflags(void)
 {
-	return term.kbd[IS_SET(MODE_ALTSCREEN) ? 1 : 0];
+	int s = IS_SET(MODE_ALTSCREEN) ? 1 : 0;
+
+	if (term.kbd[s])
+		tleftmodes();
+	return term.kbd[s];
 }
 
 /* ---- links: OSC 8 addresses by number, and addresses in the text ---- */

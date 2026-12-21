@@ -920,6 +920,8 @@ bpress(XEvent *e)
 
 	if (1 <= btn && btn <= 11)
 		buttons |= 1 << (btn-1);
+	if (IS_SET(MODE_MOUSE))
+		tleftmodes();
 
 	/* Ctrl+click on a link opens it, whatever the program asked for */
 	if (btn == Button1 && (e->xbutton.state & ControlMask) &&
@@ -1397,6 +1399,8 @@ brelease(XEvent *e)
 void
 bmotion(XEvent *e)
 {
+	if (IS_SET(MODE_MOUSE))
+		tleftmodes();
 	if (IS_SET(MODE_MOUSE) && !(buttons & 1) && !(e->xbutton.state & forcemousemod)) {
 		mousereport(e);
 		return;
@@ -3530,6 +3534,13 @@ xsetmode(int set, unsigned int flags)
 		redraw();
 }
 
+/* Whether any of these modes is on. */
+int
+xmodeset(unsigned int flags)
+{
+	return (win.mode & flags) != 0;
+}
+
 int
 xsetcursor(int cursor)
 {
@@ -3565,6 +3576,8 @@ focus(XEvent *ev)
 
 	if (e->mode == NotifyGrab)
 		return;
+	if (IS_SET(MODE_FOCUS))
+		tleftmodes();
 
 	if (ev->type == FocusIn) {
 		if (xw.ime.xic)
