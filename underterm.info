@@ -3,7 +3,14 @@
 # (make install does it for the whole system). On a machine you reach over
 # ssh that does not have it, either install it there the same way or start
 # ssh with TERM=xterm-256color.
-underterm|underterm-256color|underterm terminal,
+# the short name, the same terminal
+underterm|underterm terminal (short name),
+	use=underterm-256color,
+
+# TERM is underterm-256color, and it is this entry's first name: some
+# programs (micro and others built on tcell) read no keys at all when TERM
+# is only an alias of the entry it names.
+underterm-256color|underterm terminal,
 	am,
 	bce,
 	ccc,

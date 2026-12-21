@@ -164,7 +164,7 @@ precmd() { print -n '\e]133;A\e\\' }
 A machine you log in to needs the terminal description too, or programs there will not know `TERM=underterm-256color`. Either install it there once:
 
 ```sh
-infocmp -x underterm | ssh host 'tic -x -'
+infocmp -x underterm-256color | ssh host 'tic -x -'
 ```
 
 or start ssh with a description every machine has: `TERM=xterm-256color ssh host`.
