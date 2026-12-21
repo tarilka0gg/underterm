@@ -4254,12 +4254,26 @@ rowimage(Line l, Line under)
 	return 0;
 }
 
+/* cell x of a row looks as it is shown */
+#define SHOWNSAME(l, sh, x) ((l)[x].u == (sh)[x].u && \
+		(l)[x].mode == (sh)[x].mode && (l)[x].fg == (sh)[x].fg && \
+		(l)[x].bg == (sh)[x].bg && (l)[x].decor == (sh)[x].decor)
+/* ... and is a space of nothing but its background, as it was */
+#define SHOWNBLANK(l, sh, x) (SHOWNSAME(l, sh, x) && (l)[x].u == ' ' && \
+		!(l)[x].mode)
+
 void
 drawregion(int x1, int y1, int x2, int y2)
 {
-	int y, x, ext;
+	static int *from, *to, cap;
+	int y, x, ext, a, b;
 	Line l, sh;
 
+	if (cap < term.row) {
+		cap = term.row;
+		from = xrealloc(from, cap * sizeof(*from));
+		to = xrealloc(to, cap * sizeof(*to));
+	}
 	xstartimagedraw(term.dirty, term.row);
 
 	/*
@@ -4272,18 +4286,34 @@ drawregion(int x1, int y1, int x2, int y2)
 			continue;
 		l = TLINE(y);
 		ext = selectedrow(y) || rowimage(l, tunderline(y));
+		from[y] = x1;
+		to[y] = x2;
 		if (term.dirty[y] == 1 && term.shownok[y] && !ext && !term.shownext[y]) {
 			sh = term.shown[y];
-			for (x = 0; x < term.col; x++) {
-				if (l[x].u != sh[x].u || l[x].mode != sh[x].mode ||
-				    l[x].fg != sh[x].fg || l[x].bg != sh[x].bg ||
-				    l[x].decor != sh[x].decor)
-					break;
-			}
+			for (x = 0; x < term.col && SHOWNSAME(l, sh, x); x++)
+				;
 			if (x == term.col) {
 				term.dirty[y] = 0, softbot = -1;
 				continue;
 			}
+			/*
+			 * Only the cells from the first that changed to the last
+			 * are drawn, with as much on each side as reaches a
+			 * blank cell after another blank one: nothing drawn
+			 * beyond them reaches in, a glyph that goes a cell past
+			 * its own is drawn whole, words are shaped whole.
+			 */
+			a = x;
+			for (b = term.col - 1; SHOWNSAME(l, sh, b); b--)
+				;
+			while (a > 0 && !(SHOWNBLANK(l, sh, a) &&
+			       SHOWNBLANK(l, sh, a - 1)))
+				a--;
+			while (b < term.col - 1 && !(SHOWNBLANK(l, sh, b) &&
+			       SHOWNBLANK(l, sh, b + 1)))
+				b++;
+			from[y] = MAX(x1, a);
+			to[y] = MIN(x2, b + 1);
 		}
 		memcpy(term.shown[y], l, term.col * sizeof(Glyph));
 		term.shownok[y] = 1;
@@ -4293,7 +4323,7 @@ drawregion(int x1, int y1, int x2, int y2)
 	/* in passes: the pictures under the text go to X in one piece */
 	for (y = y1; y < y2; y++) {
 		if (term.dirty[y])
-			xdrawline_back(TLINE(y), x1, y, x2);
+			xdrawline_back(TLINE(y), from[y], y, to[y]);
 	}
 	xflushunder();
 	for (y = y1; y < y2; y++) {
@@ -4302,7 +4332,7 @@ drawregion(int x1, int y1, int x2, int y2)
 
 		term.dirty[y] = 0;
 		softbot = -1;
-		xdrawline_front(TLINE(y), x1, y, x2);
+		xdrawline_front(TLINE(y), from[y], y, to[y]);
 	}
 
 	xfinishimagedraw();
