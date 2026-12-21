@@ -304,7 +304,8 @@ enum {
 	FRC_NORMAL,
 	FRC_ITALIC,
 	FRC_BOLD,
-	FRC_ITALICBOLD
+	FRC_ITALICBOLD,
+	FRC_COLOR = 4 /* an emoji, looked up in a colour font */
 };
 
 typedef struct {
@@ -2471,7 +2472,7 @@ xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x
 	float winx = win.hborderpx + x * win.cw, winy = win.vborderpx + y * win.ch, xp, yp;
 	ushort mode, prevmode = USHRT_MAX;
 	Font *font = &dc.font;
-	int frcflags = FRC_NORMAL;
+	int frcflags = FRC_NORMAL, want, emoji;
 	float runewidth = win.cw;
 	Rune rune;
 	FT_UInt glyphidx;
@@ -2557,14 +2558,25 @@ xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x
 			continue;
 		}
 
+		/*
+		 * A two-cell emoji is drawn from a colour font. Fontconfig's
+		 * plain match can give a black-and-white one first (Noto
+		 * Emoji), and the font cache must not hand an emoji the text
+		 * font that drew the same character as text.
+		 */
+		emoji = (mode & ATTR_WIDE) &&
+		        ((rune >= 0x2190 && rune <= 0x2bff) ||
+		         (rune >= 0x1f000 && rune <= 0x1faff));
+		want = frcflags | (emoji ? FRC_COLOR : 0);
+
 		/* Fallback on font cache, search the font cache for match. */
 		for (f = 0; f < frclen; f++) {
 			glyphidx = XftCharIndex(xw.dpy, frc[f].font, rune);
 			/* Everything correct. */
-			if (glyphidx && frc[f].flags == frcflags)
+			if (glyphidx && frc[f].flags == want)
 				break;
 			/* We got a default font for a not found glyph. */
-			if (!glyphidx && frc[f].flags == frcflags
+			if (!glyphidx && frc[f].flags == want
 					&& frc[f].unicodep == rune) {
 				break;
 			}
@@ -2591,13 +2603,18 @@ xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x
 			FcPatternAddCharSet(fcpattern, FC_CHARSET,
 					fccharset);
 			FcPatternAddBool(fcpattern, FC_SCALABLE, 1);
+			if (emoji)
+				FcPatternAddBool(fcpattern, FC_COLOR, FcTrue);
 
 			FcConfigSubstitute(0, fcpattern,
 					FcMatchPattern);
 			FcDefaultSubstitute(fcpattern);
 
-			fontpattern = FcFontSetMatch(0, fcsets, 1,
-					fcpattern, &fcres);
+			/* The sorted set is trimmed: a colour font covering
+			 * the same characters as an earlier one is not in it. */
+			fontpattern = emoji ? FcFontMatch(0, fcpattern, &fcres)
+			                    : FcFontSetMatch(0, fcsets, 1,
+			                                     fcpattern, &fcres);
 
 			/* Allocate memory for the new cache entry. */
 			if (frclen >= frccap) {
@@ -2610,7 +2627,7 @@ xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x
 			if (!frc[frclen].font)
 				die("XftFontOpenPattern failed seeking fallback font: %s\n",
 					strerror(errno));
-			frc[frclen].flags = frcflags;
+			frc[frclen].flags = want;
 			frc[frclen].unicodep = rune;
 
 			glyphidx = XftCharIndex(xw.dpy, frc[frclen].font, rune);
