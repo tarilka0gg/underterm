@@ -54,14 +54,16 @@ Measured on one machine (Intel i7-14650HX laptop, niri on Wayland, a 1013x1066 w
 
 | | underterm | st 0.9.3 | kitty 0.51.1 | Alacritty 0.17.0 | Ghostty 1.3.1 |
 |---|---|---|---|---|---|
-| Memory, window just opened | 23 MB | 16 MB | 190 MB | 137 MB | 223 MB |
-| Memory after 5 x 6.9 MB of output | 37 MB | 16 MB | 197 MB | 161 MB | 234 MB |
-| 6.9 MB, 1M lines through `cat` | 0.30–0.41 s | 0.41–0.47 s | 0.29–0.35 s | 0.27–0.32 s | 0.39–0.50 s |
+| Memory, window just opened | 21 MB | 16 MB | 190 MB | 137 MB | 223 MB |
+| Memory after 5 x 6.9 MB of output | 24 MB | 16 MB | 197 MB | 161 MB | 234 MB |
+| 6.9 MB, 1M lines through `cat` | 0.31–0.39 s | 0.41–0.47 s | 0.29–0.35 s | 0.27–0.32 s | 0.39–0.50 s |
 | Time until the window is on screen | about 50 ms | about 30–60 ms | about 120–170 ms | about 80–100 ms | about 770 ms |
 
 Read these with their conditions in mind:
 
 - st ran through Xwayland, the others as Wayland clients. st keeps no scrollback, so its memory does not grow; underterm's grows with its 100,000 lines.
+- underterm's memory and `cat` figures were measured again on 2026-12-21, after its scrollback was packed tighter and rows began to be drawn only where they change, in a headless sway at the same window size and scale (39x103 cells); the other columns and the time to a window are from the first measurement.
+- The scrollback keeps each line as little more than its text: 100,000 lines of 200-column text took 12.6 MB for plain English, 19.5 MB for Ukrainian and 19.8 MB for mixed scripts with Chinese and emoji (it was 14, 56 and 85 MB before).
 - The window sizes in cells differed a little (40 to 49 rows, 90 to 105 columns), because the terminals size fonts differently.
 - The time to a window includes about 20–30 ms of the measuring itself.
 - kitty and Alacritty are faster at pouring text and can do much that underterm cannot. underterm's case is the other columns: it starts at once, stays small, needs no GPU, and shows pictures from shared memory.
