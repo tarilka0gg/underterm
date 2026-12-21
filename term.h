@@ -226,3 +226,20 @@ static inline void tsetimgplacementid(Glyph *g, uint32_t id) {
 Line tunderline(int y);
 int tunderspan(int, int *, int *, uint32_t *, uint32_t *, int *);
 int selectedrow(int);
+
+/*
+ * A character that is an emoji when asked for (U+FE0F after it): text-style
+ * by default, like ❤ or ☺. Then it is two cells wide and colour, as the
+ * emoji presentation (and every app counting with Unicode's tables) has it.
+ */
+static inline int
+isemojibase(Rune u)
+{
+	return u == 0xa9 || u == 0xae || u == 0x203c || u == 0x2049 ||
+	       u == 0x2122 || u == 0x2139 || (u >= 0x2194 && u <= 0x21aa) ||
+	       (u >= 0x231a && u <= 0x23ff) || u == 0x24c2 ||
+	       (u >= 0x25aa && u <= 0x25fe) || (u >= 0x2600 && u <= 0x27bf) ||
+	       u == 0x2934 || u == 0x2935 || (u >= 0x2b05 && u <= 0x2b55) ||
+	       u == 0x3030 || u == 0x303d || u == 0x3297 || u == 0x3299 ||
+	       (u >= 0x1f000 && u <= 0x1faff);
+}

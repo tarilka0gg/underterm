@@ -18,6 +18,7 @@ build() { # name, extra flags and libraries
 build model-stream
 build model-history
 build model-draw
+build model-emoji
 pix="$(pkg-config --cflags --libs pixman-1)"
 build scaler-check "$pix"
 build over-row-check
@@ -29,6 +30,7 @@ want=$(cat tests/model-stream.md5)
 echo "model-stream: 5000 streams as recorded"
 "$out/model-history" 600
 "$out/model-draw" 1000
+"$out/model-emoji"
 "$out/scaler-check"
 "$out/over-row-check"
 echo "all checks passed"

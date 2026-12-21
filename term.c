@@ -3704,6 +3704,24 @@ check_control_code:
 				tsetimg4thbyteplus1(gp, num);
 			tsetimgdiacriticcount(gp, diaccount + 1);
 		}
+		/* U+FE0F: the character before is to be an emoji, two cells */
+		if (u == 0xfe0f && !(term.c.state & CURSOR_WRAPNEXT) &&
+		    term.c.x > 0 && term.c.x < term.col) {
+			Glyph *b = &term.line[term.c.y][term.c.x-1];
+			if (!(b->mode & (ATTR_WIDE|ATTR_WDUMMY|ATTR_IMAGE)) && isemojibase(b->u)) {
+				Glyph keep = *b;
+				int x = term.c.x;
+				tsetchar(' ', &keep, x, term.c.y);
+				b->mode |= ATTR_WIDE;
+				term.line[term.c.y][x].u = '\0';
+				term.line[term.c.y][x].mode = ATTR_WDUMMY;
+				USED(term.c.y, x + 1);
+				if (x + 1 < term.col)
+					tmoveto(x + 1, term.c.y);
+				else
+					term.c.state |= CURSOR_WRAPNEXT;
+			}
+		}
 		term.lastc = u;
 		return;
 	}
