@@ -140,6 +140,42 @@ static void modes(void) {
 	fresh("");
 }
 
+static int pastes(const char *in, const char *want) {
+	static char got[4096]; char buf[256]; ssize_t n;
+	strcpy(buf, in);
+	ttypaste(buf, strlen(buf), 1, 1);
+	n = recv(ptys[1], got, sizeof(got) - 1, MSG_DONTWAIT);
+	got[n > 0 ? n : 0] = 0;
+	return !strcmp(got, want);
+}
+
+static void pasting(void) {
+	enum { BIG = 3 << 20 };
+	char *big = malloc(BIG + 12), *got = malloc(BIG + 12); size_t n = 0, i; ssize_t r; int k;
+	fresh(""); answer("");
+	expect("line ends are Enter once", pastes("a\nb\r\nc\n\nd\r", "a\rb\rc\r\rd\r"));
+	put("\033[?2004h");
+	expect("a paste is marked, and cannot end itself", pastes("a\033[201~\nrm -r x", "\033[200~a[201~\rrm -r x\033[201~"));
+	/* far more than the tty takes at once: it waits, and none is lost */
+	for (i = 0; i < BIG; i++) big[i] = 'a' + i % 23;
+	memcpy(got, big, BIG);
+	ttypaste(got, BIG, 1, 1);
+	expect("a large paste waits", ttywaiting());
+	put("\033[5n");
+	for (k = 0; n < BIG + 16 && k < 100000; k++) {
+		ttyflush();
+		r = recv(ptys[1], got + (n < BIG ? n : 0), n < BIG ? BIG + 12 - n : 64, MSG_DONTWAIT);
+		if (r > 0) n += r;
+	}
+	expect("and comes whole, in order", n == BIG + 12 + 4 && !ttywaiting() && !memcmp(got + 6, big, BIG - 4096));
+	/* asking for ever without reading does not take memory for ever */
+	for (i = 0; i < 1000000; i++) twrite("\033[5n", 4, 0);
+	expect("answers nobody reads are given up", ttyq.len <= (1 << 20) + 64);
+	while (ttywaiting()) { ttyflush(); while (recv(ptys[1], got, BIG, MSG_DONTWAIT) > 0) ; }
+	answer(""); fresh("");
+	free(big); free(got);
+}
+
 int main(void) {
 	if (!setlocale(LC_CTYPE, "C.UTF-8")) { fprintf(stderr, "no UTF-8 locale\n"); return 1; }
 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, ptys)) { perror("socketpair"); return 1; }
@@ -151,6 +187,7 @@ int main(void) {
 	notprinted();
 	replies();
 	modes();
+	pasting();
 	if (!fails) puts("model-parse: sequences are understood, left out and answered as they should be");
 	return fails != 0;
 }

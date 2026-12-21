@@ -30,18 +30,8 @@ ut_setcallbacks(const UtCallbacks *c)
 static void
 paste(char *data, size_t len)
 {
-	char *repl = data, *last = data + len;
-
-	if (!len)
-		return;
-	/* line endings as the terminal sends them (see getsel) */
-	while ((repl = memchr(repl, '\n', last - repl)))
-		*repl++ = '\r';
-	if (IS_SET(MODE_BRCKTPASTE))
-		ttywrite("\033[200~", 6, 0);
-	ttywrite(data, len, 1);
-	if (IS_SET(MODE_BRCKTPASTE))
-		ttywrite("\033[201~", 6, 0);
+	if (len)
+		ttypaste(data, len, 1, 1);
 }
 
 static void
@@ -679,6 +669,8 @@ ut_service(int ready)
 
 	if (ready && !ttygone)
 		ttyread();
+	if (!ttygone)
+		ttyflush();
 	if (ttygone && !xw.need)
 		return -2;
 	xev = xw.need;
@@ -722,5 +714,8 @@ ut_service(int ready)
 	if (graphics_next_redraw_delay != INT_MAX && xw.shown)
 		timeout = timeout < 0 ? graphics_next_redraw_delay
 		                      : MIN(timeout, graphics_next_redraw_delay);
+	/* the host waits for the tty to be read only */
+	if (ttywaiting() && !ttygone)
+		timeout = timeout < 0 ? 5 : MIN(timeout, 5);
 	return timeout < 0 ? -1 : (int)ceil(timeout);
 }

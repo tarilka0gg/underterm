@@ -941,6 +941,7 @@ ttynew(const char *line, char *cmd, const char *out, char **args)
 			    line, strerror(errno));
 		dup2(cmdfd, 0);
 		stty(args);
+		cmdnb = fcntl(cmdfd, F_SETFL, fcntl(cmdfd, F_GETFL) | O_NONBLOCK) == 0;
 		return cmdfd;
 	}
 
@@ -990,7 +991,6 @@ ttyread(void)
 {
 	static char buf[BUFSIZ];
 	static int buflen = 0;
-	static int already_processing = 0;
 	int ret, written, first = 0, turn;
 
 	/*
@@ -1018,25 +1018,7 @@ ttyread(void)
 		if (!turn)
 			first = ret;
 		buflen += ret;
-		if (already_processing) {
-			/* Avoid recursive call to twrite() */
-			return ret;
-		}
-		already_processing = 1;
-		written = 0;
-		while (1) {
-			int buflen_before_processing = buflen;
-			written += twrite(buf + written, buflen - written, 0);
-			// If buflen changed during the call to twrite, there is
-			// new data, and we need to keep processing, otherwise
-			// we can exit. This will not loop forever because the
-			// buffer is limited, and we don't clean it in this
-			// loop, so at some point ttywrite will have to drop
-			// some data.
-			if (buflen_before_processing == buflen)
-				break;
-		}
-		already_processing = 0;
+		written = twrite(buf, buflen, 0);
 		buflen -= written;
 		/* keep any incomplete UTF-8 byte sequence for the next call */
 		if (buflen > 0)
@@ -1045,9 +1027,23 @@ ttyread(void)
 	return first;
 }
 
+/* What the tty had no room for yet: sent on when it has (ttyflush). */
+static struct {
+	char *s;
+	size_t off, len, cap; /* s[off..off+len) is left */
+	size_t answers;       /* bytes of answers put in since it was empty */
+} ttyq;
+
 void
 ttywrite(const char *s, size_t n, int may_echo)
 {
+	/* a program that asks and asks and does not read the answers */
+	if (!may_echo && ttyq.len) {
+		if (ttyq.answers + n > 1 << 20)
+			return;
+		ttyq.answers += n;
+	}
+
 	/* typing and pasting return the view to the screen */
 	if (may_echo && term.scr)
 		kscroll(-term.scr);
@@ -1080,67 +1076,98 @@ ttywrite(const char *s, size_t n, int may_echo)
 void
 ttywriteraw(const char *s, size_t n)
 {
-	fd_set wfd, rfd;
 	ssize_t r;
-	size_t lim = 256;
-	int retries_left = 100, rd;
 
-	/*
-	 * Remember that we are using a pty, which might be a modem line.
-	 * Writing too much will clog the line. That's why we are doing this
-	 * dance.
-	 * FIXME: Migrate the world to Plan 9.
-	 */
-	while (n > 0) {
-		if (retries_left-- <= 0)
-			goto too_many_retries;
-
-		FD_ZERO(&wfd);
-		FD_ZERO(&rfd);
-		FD_SET(cmdfd, &wfd);
-		FD_SET(cmdfd, &rfd);
-
-		/* Check if we can write. */
-		if (pselect(cmdfd+1, &rfd, &wfd, NULL, NULL, NULL) < 0) {
-			if (errno == EINTR)
-				continue;
-			die("select failed: %s\n", strerror(errno));
-		}
-		if (FD_ISSET(cmdfd, &wfd)) {
-			/*
-			 * Only write the bytes written by ttywrite() or the
-			 * default of 256. This seems to be a reasonable value
-			 * for a serial line. Bigger values might clog the I/O.
-			 */
-			if ((r = write(cmdfd, s, (n < lim)? n : lim)) < 0) {
-				if (errno == EAGAIN || errno == EINTR)
-					continue;
-				goto write_error;
-			}
-			if (r < n) {
-				/*
-				 * We weren't able to write out everything.
-				 * This means the buffer is getting full
-				 * again. Empty it.
-				 */
-				if (n < lim && (rd = ttyread()) > 0)
-					lim = rd;
-				n -= r;
-				s += r;
-			} else {
-				/* All bytes have been written. */
-				break;
-			}
-		}
-		if (FD_ISSET(cmdfd, &rfd) && (rd = ttyread()) > 0)
-			lim = rd;
+	while (n > 0 && !ttyq.len) {
+		/* one that blocks is given little at a time, as a slow line */
+		r = write(cmdfd, s, cmdnb ? n : MIN(n, 256));
+		if (r < 0 && errno == EINTR)
+			continue;
+		if (r < 0 && errno == EAGAIN)
+			break;
+		if (r < 0)
+			die("write error on tty: %s\n", strerror(errno));
+		s += r;
+		n -= r;
 	}
-	return;
+	if (!n)
+		return;
+	if (ttyq.off + ttyq.len + n > ttyq.cap) {
+		memmove(ttyq.s, ttyq.s + ttyq.off, ttyq.len);
+		ttyq.off = 0;
+		if (ttyq.len + n > ttyq.cap) {
+			ttyq.cap = MAX(2 * ttyq.cap, ttyq.len + n);
+			ttyq.s = xrealloc(ttyq.s, ttyq.cap);
+		}
+	}
+	memcpy(ttyq.s + ttyq.off + ttyq.len, s, n);
+	ttyq.len += n;
+}
 
-write_error:
-	die("write error on tty: %s\n", strerror(errno));
-too_many_retries:
-	fprintf(stderr, "Could not write %zu bytes to tty\n", n);
+/*
+ * What waits for the tty is written as far as it takes it. True when some
+ * is left: to be called again when it can be written to.
+ */
+int
+ttyflush(void)
+{
+	ssize_t r;
+
+	while (ttyq.len) {
+		r = write(cmdfd, ttyq.s + ttyq.off, cmdnb ? ttyq.len : MIN(ttyq.len, 256));
+		if (r < 0 && errno == EINTR)
+			continue;
+		if (r < 0 && errno == EAGAIN)
+			return 1;
+		if (r < 0)
+			die("write error on tty: %s\n", strerror(errno));
+		ttyq.off += r;
+		ttyq.len -= r;
+	}
+	if (ttyq.cap) {
+		free(ttyq.s);
+		memset(&ttyq, 0, sizeof(ttyq));
+	}
+	return 0;
+}
+
+int
+ttywaiting(void)
+{
+	return ttyq.len > 0;
+}
+
+/*
+ * Text from elsewhere goes to the program as if typed, s changed on the
+ * way: line ends (\n and \r\n) become the \r of Enter; for a program that
+ * has pastes marked, ESC is left out, so the text cannot end the paste and
+ * go on as if typed. It may come in parts: first and last say which this is.
+ */
+void
+ttypaste(char *s, size_t n, int first, int last)
+{
+	static int cr;
+	char *o = s;
+	size_t i;
+	int marked = xmodeset(MODE_BRCKTPASTE);
+
+	if (first) {
+		cr = 0;
+		if (marked)
+			ttywrite("\033[200~", 6, 0);
+	}
+	for (i = 0; i < n; i++) {
+		if (s[i] == '\n' && cr) {
+			cr = 0;
+			continue;
+		}
+		cr = s[i] == '\r';
+		if (s[i] != '\033' || !marked)
+			*o++ = s[i] == '\n' ? '\r' : s[i];
+	}
+	ttywrite(s, o - s, 1);
+	if (last && marked)
+		ttywrite("\033[201~", 6, 0);
 }
 
 /*

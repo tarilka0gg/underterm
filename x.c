@@ -1038,7 +1038,7 @@ droppaths(const char *in, size_t len, char *out)
 static void
 dropped(const char *data, size_t len, int uris)
 {
-	char *buf, *r;
+	char *buf;
 	size_t n;
 
 	if (!len)
@@ -1049,16 +1049,9 @@ dropped(const char *data, size_t len, int uris)
 	} else {
 		memcpy(buf, data, len);
 		n = len;
-		for (r = buf; (r = memchr(r, '\n', buf + n - r)); )
-			*r++ = '\r';
 	}
-	if (n) {
-		if (IS_SET(MODE_BRCKTPASTE))
-			ttywrite("\033[200~", 6, 0);
-		ttywrite(buf, n, 1);
-		if (IS_SET(MODE_BRCKTPASTE))
-			ttywrite("\033[201~", 6, 0);
-	}
+	if (n)
+		ttypaste(buf, n, 1, 1);
 	free(buf);
 }
 
@@ -1177,8 +1170,9 @@ selnotify(XEvent *e)
 {
 	ulong nitems, ofs, rem;
 	int format;
-	uchar *data, *last, *repl;
+	uchar *data;
 	Atom type, incratom, property = None;
+	static int incr; /* a paste in parts: 1 none came yet, 2 some did */
 
 	incratom = XInternAtom(xw.dpy, "INCR", 0);
 
@@ -1215,6 +1209,11 @@ selnotify(XEvent *e)
 			MODBIT(xw.attrs.event_mask, 0, PropertyChangeMask);
 			XChangeWindowAttributes(xw.dpy, xw.win, CWEventMask,
 					&xw.attrs);
+			if (incr == 2)
+				ttypaste((char *)data, 0, 0, 1);
+			incr = 0;
+			XFree(data);
+			break;
 		}
 
 		if (type == incratom) {
@@ -1231,27 +1230,18 @@ selnotify(XEvent *e)
 			 * Deleting the property is the transfer start signal.
 			 */
 			XDeleteProperty(xw.dpy, xw.win, (int)property);
-			continue;
+			XFree(data);
+			incr = 1;
+			return;
 		}
 
-		/*
-		 * As seen in getsel:
-		 * Line endings are inconsistent in the terminal and GUI world
-		 * copy and pasting. When receiving some selection data,
-		 * replace all '\n' with '\r'.
-		 * FIXME: Fix the computer world.
-		 */
-		repl = data;
-		last = data + nitems * format / 8;
-		while ((repl = memchr(repl, '\n', last - repl))) {
-			*repl++ = '\r';
-		}
-
-		if (IS_SET(MODE_BRCKTPASTE) && ofs == 0)
-			ttywrite("\033[200~", 6, 0);
-		ttywrite((char *)data, nitems * format / 8, 1);
-		if (IS_SET(MODE_BRCKTPASTE) && rem == 0)
-			ttywrite("\033[201~", 6, 0);
+		if (e->type == SelectionNotify)
+			incr = 0;
+		if (nitems)
+			ttypaste((char *)data, nitems * format / 8,
+			         incr ? incr == 1 : ofs == 0, !incr && rem == 0);
+		if (incr)
+			incr = 2;
 		XFree(data);
 		/* number of 32-bit chunks returned */
 		ofs += nitems * format / 32;
@@ -3782,7 +3772,7 @@ run(void)
 {
 	XEvent ev;
 	int w = win.w, h = win.h;
-	fd_set rfd;
+	fd_set rfd, wset;
 	int xfd = XConnectionNumber(xw.dpy), ttyfd, xev, drawing;
 	struct timespec seltv, *tv, now, lastblink, trigger;
 	double timeout;
@@ -3813,6 +3803,9 @@ run(void)
 		FD_SET(xfd, &rfd);
 		if (userwatch >= 0)
 			FD_SET(userwatch, &rfd);
+		FD_ZERO(&wset);
+		if (ttywaiting())
+			FD_SET(ttyfd, &wset);
 
 		/*
 		 * Requests out before sleeping, when any were made since the
@@ -3840,13 +3833,15 @@ run(void)
 		seltv.tv_nsec = 1E6 * (timeout - 1E3 * seltv.tv_sec);
 		tv = timeout >= 0 ? &seltv : NULL;
 
-		if (pselect(MAX(MAX(xfd, ttyfd), userwatch)+1, &rfd, NULL, NULL, tv, NULL) < 0) {
+		if (pselect(MAX(MAX(xfd, ttyfd), userwatch)+1, &rfd, &wset, NULL, tv, NULL) < 0) {
 			if (errno == EINTR)
 				continue;
 			die("select failed: %s\n", strerror(errno));
 		}
 		clock_gettime(CLOCK_MONOTONIC, &now);
 
+		if (FD_ISSET(ttyfd, &wset))
+			ttyflush();
 		if (FD_ISSET(ttyfd, &rfd))
 			ttyread();
 		if (userwatch >= 0 && FD_ISSET(userwatch, &rfd))

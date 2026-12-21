@@ -35,18 +35,8 @@ writeall(int fd, const char *s)
 static void
 paste(char *data, size_t len)
 {
-	char *repl = data, *last = data + len;
-
-	if (!len)
-		return;
-	/* line endings as the terminal sends them (see getsel) */
-	while ((repl = memchr(repl, '\n', last - repl)))
-		*repl++ = '\r';
-	if (IS_SET(MODE_BRCKTPASTE))
-		ttywrite("\033[200~", 6, 0);
-	ttywrite(data, len, 1);
-	if (IS_SET(MODE_BRCKTPASTE))
-		ttywrite("\033[201~", 6, 0);
+	if (len)
+		ttypaste(data, len, 1, 1);
 }
 
 static void
@@ -1658,7 +1648,7 @@ xinit(int cols, int rows)
 void
 run(void)
 {
-	fd_set rfd;
+	fd_set rfd, wset;
 	int wfd = wl_display_get_fd(xw.dpy), ttyfd, xev, drawing, maxfd, n, trim;
 	struct timespec seltv, *tv, now, lastblink, trigger;
 	double timeout;
@@ -1685,6 +1675,9 @@ run(void)
 		FD_SET(xw.repfd, &rfd);
 		if (userwatch >= 0)
 			FD_SET(userwatch, &rfd);
+		FD_ZERO(&wset);
+		if (ttywaiting())
+			FD_SET(ttyfd, &wset);
 
 		if (xw.need)
 			timeout = 0;
@@ -1705,7 +1698,7 @@ run(void)
 		seltv.tv_nsec = 1E6 * (timeout - 1E3 * seltv.tv_sec);
 		tv = timeout >= 0 ? &seltv : NULL;
 
-		if ((n = pselect(maxfd+1, &rfd, NULL, NULL, tv, NULL)) < 0) {
+		if ((n = pselect(maxfd+1, &rfd, &wset, NULL, tv, NULL)) < 0) {
 			wl_display_cancel_read(xw.dpy);
 			if (errno == EINTR)
 				continue;
@@ -1736,6 +1729,8 @@ run(void)
 			xw.ktype = 1;
 		}
 
+		if (FD_ISSET(ttyfd, &wset))
+			ttyflush();
 		if (FD_ISSET(ttyfd, &rfd))
 			ttyread();
 		if (userwatch >= 0 && FD_ISSET(userwatch, &rfd)) {
