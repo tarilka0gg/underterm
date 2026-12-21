@@ -9,6 +9,7 @@
 #include <pwd.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
@@ -1408,6 +1409,12 @@ tscrolldown(int orig, int n)
 	selscroll(orig, n);
 }
 
+/* hpack compares a cell's looks as the 16 bytes after its character */
+typedef char glyph_looks_follow_u[offsetof(Glyph, mode) == 4 &&
+		offsetof(Glyph, link) == 6 && offsetof(Glyph, fg) == 8 &&
+		offsetof(Glyph, bg) == 12 && offsetof(Glyph, decor) == 16 &&
+		sizeof(Glyph) == 20 ? 1 : -1];
+
 /* A row's first len cells as a scrollback row, in p's memory when it fits. */
 static PRow *
 hpack(PRow *p, const Glyph *l, int len)
@@ -1424,36 +1431,34 @@ hpack(PRow *p, const Glyph *l, int len)
 		buf = xrealloc(buf, bufcap);
 	}
 	o = buf;
-	for (i = 0; i < len; i++) {
-		g = &l[i];
-		w = g->u > 0xff;
-		if (!b || n == 0x7fff || w != wide || g->mode != b->mode ||
-		    g->fg != b->fg || g->bg != b->bg || g->decor != b->decor ||
-		    g->link != b->link) {
-			if (b) {
-				v = n | wide << 15;
-				memcpy(cnt, &v, 2);
+	/*
+	 * Runs of cells that look the same: a cell's looks (flags, link,
+	 * colours, decoration) are the 16 bytes after its character, so
+	 * one comparison tells whether it goes on the run.
+	 */
+	for (i = 0; i < len; ) {
+		b = &l[i];
+		wide = b->u > 0xff;
+		memcpy(o, &b->mode, 2);
+		cnt = o + 2;
+		memcpy(o + 4, &b->fg, 4);
+		memcpy(o + 8, &b->bg, 4);
+		memcpy(o + 12, &b->decor, 4);
+		memcpy(o + 16, &b->link, 2);
+		o += 18;
+		for (n = 0; i < len && n < 0x7fff; i++, n++) {
+			g = &l[i];
+			w = g->u > 0xff;
+			if (n && (w != wide || memcmp((const char *)g + 4,
+					(const char *)b + 4, 16)))
+				break;
+			if (wide) {
+				memcpy(o, &g->u, 4);
+				o += 4;
+			} else {
+				*o++ = g->u;
 			}
-			b = g;
-			wide = w;
-			n = 0;
-			memcpy(o, &g->mode, 2);
-			cnt = o + 2;
-			memcpy(o + 4, &g->fg, 4);
-			memcpy(o + 8, &g->bg, 4);
-			memcpy(o + 12, &g->decor, 4);
-			memcpy(o + 16, &g->link, 2);
-			o += 18;
 		}
-		if (wide) {
-			memcpy(o, &g->u, 4);
-			o += 4;
-		} else {
-			*o++ = g->u;
-		}
-		n++;
-	}
-	if (b) {
 		v = n | wide << 15;
 		memcpy(cnt, &v, 2);
 	}
@@ -3766,141 +3771,163 @@ hnew(int col)
  * cells keeps its columns: the picture cannot be folded); the last rows
  * stay on the screen and the others are the scrollback. c is the main
  * screen's cursor and follows its cell. Returns the new screen.
+ *
+ * The rows stay packed (as the scrollback keeps them) all the way: one
+ * old row at a time is laid out as cells, and each new row is packed as
+ * soon as it is complete. Laid out as cells all at once, a full
+ * scrollback took twenty bytes a cell and a whole width a row: 100000
+ * short lines made 360 MB for a moment.
  */
 static Line *
 treflow(Line *scr, int col, int row, TCursor *c)
 {
-	int ocol = term.col, orow = term.row;
+	int ocol = term.col, orow = term.row, hn = term.histn;
 	int nsrc, used, n = 0, cap, k, i, x, len, top, nh, wrapped, joined;
-	int cy = c->y, cx = c->x, ncy = -1, ncx = 0, pending = 0;
-	HRow **src, **dst, *h, *d = NULL;
+	int ocy = c->y, cy, cx = c->x, ncy = -1, ncx = 0, pending = 0;
+	int open = 0, hcap;
+	PRow **dst, *p;
+	HRow *h, *d;
 	const Glyph *l;
 	Glyph blank = { .u = ' ', .fg = c->attr.fg, .bg = c->attr.bg,
 			.decor = c->attr.decor };
 	Glyph g;
 
-	LIMIT(cy, 0, orow-1);
+	LIMIT(ocy, 0, orow-1);
 	LIMIT(cx, 0, ocol-1);
 	/* rows in use: down to the cursor or the last one written */
-	for (used = orow; used > cy+1 && rowlen(scr[used-1], ocol) == 0; used--)
+	for (used = orow; used > ocy+1 && rowlen(scr[used-1], ocol) == 0; used--)
 		;
-	nsrc = term.histn + used;
-	src = xmalloc(nsrc * sizeof(HRow *));
-	for (k = 0; k < term.histn; k++) {
-		/* the rows of the scrollback are taken out of it, as cells */
-		i = (term.histi - term.histn + 1 + k + 2*HISTSIZE) % HISTSIZE;
-		src[k] = hnew(term.hist[i]->len);
-		src[k]->len = hunpack(term.hist[i], src[k]->g, term.hist[i]->len);
-		free(term.hist[i]);
-		term.hist[i] = NULL;
+	nsrc = hn + used;
+	cy = ocy + hn;
+	cap = nsrc + 16;
+	dst = xmalloc(cap * sizeof(PRow *));
+	hcap = ocol;
+	h = hnew(hcap);
+	d = hnew(col);
+
+/* the row being made is complete: packed */
+#define HCLOSE() do { if (open) { dst[n-1] = hpack(NULL, d->g, d->len); open = 0; } } while (0)
+/* a new row to make, in d */
+#define HOPEN() do { \
+		HCLOSE(); \
+		if (n == cap) \
+			dst = xrealloc(dst, (cap *= 2) * sizeof(PRow *)); \
+		dst[n++] = NULL; \
+		d->len = 0; \
+		open = 1; \
+	} while (0)
+
+	for (k = 0, joined = 0, wrapped = 0; k < nsrc; k++, joined = wrapped) {
+		/* the old row k: from the scrollback (taken out of it) or the screen */
+		if (k < hn) {
+			i = (term.histi - hn + 1 + k + 2*HISTSIZE) % HISTSIZE;
+			p = term.hist[i];
+			term.hist[i] = NULL;
+			if (col == ocol) {
+				/* the same width: the row as it is */
+				dst[n++] = p;
+				continue;
+			}
+			if (p->len > hcap) {
+				hcap = p->len;
+				h = xrealloc(h, sizeof(HRow) + hcap * sizeof(Glyph));
+			}
+			h->len = hunpack(p, h->g, p->len);
+			free(p);
+		} else {
+			len = rowlen(scr[k-hn], ocol);
+			if (k == cy)
+				len = MAX(len, cx+1);
+			if (col == ocol) {
+				dst[n++] = hpack(NULL, scr[k-hn], len);
+				continue;
+			}
+			memcpy(h->g, scr[k-hn], len * sizeof(Glyph));
+			h->len = len;
+		}
+		l = h->g;
+		len = h->len;
+		wrapped = len == ocol && (l[ocol-1].mode & ATTR_WRAP) && k+1 < nsrc;
+		for (i = 0; i < len && !(l[i].mode & ATTR_IMAGE); i++)
+			;
+		if (i < len) {
+			/* a row of a picture: cut, never joined */
+			HOPEN();
+			for (i = 0; i < MIN(len, col); i++) {
+				d->g[i] = l[i];
+				d->g[i].mode &= ~ATTR_WRAP;
+			}
+			d->len = i;
+			if (k == cy) {
+				ncy = n-1;
+				ncx = MIN(cx, col-1);
+			}
+			HCLOSE();
+			wrapped = 0;
+			continue;
+		}
+		if (!joined || !open)
+			HOPEN();
+		x = d->len;
+		for (i = 0; i < len; i++) {
+			g = l[i];
+			g.mode &= ~ATTR_WRAP;
+			if (g.mode & (ATTR_WDUMMY | ATTR_WPAD)) {
+				/* went with its first half, or was only filling */
+				if (k == cy && i == cx) {
+					ncy = n-1;
+					ncx = MAX(x-1, 0);
+				}
+				continue;
+			}
+			if ((g.mode & ATTR_WIDE) && col < 2) {
+				g.mode &= ~ATTR_WIDE;
+				g.u = ' ';
+			}
+			if (x + ((g.mode & ATTR_WIDE) ? 2 : 1) > col) {
+				if (x < col) {
+					d->g[x] = blank;
+					d->g[x].mode = ATTR_WPAD;
+				}
+				d->g[col-1].mode |= ATTR_WRAP;
+				d->len = col;
+				HOPEN();
+				x = 0;
+			}
+			if (k == cy && i == cx) {
+				ncy = n-1;
+				ncx = x;
+			}
+			d->g[x++] = g;
+			if (g.mode & ATTR_WIDE) {
+				d->g[x] = g;
+				d->g[x].u = '\0';
+				d->g[x++].mode = ATTR_WDUMMY;
+			}
+			d->len = x;
+			if (k == cy && i == cx && (c->state & CURSOR_WRAPNEXT)) {
+				/* the cursor waits after this cell */
+				if (x < col)
+					ncx = x;
+				else
+					pending = 1;
+			}
+		}
 	}
-	for (i = 0; i < used; i++) {
-		len = rowlen(scr[i], ocol);
-		if (i == cy)
-			len = MAX(len, cx+1);
-		src[k+i] = hnew(len);
-		src[k+i]->len = len;
-		memcpy(src[k+i]->g, scr[i], len * sizeof(Glyph));
-	}
+	HCLOSE();
+#undef HOPEN
+#undef HCLOSE
+	free(h);
+	free(d);
 	for (i = 0; i < orow; i++)
 		free(scr[i]);
-	cy += term.histn;
-
 	if (col == ocol) {
-		/* the same width: the rows as they are */
-		dst = src;
-		n = nsrc;
 		ncy = cy;
 		ncx = cx;
 		pending = c->state & CURSOR_WRAPNEXT;
-	} else {
-		cap = nsrc + 16;
-		dst = xmalloc(cap * sizeof(HRow *));
-		for (k = 0, joined = 0; k < nsrc; k++, joined = wrapped) {
-			h = src[k];
-			l = h->g;
-			len = h->len;
-			wrapped = len == ocol && (l[ocol-1].mode & ATTR_WRAP) && k+1 < nsrc;
-			for (i = 0; i < len && !(l[i].mode & ATTR_IMAGE); i++)
-				;
-			if (i < len) {
-				/* a row of a picture: cut, never joined */
-				if (n == cap)
-					dst = xrealloc(dst, (cap *= 2) * sizeof(HRow *));
-				d = dst[n++] = hnew(col);
-				for (i = 0; i < MIN(len, col); i++) {
-					d->g[i] = l[i];
-					d->g[i].mode &= ~ATTR_WRAP;
-				}
-				d->len = i;
-				if (k == cy) {
-					ncy = n-1;
-					ncx = MIN(cx, col-1);
-				}
-				d = NULL;
-				wrapped = 0;
-				free(h);
-				continue;
-			}
-			if (!joined || !d) {
-				if (n == cap)
-					dst = xrealloc(dst, (cap *= 2) * sizeof(HRow *));
-				d = dst[n++] = hnew(col);
-			}
-			x = d->len;
-			for (i = 0; i < len; i++) {
-				g = l[i];
-				g.mode &= ~ATTR_WRAP;
-				if (g.mode & (ATTR_WDUMMY | ATTR_WPAD)) {
-					/* went with its first half, or was only filling */
-					if (k == cy && i == cx) {
-						ncy = n-1;
-						ncx = MAX(x-1, 0);
-					}
-					continue;
-				}
-				if ((g.mode & ATTR_WIDE) && col < 2) {
-					g.mode &= ~ATTR_WIDE;
-					g.u = ' ';
-				}
-				if (x + ((g.mode & ATTR_WIDE) ? 2 : 1) > col) {
-					if (x < col) {
-						d->g[x] = blank;
-						d->g[x].mode = ATTR_WPAD;
-					}
-					d->g[col-1].mode |= ATTR_WRAP;
-					d->len = col;
-					if (n == cap)
-						dst = xrealloc(dst, (cap *= 2) * sizeof(HRow *));
-					d = dst[n++] = hnew(col);
-					x = 0;
-				}
-				if (k == cy && i == cx) {
-					ncy = n-1;
-					ncx = x;
-				}
-				d->g[x++] = g;
-				if (g.mode & ATTR_WIDE) {
-					d->g[x] = g;
-					d->g[x].u = '\0';
-					d->g[x++].mode = ATTR_WDUMMY;
-				}
-				d->len = x;
-				if (k == cy && i == cx && (c->state & CURSOR_WRAPNEXT)) {
-					/* the cursor waits after this cell */
-					if (x < col)
-						ncx = x;
-					else
-						pending = 1;
-				}
-			}
-			free(h);
-		}
-		free(src);
-		if (ncy < 0) {
-			ncy = MAX(n-1, 0);
-			ncx = 0;
-		}
+	} else if (ncy < 0) {
+		ncy = MAX(n-1, 0);
+		ncx = 0;
 	}
 
 	/* the last rows are the screen, but the cursor's row is always on it */
@@ -3912,12 +3939,12 @@ treflow(Line *scr, int col, int row, TCursor *c)
 	nh = MIN(top, HISTSIZE);
 	for (k = 0; k < top - nh; k++)
 		free(dst[k]);
+	/* slots kept for reuse after the scrollback was cleared */
+	for (k = 0; k < HISTSIZE; k++)
+		free(term.hist[k]);
 	memset(term.hist, 0, HISTSIZE * sizeof(PRow *));
-	for (k = 0; k < nh; k++) {
-		h = dst[top - nh + k];
-		term.hist[k] = hpack(NULL, h->g, h->len);
-		free(h);
-	}
+	for (k = 0; k < nh; k++)
+		term.hist[k] = dst[top - nh + k];
 	term.histn = nh;
 	term.histi = nh ? nh-1 : 0;
 	term.histgen++;
@@ -3927,7 +3954,7 @@ treflow(Line *scr, int col, int row, TCursor *c)
 	for (i = 0; i < row; i++) {
 		scr[i] = newrow(col, &blank);
 		if (top + i < n) {
-			memcpy(scr[i], dst[top+i]->g, MIN(dst[top+i]->len, col) * sizeof(Glyph));
+			hunpack(dst[top+i], scr[i], MIN(dst[top+i]->len, col));
 			free(dst[top+i]);
 		}
 	}
@@ -3939,7 +3966,7 @@ treflow(Line *scr, int col, int row, TCursor *c)
 	if (pending)
 		c->state |= CURSOR_WRAPNEXT;
 #ifdef __GLIBC__
-	/* the rows were all laid out as cells for a moment: given back */
+	/* many rows were freed and made again: the memory given back */
 	if (nh > 1000)
 		malloc_trim(0);
 #endif
