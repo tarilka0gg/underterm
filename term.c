@@ -146,8 +146,15 @@ typedef struct {
 
 /*
  * A row of the scrollback as it is kept: only its cells in use, as runs of
- * cells that look the same. A run is 16 bytes (flags, count, colours) and
- * then a byte a character, or four where one of them needs it.
+ * cells that look the same. A run is 18 bytes (flags, count, colours,
+ * link) and then its characters, seven bits to a byte, the high bit
+ * saying another byte follows: ASCII one byte, Cyrillic or Greek two, CJK
+ * three. A wide letter and its second half (a cell of character 0,
+ * flags ATTR_WDUMMY, the letter's colours) are one: a 0 byte, then the
+ * letter + 1; a lone character 0 is the 0 byte and another 0. (Characters
+ * needing more than a byte once took four and began a new run where the
+ * text changed between them and ASCII: a line of Ukrainian paid 18 bytes
+ * for every space, Japanese 44 a letter.)
  */
 typedef struct {
 	int len;       /* cells */
@@ -1409,7 +1416,13 @@ tscrolldown(int orig, int n)
 	selscroll(orig, n);
 }
 
-/* hpack compares a cell's looks as the 16 bytes after its character */
+/* cell i is a wide letter and i+1 its second half, as hpack keeps them as one */
+#define HPAIR(l, i, len) (((l)[i].mode & ATTR_WIDE) && (i)+1 < (len) && \
+		(l)[(i)+1].u == 0 && (l)[(i)+1].mode == ATTR_WDUMMY && \
+		!memcmp((const char *)&(l)[(i)+1] + 6, (const char *)&(l)[i] + 6, 14))
+
+/* hpack compares a cell's looks as the 16 bytes after its character, its
+ * colours, decoration and link as the 14 after its flags */
 typedef char glyph_looks_follow_u[offsetof(Glyph, mode) == 4 &&
 		offsetof(Glyph, link) == 6 && offsetof(Glyph, fg) == 8 &&
 		offsetof(Glyph, bg) == 12 && offsetof(Glyph, decor) == 16 &&
@@ -1421,13 +1434,15 @@ hpack(PRow *p, const Glyph *l, int len)
 {
 	static uchar *buf;
 	static int bufcap;
-	const Glyph *g, *b = NULL;
-	uchar *o, *cnt = NULL;
-	ushort v;
-	int i, n = 0, wide = 0, w, need;
+	const Glyph *g, *b;
+	uchar *o, *cnt;
+	ushort v, m0;
+	uint64_t u;
+	int i, n, need, pair;
 
-	if (bufcap < len * 22 + 18) {
-		bufcap = len * 22 + 18;
+	/* at most a header and six bytes a cell */
+	if (bufcap < len * 24 + 18) {
+		bufcap = len * 24 + 18;
 		buf = xrealloc(buf, bufcap);
 	}
 	o = buf;
@@ -1438,8 +1453,8 @@ hpack(PRow *p, const Glyph *l, int len)
 	 */
 	for (i = 0; i < len; ) {
 		b = &l[i];
-		wide = b->u > 0xff;
-		memcpy(o, &b->mode, 2);
+		m0 = HPAIR(l, i, len) ? b->mode & ~ATTR_WIDE : b->mode;
+		memcpy(o, &m0, 2);
 		cnt = o + 2;
 		memcpy(o + 4, &b->fg, 4);
 		memcpy(o + 8, &b->bg, 4);
@@ -1448,18 +1463,22 @@ hpack(PRow *p, const Glyph *l, int len)
 		o += 18;
 		for (n = 0; i < len && n < 0x7fff; i++, n++) {
 			g = &l[i];
-			w = g->u > 0xff;
-			if (n && (w != wide || memcmp((const char *)g + 4,
-					(const char *)b + 4, 16)))
+			pair = HPAIR(l, i, len);
+			if (n && ((pair ? g->mode & ~ATTR_WIDE : g->mode) != m0 ||
+			    memcmp((const char *)g + 6, (const char *)b + 6, 14)))
 				break;
-			if (wide) {
-				memcpy(o, &g->u, 4);
-				o += 4;
-			} else {
-				*o++ = g->u;
+			u = g->u;
+			if (pair || !u) {
+				/* a wide letter with its half, or a lone 0 */
+				*o++ = 0;
+				u = pair ? u + 1 : 0;
+				i += pair;
 			}
+			for (; u >= 0x80; u >>= 7)
+				*o++ = (u & 0x7f) | 0x80;
+			*o++ = u;
 		}
-		v = n | wide << 15;
+		v = n;
 		memcpy(cnt, &v, 2);
 	}
 	need = o - buf;
@@ -1483,8 +1502,9 @@ hunpack(const PRow *p, Glyph *out, int max)
 {
 	const uchar *s = p->d, *e = s + p->nbytes;
 	Glyph g;
-	ushort v;
-	int x = 0, n, wide, i;
+	ushort v, m0;
+	uint64_t u;
+	int x = 0, n, i, sh, pair;
 
 	memset(&g, 0, sizeof(g));
 	while (s < e && x < max) {
@@ -1495,16 +1515,37 @@ hunpack(const PRow *p, Glyph *out, int max)
 		memcpy(&g.decor, s + 12, 4);
 		memcpy(&g.link, s + 16, 2);
 		s += 18;
-		n = v & 0x7fff;
-		wide = v >> 15;
+		n = v;
+		m0 = g.mode;
 		for (i = 0; i < n && x < max; i++) {
-			if (wide)
-				memcpy(&g.u, s + 4 * i, 4);
-			else
-				g.u = s[i];
+			pair = 0;
+			if (*s == 0) {
+				s++;
+				pair = *s != 0;
+			}
+			if (*s < 0x80) {
+				u = *s++;
+			} else {
+				for (u = 0, sh = 0; *s >= 0x80; sh += 7)
+					u |= (uint64_t)(*s++ & 0x7f) << sh;
+				u |= (uint64_t)*s++ << sh;
+			}
+			g.u = u - pair;
+			g.mode = pair ? m0 | ATTR_WIDE : m0;
 			out[x++] = g;
+			if (pair && x < max) {
+				out[x] = g;
+				out[x].u = 0;
+				out[x++].mode = ATTR_WDUMMY;
+			}
 		}
-		s += wide ? 4 * n : n;
+		/* the rest of a run cut short: stepped over */
+		for (; i < n; i++) {
+			if (*s == 0)
+				s++;
+			while (*s++ >= 0x80)
+				;
+		}
 	}
 	return x;
 }
