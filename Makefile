@@ -47,7 +47,7 @@ wlobj/graphics.o: graphics.c wl-port/grwl.h $(HDR) config.mk wlobj/protocols.sta
 	$(CC) $(WLCFLAGS) -c graphics.c -o $@
 wlobj/xdg-shell.o wlobj/xdg-decoration-unstable-v1.o wlobj/viewporter.o \
 wlobj/fractional-scale-v1.o wlobj/primary-selection-unstable-v1.o \
-wlobj/cursor-shape-v1.o wlobj/tablet-v2.o: wlobj/protocols.stamp
+wlobj/cursor-shape-v1.o wlobj/tablet-v2.o wlobj/text-input-unstable-v3.o: wlobj/protocols.stamp
 	$(CC) $(WLCFLAGS) -c $(@:.o=.c) -o $@
 
 underterm: $(WLOBJ)
