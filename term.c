@@ -146,15 +146,17 @@ typedef struct {
 
 /*
  * A row of the scrollback as it is kept: only its cells in use, as runs of
- * cells that look the same. A run is 18 bytes (flags, count, colours,
- * link) and then its characters, seven bits to a byte, the high bit
- * saying another byte follows: ASCII one byte, Cyrillic or Greek two, CJK
- * three. A wide letter and its second half (a cell of character 0,
+ * cells that look the same. A run begins with a byte saying which of its
+ * looks differ from the run before (the first from the default ones: no
+ * flags, default colours, no link), then its count and those looks, each a
+ * number seven bits to a byte, the high bit saying another byte follows;
+ * then its characters the same way (ASCII one byte, Cyrillic or Greek two,
+ * CJK three). A wide letter and its second half (a cell of character 0,
  * flags ATTR_WDUMMY, the letter's colours) are one: a 0 byte, then the
- * letter + 1; a lone character 0 is the 0 byte and another 0. (Characters
- * needing more than a byte once took four and began a new run where the
- * text changed between them and ASCII: a line of Ukrainian paid 18 bytes
- * for every space, Japanese 44 a letter.)
+ * letter + 1; a lone character 0 is the 0 byte and another 0. A line of
+ * plain text is two bytes and its characters. (Runs were once 18 bytes
+ * each, and characters over 0xff four bytes and a new run: a line of
+ * Ukrainian paid 18 bytes for every space, Japanese 44 a letter.)
  */
 typedef struct {
 	int len;       /* cells */
@@ -1419,7 +1421,18 @@ tscrolldown(int orig, int n)
 /* cell i is a wide letter and i+1 its second half, as hpack keeps them as one */
 #define HPAIR(l, i, len) (((l)[i].mode & ATTR_WIDE) && (i)+1 < (len) && \
 		(l)[(i)+1].u == 0 && (l)[(i)+1].mode == ATTR_WDUMMY && \
-		!memcmp((const char *)&(l)[(i)+1] + 6, (const char *)&(l)[i] + 6, 14))
+		hword(&(l)[(i)+1], 6) == hword(&(l)[i], 6) && \
+		hword(&(l)[(i)+1], 12) == hword(&(l)[i], 12))
+
+/* eight bytes of a cell from byte at on */
+static inline uint64_t
+hword(const Glyph *g, int at)
+{
+	uint64_t w;
+
+	memcpy(&w, (const char *)g + at, 8);
+	return w;
+}
 
 /* hpack compares a cell's looks as the 16 bytes after its character, its
  * colours, decoration and link as the 14 after its flags */
@@ -1429,23 +1442,70 @@ typedef char glyph_looks_follow_u[offsetof(Glyph, mode) == 4 &&
 		sizeof(Glyph) == 20 ? 1 : -1];
 
 /* A row's first len cells as a scrollback row, in p's memory when it fits. */
+/* u, seven bits to a byte */
+static inline uchar *
+hput(uchar *o, uint64_t u)
+{
+	for (; u >= 0x80; u >>= 7)
+		*o++ = (u & 0x7f) | 0x80;
+	*o++ = u;
+	return o;
+}
+
+static inline const uchar *
+hget(const uchar *s, uint64_t *u)
+{
+	uint64_t v = 0;
+	int sh = 0;
+
+	while (*s >= 0x80) {
+		v |= (uint64_t)(*s++ & 0x7f) << sh;
+		sh += 7;
+	}
+	*u = v | (uint64_t)*s++ << sh;
+	return s;
+}
+
+/*
+ * The looks a row's first run is told apart from: no flags or link, the
+ * colours config.def.h has for default (fixed numbers, not defaultfg and
+ * defaultbg, so a reloaded configuration does not change what is kept),
+ * the default decoration. HBASE0 and HBASE1 are the same as hword gives
+ * them at 4 and 12.
+ */
+#define HBASE_FG 258
+#define HBASE_BG 259
+#define HBASE0 ((uint64_t)HBASE_FG << 32)
+#define HBASE1 ((uint64_t)DECOR_DEFAULT_COLOR << 32 | HBASE_BG)
+
+static void
+hbase(Glyph *g)
+{
+	memset(g, 0, sizeof(*g));
+	g->fg = HBASE_FG;
+	g->bg = HBASE_BG;
+	g->decor = DECOR_DEFAULT_COLOR;
+}
+
 static PRow *
 hpack(PRow *p, const Glyph *l, int len)
 {
 	static uchar *buf;
 	static int bufcap;
 	const Glyph *g, *b;
-	uchar *o, *cnt;
-	ushort v, m0;
-	uint64_t u;
-	int i, n, need, pair;
+	uchar *o, *f, *e, lk[25];
+	ushort m0;
+	uint64_t u, k0, k1, w0, w1, pk0, pk1;
+	int i, n, need, pair, fl, c;
 
-	/* at most a header and six bytes a cell */
-	if (bufcap < len * 24 + 18) {
-		bufcap = len * 24 + 18;
+	/* at most a run of 25 bytes and six bytes a cell */
+	if (bufcap < len * 31 + 32) {
+		bufcap = len * 31 + 32;
 		buf = xrealloc(buf, bufcap);
 	}
 	o = buf;
+	pk0 = HBASE0;
+	pk1 = HBASE1;
 	/*
 	 * Runs of cells that look the same: a cell's looks (flags, link,
 	 * colours, decoration) are the 16 bytes after its character, so
@@ -1454,18 +1514,45 @@ hpack(PRow *p, const Glyph *l, int len)
 	for (i = 0; i < len; ) {
 		b = &l[i];
 		m0 = HPAIR(l, i, len) ? b->mode & ~ATTR_WIDE : b->mode;
-		memcpy(o, &m0, 2);
-		cnt = o + 2;
-		memcpy(o + 4, &b->fg, 4);
-		memcpy(o + 8, &b->bg, 4);
-		memcpy(o + 12, &b->decor, 4);
-		memcpy(o + 16, &b->link, 2);
-		o += 18;
+		/* the run's looks as two words, its flags as the header has them */
+		k0 = (hword(b, 4) & ~(uint64_t)0xffff) | m0;
+		k1 = hword(b, 12);
+		/* the header but its count, known before the cells are */
+		e = lk;
+		fl = 0;
+		if (k0 != pk0 || k1 != pk1)
+			fl = ((ushort)k0 != (ushort)pk0) |
+			     ((k0 ^ pk0) >> 32 != 0) << 1 |
+			     ((uint32_t)k1 != (uint32_t)pk1) << 2 |
+			     ((k1 ^ pk1) >> 32 != 0) << 3 |
+			     ((k0 >> 16 & 0xffff) != (pk0 >> 16 & 0xffff)) << 4;
+		if (fl & 1)
+			e = hput(e, m0);
+		if (fl & 2)
+			e = hput(e, b->fg);
+		if (fl & 4)
+			e = hput(e, b->bg);
+		if (fl & 8)
+			e = hput(e, b->decor);
+		if (fl & 16)
+			e = hput(e, b->link);
+		/* room for it as if the count were under 128 */
+		f = o;
+		o += 2 + (e - lk);
 		for (n = 0; i < len && n < 0x7fff; i++, n++) {
 			g = &l[i];
+			w0 = hword(g, 4);
+			w1 = hword(g, 12);
+			if (g->u - 1 < 0x7f && w0 == k0 && w1 == k1 &&
+			    !(w0 & ATTR_WIDE)) {
+				/* the usual cell: ASCII, narrow, as the run looks */
+				*o++ = g->u;
+				continue;
+			}
 			pair = HPAIR(l, i, len);
-			if (n && ((pair ? g->mode & ~ATTR_WIDE : g->mode) != m0 ||
-			    memcmp((const char *)g + 6, (const char *)b + 6, 14)))
+			if (pair)
+				w0 &= ~(uint64_t)ATTR_WIDE;
+			if (n && (w0 != k0 || w1 != k1))
 				break;
 			u = g->u;
 			if (pair || !u) {
@@ -1474,12 +1561,20 @@ hpack(PRow *p, const Glyph *l, int len)
 				u = pair ? u + 1 : 0;
 				i += pair;
 			}
-			for (; u >= 0x80; u >>= 7)
-				*o++ = (u & 0x7f) | 0x80;
-			*o++ = u;
+			o = hput(o, u);
 		}
-		v = n;
-		memcpy(cnt, &v, 2);
+		/* a longer run's count takes a byte or two more */
+		if (n >= 0x80) {
+			c = n >= 0x4000 ? 2 : 1;
+			memmove(f + 2 + (e - lk) + c, f + 2 + (e - lk),
+			        o - (f + 2 + (e - lk)));
+			o += c;
+		}
+		f[0] = fl;
+		f = hput(f + 1, n);
+		memcpy(f, lk, e - lk);
+		pk0 = k0;
+		pk1 = k1;
 	}
 	need = o - buf;
 	/* a slot of the ring is used again and again: its memory is kept
@@ -1502,20 +1597,25 @@ hunpack(const PRow *p, Glyph *out, int max)
 {
 	const uchar *s = p->d, *e = s + p->nbytes;
 	Glyph g;
-	ushort v, m0;
-	uint64_t u;
-	int x = 0, n, i, sh, pair;
+	uint64_t u, v;
+	ushort m0;
+	int x = 0, n, i, fl, pair;
 
-	memset(&g, 0, sizeof(g));
+	hbase(&g);
 	while (s < e && x < max) {
-		memcpy(&g.mode, s, 2);
-		memcpy(&v, s + 2, 2);
-		memcpy(&g.fg, s + 4, 4);
-		memcpy(&g.bg, s + 8, 4);
-		memcpy(&g.decor, s + 12, 4);
-		memcpy(&g.link, s + 16, 2);
-		s += 18;
+		fl = *s++;
+		s = hget(s, &v);
 		n = v;
+		if (fl & 1)
+			s = hget(s, &v), g.mode = v;
+		if (fl & 2)
+			s = hget(s, &v), g.fg = v;
+		if (fl & 4)
+			s = hget(s, &v), g.bg = v;
+		if (fl & 8)
+			s = hget(s, &v), g.decor = v;
+		if (fl & 16)
+			s = hget(s, &v), g.link = v;
 		m0 = g.mode;
 		for (i = 0; i < n && x < max; i++) {
 			pair = 0;
@@ -1523,13 +1623,10 @@ hunpack(const PRow *p, Glyph *out, int max)
 				s++;
 				pair = *s != 0;
 			}
-			if (*s < 0x80) {
+			if (*s < 0x80)
 				u = *s++;
-			} else {
-				for (u = 0, sh = 0; *s >= 0x80; sh += 7)
-					u |= (uint64_t)(*s++ & 0x7f) << sh;
-				u |= (uint64_t)*s++ << sh;
-			}
+			else
+				s = hget(s, &u);
 			g.u = u - pair;
 			g.mode = pair ? m0 | ATTR_WIDE : m0;
 			out[x++] = g;
@@ -1539,6 +1636,7 @@ hunpack(const PRow *p, Glyph *out, int max)
 				out[x++].mode = ATTR_WDUMMY;
 			}
 		}
+		g.mode = m0;
 		/* the rest of a run cut short: stepped over */
 		for (; i < n; i++) {
 			if (*s == 0)
