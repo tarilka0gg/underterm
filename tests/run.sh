@@ -23,6 +23,8 @@ build model-parse
 pix="$(pkg-config --cflags --libs pixman-1)"
 build scaler-check "$pix"
 build over-row-check
+build model-graphics "-g -fsanitize=address,undefined -fno-sanitize-recover=undefined" \
+	"$(pkg-config --cflags --libs pixman-1 libpng zlib)"
 
 # random escape-sequence streams: the screen must end the same as it always has
 sum=$("$out/model-stream" 5000 | md5sum | cut -d' ' -f1)
@@ -35,4 +37,5 @@ echo "model-stream: 5000 streams as recorded"
 "$out/model-parse"
 "$out/scaler-check"
 "$out/over-row-check"
+ASAN_OPTIONS=hard_rss_limit_mb=2000 "$out/model-graphics"
 echo "all checks passed"

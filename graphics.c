@@ -333,8 +333,11 @@ typedef struct Image {
 typedef struct ImagePlacement {
 	/// The image this placement belongs to.
 	Image *image;
-	/// The id of the placement. Must be nonzero.
+	/// The id of the placement, as the cells of the screen hold it: 24 bits.
+	/// Must be nonzero.
 	uint32_t placement_id;
+	/// The id programs know it by, 32 bits. The same one if it fits.
+	uint32_t client_id;
 	/// The last time when the placement was displayed or otherwise touched.
 	Milliseconds atime;
 	/// The 1-based index of the protected pixmap. We protect a pixmap in
@@ -653,6 +656,18 @@ static ImagePlacement *gr_find_placement(Image *img, uint32_t placement_id) {
 }
 
 /// Finds the placement by image id and placement id.
+/// Finds the placement a program calls `client_id` (0 for the default one).
+static ImagePlacement *gr_find_client_placement(Image *img, uint32_t client_id) {
+	ImagePlacement *placement = gr_find_placement(img, client_id);
+	if (!img || !client_id || (placement && placement->client_id == client_id))
+		return placement;
+	kh_foreach_value(img->placements, placement, {
+		if (placement->client_id == client_id)
+			return placement;
+	});
+	return NULL;
+}
+
 static ImagePlacement *gr_find_image_and_placement(uint32_t image_id,
 						   uint32_t placement_id) {
 	return gr_find_placement(gr_find_image(image_id), placement_id);
@@ -985,15 +1000,19 @@ static ImageFrame *gr_append_new_frame(Image *img) {
 /// Creates a new placement with the given id. If a placement with that id
 /// already exists, it is deleted first. If the provided id is 0, generates a
 /// random id.
-static ImagePlacement *gr_new_placement(Image *img, uint32_t id) {
-	if (id == 0) {
+static ImagePlacement *gr_new_placement(Image *img, uint32_t client_id) {
+	uint32_t id = client_id;
+	ImagePlacement *placement =
+		client_id ? gr_find_client_placement(img, client_id) : NULL;
+	if (placement) {
+		id = placement->placement_id;
+	} else if (id == 0 || id > 0xFFFFFF || gr_find_placement(img, id)) {
 		do {
-			// Currently we support only 24-bit IDs.
+			// A cell has room for 24 bits.
 			id = rand() & 0xFFFFFF;
 			// Avoid IDs that need only one byte.
 		} while ((id & 0x00FFFF00) == 0 || gr_find_placement(img, id));
 	}
-	ImagePlacement *placement = gr_find_placement(img, id);
 	gr_delete_placement_keep_id(placement);
 	GR_LOG("Creating placement %u/%u\n", img->image_id, id);
 	placement = malloc(sizeof(ImagePlacement));
@@ -1004,6 +1023,7 @@ static ImagePlacement *gr_new_placement(Image *img, uint32_t id) {
 	kh_value(img->placements, k) = placement;
 	placement->image = img;
 	placement->placement_id = id;
+	placement->client_id = client_id ? client_id : id;
 	gr_touch_placement(placement);
 	if (img->default_placement == 0)
 		img->default_placement = id;
@@ -3885,6 +3905,9 @@ static void gr_createresponse(uint32_t image_id, uint32_t image_number,
 /// Creates the 'OK' response to the current command, unless suppressed or a
 /// non-final data transmission.
 static void gr_reportsuccess_cmd(GraphicsCommand *cmd) {
+	// a=T: the picture itself may have failed, and that was said already
+	if (graphics_command_result.error)
+		return;
 	if (cmd->quiet < 1 && !cmd->more)
 		gr_createresponse(cmd->image_id, cmd->image_number,
 				  cmd->placement_id, "OK");
@@ -4756,7 +4779,16 @@ static void gr_handle_delete_command(GraphicsCommand *cmd) {
 			kv_destroy(del_data.placements_to_delete);
 			return;
 		}
-		del_data.placement_id = cmd->placement_id;
+		if (cmd->placement_id) {
+			ImagePlacement *placement = gr_find_client_placement(
+				gr_find_image(del_data.image_id),
+				cmd->placement_id);
+			if (!placement) {
+				kv_destroy(del_data.placements_to_delete);
+				return;
+			}
+			del_data.placement_id = placement->placement_id;
+		}
 		gr_for_each_image_cell(gr_deletion_callback, &del_data);
 	} else {
 		complain(
