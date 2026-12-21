@@ -82,6 +82,8 @@ imlib_free_image(void)
 
 #define imlib_free_image_and_decache() imlib_free_image()
 
+extern unsigned graphics_max_single_image_ram_size;
+
 /* A PNG file as ARGB. */
 static Imlib_Image
 imlib_load_image(const char *filename)
@@ -93,6 +95,11 @@ imlib_load_image(const char *filename)
 	png.version = PNG_IMAGE_VERSION;
 	if (!png_image_begin_read_from_file(&png, filename))
 		return NULL;
+	if (png.width > graphics_max_single_image_ram_size / 4 / png.height) {
+		/* a few KB of file may say they are many GB of picture */
+		png_image_free(&png);
+		return NULL;
+	}
 	png.format = PNG_FORMAT_BGRA; /* the bytes of ARGB, little-endian */
 	if (!(im = imlib_create_image(png.width, png.height))) {
 		png_image_free(&png);

@@ -2895,7 +2895,7 @@ text:
 		decor = dc.col[decorcolor];
 	}
 	decor.color.alpha = 0xffff;
-	decor.pixel |= 0xff << 24;
+	decor.pixel |= 0xffu << 24;
 
 	/* Float thickness, used as a base to compute other values. */
 	float fthick = dc.font.height / 18.0;

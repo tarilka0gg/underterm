@@ -49,7 +49,9 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -292,7 +294,7 @@ typedef struct Image {
 	/// The last time when the image was displayed or otherwise touched.
 	Milliseconds atime;
 	/// The total duration of the animation in milliseconds.
-	int total_duration;
+	Milliseconds total_duration;
 	/// The total size of cached image files for all frames.
 	int total_disk_size;
 	/// The global index of the creation command. Used to decide which image
@@ -1012,6 +1014,12 @@ static int64_t ceil_div(int64_t a, int64_t b) {
 	return (a + b - 1) / b;
 }
 
+/// A number of rows or columns a placement may have (more is no picture but
+/// a mistake or malice: the text under it is kept cell by cell).
+static uint16_t gr_cells(int64_t n) {
+	return n < 0 ? 0 : n > 4096 ? 4096 : n;
+}
+
 /// Computes the best number of rows and columns for a placement if it's not
 /// specified, and also adjusts the source rectangle size.
 static void gr_infer_placement_size_maybe(ImagePlacement *placement) {
@@ -1035,11 +1043,11 @@ static void gr_infer_placement_size_maybe(ImagePlacement *placement) {
 	// If the source rectangle is not specified, use the whole image. If
 	// it's partially outside the image, truncate it.
 	if (placement->src_pix_width == 0 ||
-	    placement->src_pix_x + placement->src_pix_width > image_pix_width)
+	    placement->src_pix_width > image_pix_width - placement->src_pix_x)
 		placement->src_pix_width =
 			image_pix_width - placement->src_pix_x;
 	if (placement->src_pix_height == 0 ||
-	    placement->src_pix_y + placement->src_pix_height > image_pix_height)
+	    placement->src_pix_height > image_pix_height - placement->src_pix_y)
 		placement->src_pix_height =
 			image_pix_height - placement->src_pix_y;
 
@@ -1053,9 +1061,9 @@ static void gr_infer_placement_size_maybe(ImagePlacement *placement) {
 	// If no size is specified, use the image size.
 	if (placement->cols == 0 && placement->rows == 0) {
 		placement->cols =
-			ceil_div(placement->src_pix_width, current_cw);
+			gr_cells(ceil_div(placement->src_pix_width, current_cw));
 		placement->rows =
-			ceil_div(placement->src_pix_height, current_ch);
+			gr_cells(ceil_div(placement->src_pix_height, current_ch));
 		return;
 	}
 
@@ -1066,17 +1074,18 @@ static void gr_infer_placement_size_maybe(ImagePlacement *placement) {
 		// non-specified dimension that allows the image to fit the
 		// specified dimension.
 		if (placement->cols == 0) {
-			placement->cols = ceil_div(
-				placement->src_pix_width * placement->rows *
-					current_ch,
-				placement->src_pix_height * current_cw);
+			placement->cols = gr_cells(ceil_div(
+				(int64_t)placement->src_pix_width *
+					placement->rows * current_ch,
+				(int64_t)placement->src_pix_height * current_cw));
 			return;
 		}
 		if (placement->rows == 0) {
 			placement->rows =
-				ceil_div(placement->src_pix_height *
+				gr_cells(ceil_div((int64_t)placement->src_pix_height *
 						 placement->cols * current_cw,
-					 placement->src_pix_width * current_ch);
+					 (int64_t)placement->src_pix_width *
+						 current_ch));
 			return;
 		}
 	} else {
@@ -1090,10 +1099,10 @@ static void gr_infer_placement_size_maybe(ImagePlacement *placement) {
 		//       happen in practice.
 		if (!placement->cols)
 			placement->cols =
-				ceil_div(placement->src_pix_width, current_cw);
+				gr_cells(ceil_div(placement->src_pix_width, current_cw));
 		if (!placement->rows)
 			placement->rows =
-				ceil_div(placement->src_pix_height, current_ch);
+				gr_cells(ceil_div(placement->src_pix_height, current_ch));
 	}
 }
 
@@ -1572,6 +1581,14 @@ static void gr_load_raw_pixel_data_uncompressed(DATA32 *data, FILE *file,
 			read_pixels = total_pixels - chunk_start_pix;
 		gr_copy_pixels(data + chunk_start_pix, chunk, format,
 			       read_pixels);
+		// What the file does not have is clear, not what the memory
+		// held before.
+		if (read_size < chunk_size_bytes) {
+			size_t from = chunk_start_pix + read_pixels;
+			memset(data + from, 0,
+			       (total_pixels - from) * sizeof(DATA32));
+			break;
+		}
 	}
 }
 
@@ -1605,7 +1622,8 @@ static int gr_load_raw_pixel_data_compressed(DATA32 *data, FILE *file,
 		// from the file.
 		if (strm.avail_in <= COMPRESSED_CHUNK_SIZE / 4) {
 			// Move the existing data to the beginning.
-			memmove(compressed_chunk, strm.next_in, strm.avail_in);
+			if (strm.avail_in)
+				memmove(compressed_chunk, strm.next_in, strm.avail_in);
 			strm.next_in = compressed_chunk;
 			// Read more data.
 			size_t bytes_read = fread(
@@ -1665,6 +1683,7 @@ static int gr_load_raw_pixel_data_compressed(DATA32 *data, FILE *file,
 	}
 
 	inflateEnd(&strm);
+	memset(data, 0, (total_pixels - total_copied_pixels) * sizeof(DATA32));
 	return error;
 }
 
@@ -1675,7 +1694,8 @@ static int gr_load_raw_pixel_data_compressed(DATA32 *data, FILE *file,
 /// may be compressed.
 static Imlib_Image gr_load_raw_pixel_data(ImageFrame *frame,
 					  const char *filename) {
-	size_t total_pixels = frame->data_pix_width * frame->data_pix_height;
+	size_t total_pixels =
+		(size_t)frame->data_pix_width * frame->data_pix_height;
 	if (total_pixels * 4 > graphics_max_single_image_ram_size) {
 		complain(
 			"error: image %u frame %u is too big too load: %zu > %u\n",
@@ -1801,6 +1821,7 @@ static void gr_load_imlib_object(ImageFrame *frame) {
 					frame->image->image_id, frame->index);
 				frame->status = STATUS_RAM_LOADING_ERROR;
 			}
+			frame->ram_loading_in_progress = 0;
 			return;
 		}
 		gr_load_imlib_object(bg_frame);
@@ -1813,6 +1834,7 @@ static void gr_load_imlib_object(ImageFrame *frame) {
 					frame->image->image_id, frame->index);
 			}
 			frame->status = STATUS_RAM_LOADING_ERROR;
+			frame->ram_loading_in_progress = 0;
 			return;
 		}
 	}
@@ -1849,15 +1871,15 @@ static void gr_load_imlib_object(ImageFrame *frame) {
 
 	// Check that the size of the image we are loading does not exceed the
 	// limit.
-	if (frame_data_width * frame_data_height * 4 >
+	if ((size_t)frame_data_width * frame_data_height * 4 >
 	    graphics_max_single_image_ram_size) {
 		if (frame->status != STATUS_RAM_LOADING_ERROR) {
 			complain(
 				"error: image %u frame %u is too big too load: "
-				"%d x %d * 4 = %d > %u\n",
+				"%d x %d * 4 = %zu > %u\n",
 				frame->image->image_id, frame->index,
 				frame_data_width, frame_data_height,
-				frame_data_width * frame_data_height * 4,
+				(size_t)frame_data_width * frame_data_height * 4,
 				graphics_max_single_image_ram_size);
 		}
 		imlib_free_image();
@@ -1886,6 +1908,11 @@ static void gr_load_imlib_object(ImageFrame *frame) {
 		       frame->background_color, frame->background_frame_index);
 		Imlib_Image composed_image = imlib_create_image(
 			image_width, image_height);
+		if (!composed_image) {
+			imlib_free_image();
+			frame->status = STATUS_RAM_LOADING_ERROR;
+			return;
+		}
 		imlib_context_set_image(composed_image);
 		imlib_image_set_has_alpha(1);
 		imlib_context_set_anti_alias(0);
@@ -1909,10 +1936,18 @@ static void gr_load_imlib_object(ImageFrame *frame) {
 
 		// Blend the frame data image onto the background.
 		imlib_context_set_blend(1);
-		imlib_blend_image_onto_image(
-			frame_data_image, 1, 0, 0, frame->data_pix_width,
-			frame->data_pix_height, frame->x, frame->y,
-			frame->data_pix_width, frame->data_pix_height);
+		// Only the part inside the image: imlib reads out of bounds
+		// when the offsets are far off. The size is the one the data
+		// has (a PNG may come without s= and v=).
+		int64_t cut_x = MAX(0, -(int64_t)frame->x);
+		int64_t cut_y = MAX(0, -(int64_t)frame->y);
+		int64_t dst_x = MAX(0, frame->x), dst_y = MAX(0, frame->y);
+		int64_t w = MIN(frame_data_width - cut_x, image_width - dst_x);
+		int64_t h = MIN(frame_data_height - cut_y, image_height - dst_y);
+		if (w > 0 && h > 0)
+			imlib_blend_image_onto_image(frame_data_image, 1, cut_x,
+						     cut_y, w, h, dst_x, dst_y,
+						     w, h);
 
 		// Free the frame data image.
 		imlib_context_set_image(frame_data_image);
@@ -1946,7 +1981,7 @@ static void gr_premultiply_alpha(DATA32 *data, size_t num_pixels) {
 			unsigned char b = (pixel & 0xFF) * a / 255;
 			unsigned char g = ((pixel >> 8) & 0xFF) * a / 255;
 			unsigned char r = ((pixel >> 16) & 0xFF) * a / 255;
-			data[i] = (a << 24) | (r << 16) | (g << 8) | b;
+			data[i] = ((DATA32)a << 24) | (r << 16) | (g << 8) | b;
 		}
 	}
 }
@@ -1970,10 +2005,44 @@ static struct {
 	Milliseconds used;
 } gr_shm_kept[GR_SHM_KEPT];
 
+/// Set when a mapped file was found shorter than its mapping.
+static volatile sig_atomic_t gr_mapping_cut;
+
+#ifndef __ANDROID__
+/// A program may cut its shared memory object short while it is mapped here:
+/// reading what is gone is SIGBUS, which would end the terminal. The missing
+/// page is made one of zeros and the reading goes on (as in libwayland).
+static void gr_sigbus(int sig, siginfo_t *info, void *context) {
+	size_t page = sysconf(_SC_PAGESIZE);
+	void *at = (void *)((uintptr_t)info->si_addr & ~(uintptr_t)(page - 1));
+	int err = errno;
+	if (info->si_code != BUS_ADRERR ||
+	    mmap(at, page, PROT_READ | PROT_WRITE,
+		 MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1,
+		 0) == MAP_FAILED)
+		signal(sig, SIG_DFL); // it happens again, and that is the end
+	gr_mapping_cut = 1;
+	errno = err;
+}
+#endif
+
 /// mmap of `fd` read-only, shared, or a mapping of the same object kept.
 static void *gr_shm_map(int fd, size_t size, off_t offset) {
 	struct stat st;
 	int known = fstat(fd, &st) == 0;
+	if (known && (offset < 0 || size > (size_t)st.st_size ||
+		      offset > st.st_size - (off_t)size)) {
+		// shorter than the picture said to be in it
+		errno = EINVAL;
+		return MAP_FAILED;
+	}
+	if (gr_mapping_cut) {
+		// one of the kept mappings has pages that are not its
+		// object's: none is used again
+		for (int i = 0; i < GR_SHM_KEPT; i++)
+			gr_shm_kept[i].ino = 0;
+		gr_mapping_cut = 0;
+	}
 	for (int i = 0; known && i < GR_SHM_KEPT; i++) {
 		if (gr_shm_kept[i].map && gr_shm_kept[i].dev == st.st_dev &&
 		    gr_shm_kept[i].ino == st.st_ino &&
@@ -2362,18 +2431,18 @@ void gr_compute_pixmap_transformation(ImagePlacement *placement) {
 				"'contain' instead\n",
 				mode);
 		}
-		if (box_w * src_h > src_w * box_h) {
+		if ((int64_t)box_w * src_h > (int64_t)src_w * box_h) {
 			// If the box is wider than the original image, fit to
 			// height.
 			tr->dst_h = box_h;
 			tr->dst_y = 0;
-			tr->dst_w = src_w * box_h / src_h;
+			tr->dst_w = (int64_t)src_w * box_h / src_h;
 			tr->dst_x = (box_w - tr->dst_w) / 2;
 		} else {
 			// Otherwise, fit to width.
 			tr->dst_w = box_w;
 			tr->dst_x = 0;
-			tr->dst_h = src_h * box_w / src_w;
+			tr->dst_h = (int64_t)src_h * box_w / src_w;
 			tr->dst_y = (box_h - tr->dst_h) / 2;
 		}
 	}
@@ -2388,7 +2457,7 @@ void gr_compute_pixmap_transformation(ImagePlacement *placement) {
 	tr->pixmap_h = tr->dst_h;
 	// However, if the pixmap would be larger than the source image, use the
 	// source image size. The upscaling will be done by XRender then.
-	if (tr->pixmap_w * tr->pixmap_h > src_w * src_h) {
+	if ((int64_t)tr->pixmap_w * tr->pixmap_h > (int64_t)src_w * src_h) {
 		tr->pixmap_w = MAX(1, src_w);
 		tr->pixmap_h = MAX(1, src_h);
 	}
@@ -2404,13 +2473,16 @@ void gr_compute_pixmap_transformation(ImagePlacement *placement) {
 #endif
 
 	// If the pixmap would be over the limit, scale it down.
-	if (tr->pixmap_w * tr->pixmap_h * 4 >
+	if ((int64_t)tr->pixmap_w * tr->pixmap_h * 4 >
 	    graphics_max_single_image_ram_size) {
 		double scale = sqrt((double)graphics_max_single_image_ram_size /
-				    (tr->pixmap_w * tr->pixmap_h * 4));
+				    ((double)tr->pixmap_w * tr->pixmap_h * 4));
 		tr->pixmap_w = MAX(1, (int)(tr->pixmap_w * scale));
 		tr->pixmap_h = MAX(1, (int)(tr->pixmap_h * scale));
 	}
+	// X has no larger pixmaps (asking for one would end the program).
+	tr->pixmap_w = MIN(tr->pixmap_w, 32767);
+	tr->pixmap_h = MIN(tr->pixmap_h, 32767);
 }
 
 /// Creates and returns a scaled imlib image for the image placement. The
@@ -2428,7 +2500,7 @@ Imlib_Image gr_create_scaled_image_object(ImagePlacement *placement,
 	int pixmap_w = placement->pixmap_transformation.pixmap_w;
 	int pixmap_h = placement->pixmap_transformation.pixmap_h;
 
-	if (pixmap_w * pixmap_h * 4 > graphics_max_single_image_ram_size) {
+	if ((int64_t)pixmap_w * pixmap_h * 4 > graphics_max_single_image_ram_size) {
 		complain(
 			"error: placement %u/%u would be too big to load: %d x "
 			"%d x 4 > %u\n",
@@ -2851,6 +2923,13 @@ void gr_init(Display *disp, Visual *vis, Colormap cm) {
 	// Create data structures.
 	images = kh_init(id2image);
 	kv_init(next_redraw_times);
+
+#ifndef __ANDROID__
+	struct sigaction sa = {.sa_sigaction = gr_sigbus,
+			       .sa_flags = SA_SIGINFO};
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGBUS, &sa, NULL);
+#endif
 
 	atexit(gr_deinit);
 }
@@ -3925,7 +4004,7 @@ static void gr_display_nonvirtual_placement(ImagePlacement *placement) {
 	placement->text_underneath =
 		placement->z_index < 0
 			? NULL
-			: calloc(placement->rows * placement->cols,
+			: calloc((size_t)placement->rows * placement->cols,
 				 sizeof(Glyph));
 	graphics_command_result.placeholder.text_underneath =
 		placement->text_underneath;
@@ -4092,6 +4171,7 @@ static void gr_append_data(ImageFrame *frame, const char *payload, int more) {
 
 	// Append the data to the file.
 	if (!gr_append_raw_data_to_file(frame, data, data_size)) {
+		free(data);
 		frame->status = STATUS_UPLOADING_ERROR;
 		frame->uploading_failure = ERROR_CANNOT_OPEN_CACHED_FILE;
 		if (!more)
@@ -4206,9 +4286,10 @@ static ImageFrame *gr_new_image_or_frame_from_command(GraphicsCommand *cmd) {
 	if (!frame->expected_size && !frame->compression &&
 	    (frame->format == 24 || frame->format == 32 ||
 	     frame->format == GR_FORMAT_PREMUL)) {
-		frame->expected_size = frame->data_pix_width *
-				       frame->data_pix_height *
-				       (frame->format == 24 ? 3 : 4);
+		size_t size = (size_t)frame->data_pix_width *
+			      frame->data_pix_height *
+			      (frame->format == 24 ? 3 : 4);
+		frame->expected_size = size < UINT_MAX ? size : UINT_MAX;
 	}
 	// We save the quietness information in the frame because for direct
 	// transmission subsequent transmission command won't contain this info.
@@ -4345,6 +4426,13 @@ static void gr_try_restore_imagefile(ImageFrame *frame) {
 
 /// Handles a data transmission command.
 static ImageFrame *gr_handle_transmit_command(GraphicsCommand *cmd) {
+	// No picture is this large (and products of these must fit)
+	if (cmd->frame_pix_width < 0 || cmd->frame_pix_width > 1 << 20 ||
+	    cmd->frame_pix_height < 0 || cmd->frame_pix_height > 1 << 20) {
+		gr_reporterror_cmd(cmd, "EINVAL: bad image size");
+		return NULL;
+	}
+
 	// The default is direct transmission.
 	if (!cmd->transmission_medium)
 		cmd->transmission_medium = 'd';
@@ -4372,15 +4460,16 @@ static ImageFrame *gr_handle_transmit_command(GraphicsCommand *cmd) {
 		frame->original_filename = gr_base64dec(cmd->payload, NULL);
 		// Copy the file to the cache directory.
 		gr_copy_imagefile(frame, cmd);
+		// Delete the original file if it's temporary (before the image
+		// is loaded: one that was only asked about is gone after that).
+		if (cmd->transmission_medium == 't')
+			gr_delete_tmp_file(frame->original_filename);
 		if (frame->status == STATUS_UPLOADING_SUCCESS) {
 			// Everything seems fine, try to load and redraw
 			// existing instances.
 			gr_schedule_image_redraw(frame->image);
 			frame = gr_loadimage_and_report(frame);
 		}
-		// Delete the original file if it's temporary.
-		if (cmd->transmission_medium == 't')
-			gr_delete_tmp_file(frame->original_filename);
 		gr_check_limits();
 	} else if (cmd->transmission_medium == 'd') {
 		// Direct transmission (default if 't' is not specified).
@@ -4543,8 +4632,8 @@ static void gr_handle_put_command(GraphicsCommand *cmd) {
 	placement->src_pix_y = cmd->src_pix_y;
 	placement->src_pix_width = cmd->src_pix_width;
 	placement->src_pix_height = cmd->src_pix_height;
-	placement->cols = cmd->columns;
-	placement->rows = cmd->rows;
+	placement->cols = gr_cells(cmd->columns);
+	placement->rows = gr_cells(cmd->rows);
 	placement->do_not_move_cursor = cmd->do_not_move_cursor;
 	placement->z_index = cmd->z_index;
 
@@ -4606,7 +4695,13 @@ static int gr_deletion_callback(void *data, Glyph *gp) {
 	}
 	if (!placement) {
 		placement = gr_find_image_and_placement(image_id, placement_id);
-		if (placement) {
+		// A cell without a placement id means the default placement,
+		// which may be in the vector by its id already.
+		int known = 0;
+		for (int i = 0; i < kv_size(del_data->placements_to_delete); ++i)
+			known |= kv_A(del_data->placements_to_delete, i) ==
+				 placement;
+		if (placement && !known) {
 			kv_push(ImagePlacement *,
 				del_data->placements_to_delete, placement);
 		}
@@ -4691,7 +4786,7 @@ static void gr_handle_delete_command(GraphicsCommand *cmd) {
 	// this because otherwise there is no way to delete an image
 	// with virtual placements in one command.
 	if (d == 'i' && !del_data.placement_id && delete_image_if_no_ref)
-		gr_delete_image(gr_find_image(cmd->image_id));
+		gr_delete_image(gr_find_image(del_data.image_id));
 
 	kv_destroy(del_data.placements_to_delete);
 }
@@ -5155,7 +5250,7 @@ static const char gr_base64_digits[] = {
 	0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0};
 
 static char gr_base64_getc(const char **src) {
-	while (**src && !isprint(**src))
+	while (**src && !isprint((unsigned char)**src))
 		(*src)++;
 	return **src ? *((*src)++) : '='; /* emulate padding if string ends */
 }
