@@ -193,10 +193,13 @@ imlib_create_cropped_scaled_image(int sx, int sy, int sw, int sh, int dw, int dh
 	}
 	fx = (double)sw / dw;
 	fy = (double)sh / dh;
+	/* destination pixel -> source pixel: scale, then move to the
+	 * rectangle (a translate after the scale; pixman_transform_translate
+	 * would put it before the scale and with the opposite sign) */
 	pixman_transform_init_scale(&t, pixman_double_to_fixed(fx),
 			pixman_double_to_fixed(fy));
-	pixman_transform_translate(NULL, &t, pixman_int_to_fixed(sx),
-			pixman_int_to_fixed(sy));
+	t.matrix[0][2] = pixman_int_to_fixed(sx);
+	t.matrix[1][2] = pixman_int_to_fixed(sy);
 	pixman_image_set_transform(s, &t);
 	pixman_image_set_repeat(s, PIXMAN_REPEAT_PAD);
 	/* made smaller, every pixel of the source counts; larger, bilinear */
