@@ -2495,9 +2495,15 @@ xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x
 		rune = glyphs[i].u;
 		mode = glyphs[i].mode;
 
-		/* Skip dummy wide-character spacing. */
-		if (mode == ATTR_WDUMMY)
+		/* Skip dummy wide-character spacing: the second half of the
+		 * letter before. One that lost its letter (the core leaves
+		 * such a cell now and then) is drawn as a blank, not left
+		 * with whatever was there. */
+		if (mode == ATTR_WDUMMY &&
+		    (i == 0 || (glyphs[i-1].mode & ATTR_WIDE)))
 			continue;
+		if (mode == ATTR_WDUMMY)
+			rune = ' ';
 
 		/* Draw spaces for image placeholders (images will be drawn
 		 * separately). */
@@ -3239,7 +3245,9 @@ xdrawruns(Line line, int x1, int y1, int x2, XftGlyphFontSpec *specs,
 	i = ox = 0;
 	for (x = x1; x < x2 && i < numspecs; x++) {
 		new = line[x];
-		if (new.mode == ATTR_WDUMMY)
+		/* as xmakeglyphfontspecs skips them */
+		if (new.mode == ATTR_WDUMMY &&
+		    (x == x1 || (line[x-1].mode & ATTR_WIDE)))
 			continue;
 		if (selected(x, y1))
 			new.mode ^= ATTR_REVERSE;
