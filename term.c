@@ -37,9 +37,9 @@
 #define UTF_INVALID   0xFFFD
 #define UTF_SIZ       4
 #define ESC_BUF_SIZ   (128*UTF_SIZ)
-#define ESC_ARG_SIZ   16
+#define ESC_ARG_SIZ   32
 #define STR_BUF_SIZ   ESC_BUF_SIZ
-#define STR_ARG_SIZ   ESC_ARG_SIZ
+#define STR_ARG_SIZ   16
 
 /* PUA character used as an image placeholder */
 #define IMAGE_PLACEHOLDER_CHAR 0x10EEEE
@@ -110,6 +110,7 @@ enum escape_state {
 	ESC_STR_END    = 16, /* a final string was encountered */
 	ESC_TEST       = 32, /* Enter in test mode */
 	ESC_UTF8       = 64,
+	ESC_SKIP       = 128, /* ESC and an intermediate byte: up to its last byte */
 };
 
 typedef struct {
@@ -220,9 +221,10 @@ typedef struct {
 typedef struct {
 	char buf[ESC_BUF_SIZ]; /* raw string */
 	size_t len;            /* raw string length */
-	char priv;
-	char kpriv;            /* '>', '<' or '=' before the arguments of a 'u' */
+	char priv;             /* '?' before the arguments */
+	char kpriv;            /* '>', '<' or '=' there */
 	int arg[ESC_ARG_SIZ];
+	uint32_t sub;          /* bit i: a ':' came before arg[i], not a ';' */
 	int narg;              /* nb of args */
 	char mode[2];
 } CSIEscape;
@@ -273,7 +275,7 @@ static void tputc(Rune);
 static void treset(void);
 static void tscrollup(int, int);
 static void tscrolldown(int, int);
-static void tsetattr(const int *, int);
+static void tsetattr(const int *, uint32_t, int);
 static void tsetchar(Rune, const Glyph *, int, int);
 static void tsetdirt(int, int);
 static ushort tlinkid(const char *);
@@ -287,7 +289,7 @@ static void tfulldirt(void);
 static void tcontrolcode(uchar );
 static void tdectest(char );
 static void tdefutf8(char);
-static int32_t tdefcolor(const int *, int *, int);
+static int32_t tdefcolor(const int *, uint32_t, int *, int);
 static void tdeftran(char);
 static void tstrsequence(uchar);
 
@@ -1886,40 +1888,36 @@ tnewline(int first_col)
 	tmoveto(first_col ? 0 : term.c.x, y);
 }
 
+/*
+ * The numbers of a control sequence: those after a ':' belong to the one
+ * before them (4:3, 38:2::r:g:b) and are marked in sub. More than there is
+ * room for are stepped over, so the sequence still is what it is.
+ */
 void
 csiparse(void)
 {
-	char *p = csiescseq.buf, *np;
-	long int v;
-	int sep = ';'; /* colon or semi-colon, but not both */
+	char *p = csiescseq.buf, *end = p + csiescseq.len;
+	int v;
 
 	csiescseq.narg = 0;
-	if (*p == '?') {
-		csiescseq.priv = 1;
-		p++;
-	} else if ((*p == '>' || *p == '<' || *p == '=') && csiescseq.len > 0 &&
-	           csiescseq.buf[csiescseq.len - 1] == 'u') {
+	*end = '\0';
+	if (*p == '?')
+		csiescseq.priv = 1, p++;
+	else if (BETWEEN(*p, '<', '>'))
 		csiescseq.kpriv = *p++;
-	}
 
-	csiescseq.buf[csiescseq.len] = '\0';
-	while (p < csiescseq.buf+csiescseq.len) {
-		np = NULL;
-		v = strtol(p, &np, 10);
-		if (np == p)
-			v = 0;
-		if (v == LONG_MAX || v == LONG_MIN)
-			v = -1;
-		csiescseq.arg[csiescseq.narg++] = v;
-		p = np;
-		if (sep == ';' && *p == ':')
-			sep = ':'; /* allow override to colon once */
-		if (*p != sep || csiescseq.narg == ESC_ARG_SIZ)
+	for (;;) {
+		for (v = 0; BETWEEN(*p, '0', '9'); p++)
+			v = MIN(v * 10 + (*p - '0'), 65535);
+		if (csiescseq.narg < ESC_ARG_SIZ)
+			csiescseq.arg[csiescseq.narg++] = v;
+		if (*p != ';' && *p != ':')
 			break;
-		p++;
+		if (*p++ == ':' && csiescseq.narg < ESC_ARG_SIZ)
+			csiescseq.sub |= 1u << csiescseq.narg;
 	}
-	csiescseq.mode[0] = *p++;
-	csiescseq.mode[1] = (p < csiescseq.buf+csiescseq.len) ? *p : '\0';
+	csiescseq.mode[0] = *p;
+	csiescseq.mode[1] = p < end ? p[1] : '\0';
 }
 
 /* for absolute user moves, when decom is set */
@@ -2370,10 +2368,27 @@ tdeleteline(int n)
 }
 
 int32_t
-tdefcolor(const int *attr, int *npar, int l)
+tdefcolor(const int *attr, uint32_t sub, int *npar, int l)
 {
 	int32_t idx = -1;
 	uint r, g, b;
+	int n, i = *npar;
+
+	/* 38:5:n, 38:2:r:g:b and 38:2:space:r:g:b, one argument with its parts */
+	for (n = 0; i + n + 1 < l && (sub >> (i + n + 1) & 1); n++)
+		;
+	if (n) {
+		*npar += n;
+		if (attr[i + 1] == 5 && n >= 2 && attr[i + 2] <= 255)
+			return attr[i + 2];
+		if (attr[i + 1] != 2 || n < 4)
+			return -1;
+		i += n > 4 ? 3 : 2;
+		return attr[i] <= 255 && attr[i+1] <= 255 && attr[i+2] <= 255 ?
+				TRUECOLOR(attr[i], attr[i+1], attr[i+2]) : -1;
+	}
+	if (i + 1 >= l)
+		return -1;
 
 	switch (attr[*npar + 1]) {
 	case 2: /* direct color in RGB space */
@@ -2412,7 +2427,7 @@ tdefcolor(const int *attr, int *npar, int l)
 	case 4: /* direct color in CMYK space */
 	default:
 		fprintf(stderr,
-		        "erresc(38): gfx attr %d unknown\n", attr[*npar]);
+		         "erresc(38): gfx attr %d unknown\n", attr[*npar]);
 		break;
 	}
 
@@ -2420,12 +2435,14 @@ tdefcolor(const int *attr, int *npar, int l)
 }
 
 void
-tsetattr(const int *attr, int l)
+tsetattr(const int *attr, uint32_t sub, int l)
 {
 	int i;
 	int32_t idx;
 
 	for (i = 0; i < l; i++) {
+		if (sub >> i & 1)
+			continue; /* part of one that has no parts here */
 		switch (attr[i]) {
 		case 0:
 			term.c.attr.mode &= ~(
@@ -2452,7 +2469,9 @@ tsetattr(const int *attr, int l)
 			break;
 		case 4:
 			term.c.attr.mode |= ATTR_UNDERLINE;
-			if (i + 1 < l) {
+			tsetdecorstyle(&term.c.attr, 0);
+			/* 4:3, a style; in 4;3 the 3 is italic */
+			if (i + 1 < l && (sub >> (i + 1) & 1)) {
 				idx = attr[++i];
 				if (BETWEEN(idx, 1, 5)) {
 					tsetdecorstyle(&term.c.attr, idx);
@@ -2504,21 +2523,21 @@ tsetattr(const int *attr, int l)
 			term.c.attr.mode &= ~ATTR_STRUCK;
 			break;
 		case 38:
-			if ((idx = tdefcolor(attr, &i, l)) >= 0)
+			if ((idx = tdefcolor(attr, sub, &i, l)) >= 0)
 				term.c.attr.fg = idx;
 			break;
 		case 39: /* set foreground color to default */
 			term.c.attr.fg = defaultfg;
 			break;
 		case 48:
-			if ((idx = tdefcolor(attr, &i, l)) >= 0)
+			if ((idx = tdefcolor(attr, sub, &i, l)) >= 0)
 				term.c.attr.bg = idx;
 			break;
 		case 49: /* set background color to default */
 			term.c.attr.bg = defaultbg;
 			break;
 		case 58:
-			if ((idx = tdefcolor(attr, &i, l)) >= 0)
+			if ((idx = tdefcolor(attr, sub, &i, l)) >= 0)
 				tsetdecorcolor(&term.c.attr, idx);
 			break;
 		case 59:
@@ -2701,6 +2720,15 @@ csihandle(void)
 	char buf[40];
 	int len;
 
+	/*
+	 * With a private mark most of them are something else (CSI ? 4 m asks
+	 * about a keyboard mode, CSI ? 1 s keeps the mode 1): only those known.
+	 */
+	if ((csiescseq.priv && (!csiescseq.mode[0] ||
+	     !strchr("hlJKSnu$", csiescseq.mode[0]))) ||
+	    (csiescseq.kpriv && csiescseq.mode[0] != 'u' && csiescseq.mode[0] != 'q'))
+		goto unknown;
+
 	switch (csiescseq.mode[0]) {
 	default:
 	unknown:
@@ -2881,7 +2909,7 @@ csihandle(void)
 		tsetmode(csiescseq.priv, 1, csiescseq.arg, csiescseq.narg);
 		break;
 	case 'm': /* SGR -- Terminal attribute (color) */
-		tsetattr(csiescseq.arg, csiescseq.narg);
+		tsetattr(csiescseq.arg, csiescseq.sub, csiescseq.narg);
 		break;
 	case 'n': /* DSR -- Device Status Report */
 		switch (csiescseq.arg[0]) {
@@ -2889,7 +2917,8 @@ csihandle(void)
 			ttywrite("\033[0n", sizeof("\033[0n") - 1, 0);
 			break;
 		case 6: /* Report Cursor Position (CPR) "<row>;<column>R" */
-			len = snprintf(buf, sizeof(buf), "\033[%i;%iR",
+			len = snprintf(buf, sizeof(buf), "\033[%s%i;%iR",
+			               csiescseq.priv ? "?" : "",
 			               term.c.y+1, term.c.x+1);
 			ttywrite(buf, len, 0);
 			break;
@@ -2929,16 +2958,11 @@ csihandle(void)
 			goto unknown;
 		}
 		break;
-	case '>':
-		switch (csiescseq.mode[1]) {
-		case 'q': /* XTVERSION -- Print terminal name and version */
-			len = snprintf(buf, sizeof(buf),
-				       "\033P>|st-graphics(%s)\033\\", VERSION);
-			ttywrite(buf, len, 0);
-			break;
-		default:
+	case 'q': /* XTVERSION -- the terminal's name and version */
+		if (csiescseq.kpriv != '>' || csiescseq.arg[0])
 			goto unknown;
-		}
+		len = snprintf(buf, sizeof(buf), "\033P>|underterm(%s)\033\\", VERSION);
+		ttywrite(buf, len, 0);
 		break;
 	case 't': /* XTWINOPS -- Window manipulation */
 		switch (csiescseq.arg[0]) {
@@ -3169,6 +3193,7 @@ strhandle(void)
 		return;
 	case 'P': /* DCS -- Device Control String */
 	case '^': /* PM -- Privacy Message */
+	case 'X': /* SOS -- Start of String */
 		return;
 	}
 
@@ -3408,7 +3433,7 @@ tcontrolcode(uchar ascii)
 		break;
 	case '\033': /* ESC */
 		csireset();
-		term.esc &= ~(ESC_CSI|ESC_ALTCHARSET|ESC_TEST);
+		term.esc &= ~(ESC_CSI|ESC_ALTCHARSET|ESC_TEST|ESC_UTF8|ESC_SKIP);
 		term.esc |= ESC_START;
 		return;
 	case '\016': /* SO (LS1 -- Locking shift 1) */
@@ -3418,8 +3443,9 @@ tcontrolcode(uchar ascii)
 	case '\032': /* SUB */
 		tsetchar('?', &term.c.attr, term.c.x, term.c.y);
 		/* FALLTHROUGH */
-	case '\030': /* CAN */
+	case '\030': /* CAN: the sequence under way is given up */
 		csireset();
+		term.esc = 0;
 		break;
 	case '\005': /* ENQ (IGNORED) */
 	case '\000': /* NUL (IGNORED) */
@@ -3498,6 +3524,7 @@ eschandle(uchar ascii)
 	case '^': /* PM -- Privacy Message */
 	case ']': /* OSC -- Operating System Command */
 	case 'k': /* old title set compatibility */
+	case 'X': /* SOS -- Start of String */
 		tstrsequence(ascii);
 		return 0;
 	case 'n': /* LS2 -- Locking shift 2 */
@@ -3557,6 +3584,11 @@ eschandle(uchar ascii)
 			strhandle();
 		break;
 	default:
+		if (BETWEEN(ascii, 0x20, 0x2f)) {
+			/* ESC SP F, ESC $ ( C: what follows is part of it */
+			term.esc |= ESC_SKIP;
+			return 0;
+		}
 		fprintf(stderr, "erresc: unknown sequence ESC 0x%02X '%c'\n",
 			(uchar) ascii, isprint(ascii)? ascii:'.');
 		break;
@@ -3592,8 +3624,10 @@ tputc(Rune u)
 	 * character.
 	 */
 	if (term.esc & ESC_STR) {
+		/* (in UTF-8 C1 characters are not control ones: they are part
+		 * of it, and do not leave the rest to be printed) */
 		if (u == '\a' || u == 030 || u == 032 || u == 033 ||
-		   ISCONTROLC1(u)) {
+		   (ISCONTROLC1(u) && !IS_SET(MODE_UTF8))) {
 			term.esc &= ~(ESC_START|ESC_STR);
 			term.esc |= ESC_STR_END;
 			goto check_control_code;
@@ -3652,6 +3686,9 @@ check_control_code:
 				csihandle();
 			}
 			return;
+		} else if (term.esc & ESC_SKIP) {
+			if (BETWEEN(u, 0x20, 0x2f))
+				return;
 		} else if (term.esc & ESC_UTF8) {
 			tdefutf8(u);
 		} else if (term.esc & ESC_ALTCHARSET) {

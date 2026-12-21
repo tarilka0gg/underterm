@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 out=tests/bin
 mkdir -p "$out"
 cc=${CC:-cc}
-flags='-O1 -w -I. -Itests -DVERSION="0" -D_XOPEN_SOURCE=600'
+flags='-O1 -w -I. -Itests -DVERSION=\"0\" -D_XOPEN_SOURCE=600'
 
 build() { # name, extra flags and libraries
 	name=$1; shift
@@ -19,6 +19,7 @@ build model-stream
 build model-history
 build model-draw
 build model-emoji
+build model-parse
 pix="$(pkg-config --cflags --libs pixman-1)"
 build scaler-check "$pix"
 build over-row-check
@@ -31,6 +32,7 @@ echo "model-stream: 5000 streams as recorded"
 "$out/model-history" 600
 "$out/model-draw" 1000
 "$out/model-emoji"
+"$out/model-parse"
 "$out/scaler-check"
 "$out/over-row-check"
 echo "all checks passed"
