@@ -480,8 +480,16 @@ wbuffree(WBuf *b)
 		pixman_image_unref(b->img);
 	if (b->buf)
 		wl_buffer_destroy(b->buf);
-	if (b->data)
+	if (b->dmareq)
+		zwp_linux_buffer_params_v1_destroy(b->dmareq);
+	if (b->dma)
+		wl_buffer_destroy(b->dma);
+	if (b->data) {
 		munmap(b->data, b->size);
+		close(b->fd);
+		if (b->dmafd >= 0)
+			close(b->dmafd);
+	}
 	free(b->stale);
 	memset(b, 0, sizeof(*b));
 }
@@ -492,7 +500,7 @@ wbufrelease(void *data, struct wl_buffer *buf)
 	WBuf *b;
 
 	for (b = xw.bufs; b < xw.bufs + LEN(xw.bufs); b++) {
-		if (b->buf == buf)
+		if (b->buf == buf || b->dma == buf)
 			b->busy = 0;
 	}
 	if (xw.wantdraw && !xw.framecb) {
@@ -503,14 +511,158 @@ wbufrelease(void *data, struct wl_buffer *buf)
 
 static const struct wl_buffer_listener wbuflistener = { .release = wbufrelease };
 
+/*
+ * The compositor copies what is in shared memory to its GPU, for a video as
+ * large as the screen as much work as drawing it was here. An Intel GPU
+ * reads the processor's memory, caches and all: while large frames follow
+ * each other it is given the same memory as a dma-buf instead, and nothing
+ * is copied. It keeps such a buffer until the next frame, so for a change
+ * now and then (typing) the copy is less work than going from buffer to
+ * buffer. Not for a window that covers the screen: that one may be shown
+ * by the display hardware itself, which does not look in the caches.
+ */
+static void
+dmacreated(void *data, struct zwp_linux_buffer_params_v1 *p, struct wl_buffer *buf)
+{
+	WBuf *b = data;
+
+	zwp_linux_buffer_params_v1_destroy(p);
+	b->dmareq = NULL;
+	b->dma = buf;
+	wl_buffer_add_listener(buf, &wbuflistener, NULL);
+}
+
+static void
+dmafailed(void *data, struct zwp_linux_buffer_params_v1 *p)
+{
+	WBuf *b = data;
+
+	zwp_linux_buffer_params_v1_destroy(p);
+	b->dmareq = NULL;
+	xw.direct = 0;
+}
+
+static const struct zwp_linux_buffer_params_v1_listener dmalistener = {
+	.created = dmacreated,
+	.failed = dmafailed,
+};
+
+static void
+fbdone(void *data, struct zwp_linux_dmabuf_feedback_v1 *f)
+{
+	zwp_linux_dmabuf_feedback_v1_destroy(f);
+}
+
+static void
+fbtable(void *data, struct zwp_linux_dmabuf_feedback_v1 *f, int32_t fd, uint32_t size)
+{
+	close(fd);
+}
+
+/* the GPU the compositor draws with */
+static void
+fbmain(void *data, struct zwp_linux_dmabuf_feedback_v1 *f, struct wl_array *a)
+{
+	char path[64], link[PATH_MAX], *drv;
+	dev_t dev;
+	ssize_t n;
+
+	xw.direct = 0;
+	if (a->size != sizeof(dev))
+		return;
+	memcpy(&dev, a->data, sizeof(dev));
+	snprintf(path, sizeof(path), "/sys/dev/char/%u:%u/device/driver", major(dev), minor(dev));
+	if ((n = readlink(path, link, sizeof(link) - 1)) < 0)
+		return;
+	link[n] = '\0';
+	drv = strrchr(link, '/');
+	xw.direct = drv && (!strcmp(drv, "/xe") || !strcmp(drv, "/i915"));
+}
+
+static void fbtranche(void *data, struct zwp_linux_dmabuf_feedback_v1 *f) {}
+static void fbarray(void *data, struct zwp_linux_dmabuf_feedback_v1 *f, struct wl_array *a) {}
+static void fbflags(void *data, struct zwp_linux_dmabuf_feedback_v1 *f, uint32_t flags) {}
+
+static const struct zwp_linux_dmabuf_feedback_v1_listener fblistener = {
+	.done = fbdone,
+	.format_table = fbtable,
+	.main_device = fbmain,
+	.tranche_done = fbtranche,
+	.tranche_target_device = fbarray,
+	.tranche_formats = fbarray,
+	.tranche_flags = fbflags,
+};
+
+/* Whether this frame, of `rows` changed pixel rows, goes out in place. */
+static int
+wdirect(WBuf *b, int rows)
+{
+	struct zwp_linux_dmabuf_feedback_v1 *f;
+	struct zwp_linux_buffer_params_v1 *p;
+	struct udmabuf_create c = { .memfd = b->fd, .flags = UDMABUF_FLAGS_CLOEXEC };
+	struct timespec ts;
+	double t;
+	int dev;
+
+	if (!xw.direct || !xw.dmabuf)
+		return 0;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	t = ts.tv_sec + ts.tv_nsec / 1e9;
+	xw.stream = rows >= win.h / 4 && t - xw.streamt < 0.1 ? xw.stream + 1 : 0;
+	xw.streamt = t;
+	if (xw.stream < 8 || xw.covers)
+		return 0;
+	if (xw.direct < 0) {
+		/* asked for once, at the first video: known a frame later */
+		if (xw.stream == 8) {
+			f = zwp_linux_dmabuf_v1_get_default_feedback(xw.dmabuf);
+			zwp_linux_dmabuf_feedback_v1_add_listener(f, &fblistener, NULL);
+		}
+		return 0;
+	}
+	if (b->dma)
+		return 1;
+	if (b->dmareq || b->dmafd >= 0)
+		return 0;
+	if ((dev = open("/dev/udmabuf", O_RDWR | O_CLOEXEC)) < 0) {
+		xw.direct = 0;
+		return 0;
+	}
+	c.size = b->size;
+	b->dmafd = ioctl(dev, UDMABUF_CREATE, &c);
+	close(dev);
+	if (b->dmafd < 0) {
+		xw.direct = 0;
+		return 0;
+	}
+	p = b->dmareq = zwp_linux_dmabuf_v1_create_params(xw.dmabuf);
+	zwp_linux_buffer_params_v1_add_listener(p, &dmalistener, b);
+	zwp_linux_buffer_params_v1_add(p, b->dmafd, 0, 0, win.w * 4, 0, 0);
+	/* DRM_FORMAT_XRGB8888 */
+	zwp_linux_buffer_params_v1_create(p, win.w, win.h, 0x34325258, 0);
+	return 0;
+}
+
+/* The GPU is still reading it, though the compositor gave it back. */
+static int
+wreading(WBuf *b)
+{
+	struct pollfd p = { .fd = b->dmafd, .events = POLLOUT };
+
+	return b->dma && poll(&p, 1, 0) == 0;
+}
+
 static int
 wbufnew(WBuf *b)
 {
 	struct wl_shm_pool *pool;
 	int fd;
 
-	b->size = (size_t)win.w * win.h * 4;
-	if ((fd = memfd_create("underterm", MFD_CLOEXEC)) < 0)
+	/* (whole pages, and never made shorter: asked of a dma-buf) */
+	b->size = ((size_t)win.w * win.h * 4 + sysconf(_SC_PAGESIZE) - 1)
+			& ~((size_t)sysconf(_SC_PAGESIZE) - 1);
+	b->dmafd = -1;
+	if ((fd = memfd_create("underterm", MFD_CLOEXEC | MFD_ALLOW_SEALING)) < 0)
 		return 0;
 	if (ftruncate(fd, b->size) < 0 || (b->data = mmap(NULL, b->size,
 			PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)) == MAP_FAILED) {
@@ -522,7 +674,8 @@ wbufnew(WBuf *b)
 	b->buf = wl_shm_pool_create_buffer(pool, 0, win.w, win.h, win.w * 4,
 			WL_SHM_FORMAT_XRGB8888);
 	wl_shm_pool_destroy(pool);
-	close(fd);
+	fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK);
+	b->fd = fd;
 	wl_buffer_add_listener(b->buf, &wbuflistener, NULL);
 	b->img = pixman_image_create_bits_no_clear(PIXMAN_x8r8g8b8, win.w, win.h,
 			b->data, win.w * 4);
@@ -662,11 +815,15 @@ xstartdraw(void)
 		WBuf *b, *pick = NULL;
 
 		for (b = xw.bufs; b < xw.bufs + LEN(xw.bufs) && !pick; b++) {
-			if (b->buf && !b->busy)
+			if (b->buf && !b->busy && !wreading(b))
 				pick = b;
 		}
 		for (b = xw.bufs; b < xw.bufs + LEN(xw.bufs) && !pick; b++) {
 			if (!b->buf && wbufnew(b))
+				pick = b;
+		}
+		for (b = xw.bufs; b < xw.bufs + LEN(xw.bufs) && !pick; b++) {
+			if (b->buf && !b->busy)
 				pick = b;
 		}
 		if (!pick) {
@@ -722,7 +879,7 @@ void
 xfinishdraw(void)
 {
 	WBuf *b = xw.back, *o;
-	int y, y0;
+	int y, y0, rows = 0;
 
 	wmaterial(0, win.h);
 	if (!xw.dmgany || !xw.configured || b->busy)
@@ -739,7 +896,9 @@ xfinishdraw(void)
 			}
 		}
 	}
-	wl_surface_attach(xw.surface, b->buf, 0, 0);
+	for (y = 0; y < win.h; y++)
+		rows += xw.dmg[y];
+	wl_surface_attach(xw.surface, wdirect(b, rows) ? b->dma : b->buf, 0, 0);
 	for (y = 0; y < win.h; y++) {
 		if (!xw.dmg[y])
 			continue;
@@ -1463,8 +1622,15 @@ static void
 tlconfigure(void *data, struct xdg_toplevel *t, int32_t w, int32_t h,
 		struct wl_array *states)
 {
+	uint32_t *s;
+
 	xw.pw = w;
 	xw.ph = h;
+	xw.covers = 0;
+	wl_array_for_each(s, states) {
+		if (*s == XDG_TOPLEVEL_STATE_FULLSCREEN || *s == XDG_TOPLEVEL_STATE_MAXIMIZED)
+			xw.covers = 1;
+	}
 }
 
 static void
@@ -1525,6 +1691,8 @@ regglobal(void *data, struct wl_registry *r, uint32_t name, const char *iface,
 		xw.shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
 	else if (!strcmp(iface, xdg_wm_base_interface.name))
 		xw.wmbase = wl_registry_bind(r, name, &xdg_wm_base_interface, MIN(ver, 5));
+	else if (!strcmp(iface, zwp_linux_dmabuf_v1_interface.name) && ver >= 4)
+		xw.dmabuf = wl_registry_bind(r, name, &zwp_linux_dmabuf_v1_interface, 4);
 	else if (!strcmp(iface, wl_seat_interface.name) && !xw.seat)
 		xw.seat = wl_registry_bind(r, name, &wl_seat_interface, MIN(ver, 8));
 	else if (!strcmp(iface, zxdg_decoration_manager_v1_interface.name))
@@ -1581,6 +1749,8 @@ xinit(int cols, int rows)
 	const char *locale;
 
 	xw.scale = 120;
+	/* UNDERTERM_DIRECT=0: always by copy (see wdirect) */
+	xw.direct = getenv("UNDERTERM_DIRECT") && !strcmp(getenv("UNDERTERM_DIRECT"), "0") ? 0 : -1;
 	loaduserconfig();
 	padx = padx0;
 	pady = pady0;

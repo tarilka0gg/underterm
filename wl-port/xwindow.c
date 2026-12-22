@@ -3,6 +3,11 @@ typedef struct {
 	struct wl_buffer *buf;
 	uint32_t *data;
 	size_t size;
+	int fd;        /* that memory */
+	/* the same memory for the compositor's GPU to read (see wdirect) */
+	struct zwp_linux_buffer_params_v1 *dmareq;
+	struct wl_buffer *dma;
+	int dmafd;
 	int busy;      /* the compositor has it */
 	pixman_image_t *img; /* the same memory, to draw in */
 	uchar *stale;  /* its pixel rows that are not the latest picture */
@@ -24,6 +29,11 @@ typedef struct {
 	struct wl_registry *registry;
 	struct wl_compositor *compositor;
 	struct wl_shm *shm;
+	struct zwp_linux_dmabuf_v1 *dmabuf;
+	int direct;    /* it may be used: -1 not known yet */
+	int covers;    /* full screen or maximized */
+	int stream;    /* large frames in a row */
+	double streamt;
 	struct wl_seat *seat;
 	struct xdg_wm_base *wmbase;
 	struct zxdg_decoration_manager_v1 *decomgr;

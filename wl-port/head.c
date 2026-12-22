@@ -17,9 +17,11 @@
 #include <ctype.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/select.h>
+#include <sys/sysmacros.h>
 #include <sys/timerfd.h>
 #include <sys/wait.h>
 #include <strings.h>
@@ -40,6 +42,7 @@
 #include FT_SYNTHESIS_H
 #include <X11/keysym.h> /* the names of the key symbols, nothing of X */
 #include <linux/input-event-codes.h>
+#include <linux/udmabuf.h>
 
 #include "xdg-shell.h"
 #include "xdg-decoration-unstable-v1.h"
@@ -48,6 +51,7 @@
 #include "primary-selection-unstable-v1.h"
 #include "cursor-shape-v1.h"
 #include "text-input-unstable-v3.h"
+#include "linux-dmabuf-v1.h"
 
 /* the X names config.h and the code taken from x.c use */
 typedef uint32_t KeySym;
