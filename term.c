@@ -1717,6 +1717,13 @@ hpack(PRow *p, const Glyph *l, int len)
 				*o++ = g->u;
 				continue;
 			}
+			if (g->u - 0x80 < 0x4000 - 0x80 && w0 == k0 && w1 == k1 &&
+			    !(w0 & ATTR_WIDE)) {
+				/* the same in most other alphabets: hput's two bytes */
+				*o++ = g->u | 0x80;
+				*o++ = g->u >> 7;
+				continue;
+			}
 			pair = HPAIR(l, i, len);
 			if (pair)
 				w0 &= ~(uint64_t)ATTR_WIDE;
@@ -4204,18 +4211,45 @@ check_control_code:
 }
 
 /*
- * A run of plain ASCII characters (space to ~) written straight into the
- * cursor's row, as tputc would one at a time, when nothing tputc does
- * besides writing the cell and moving the cursor can apply: no sequence
- * under way, no print, insert or origin mode, no line drawing charset, no
- * pending wrap, no selection. Stops at the row's end and at a cell that is
- * wide, a wide character's second half or an image. Returns the bytes
- * taken (0: let tputc do it).
+ * What tputc would make of a character past ASCII: 1 or 2 for one that is
+ * just written into that many cells, 3 for anything else (combining, an
+ * image's placeholder or its diacritics). Worked out once per character.
  */
 static int
-tputascii(const char *s, int len)
+runewidth(Rune u)
 {
-	int x = term.c.x, y = term.c.y, i;
+	static uchar seen[0x10000];
+	int w;
+
+	if (u >= LEN(seen))
+		return 3;
+	if (!seen[u]) {
+		w = wcwidth(u);
+		if (w == -1)
+			w = 1;
+		seen[u] = ISCONTROL(u) || !BETWEEN(w, 1, 2) || diacritic_to_num(u) ||
+			u == IMAGE_PLACEHOLDER_CHAR || u == IMAGE_PLACEHOLDER_CHAR_OLD ? 3 : w;
+	}
+	return seen[u];
+}
+
+/*
+ * A run of printable characters written straight into the cursor's row, as
+ * tputc would one at a time, when nothing tputc does besides writing the
+ * cell and moving the cursor can apply: no sequence under way, no print,
+ * insert or origin mode, no line drawing charset, no pending wrap, no
+ * selection. Stops at the row's end, at a cell that is wide, a wide
+ * character's second half or an image, and at a character that is not
+ * whole, not valid or not simply written. Returns the bytes taken (0: let
+ * tputc do it).
+ */
+static int
+tputrun(const char *s, int len)
+{
+	const uchar *b = (const uchar *)s;
+	int x = term.c.x, y = term.c.y, i, n, w;
+	int utf8 = IS_SET(MODE_UTF8);
+	Rune u = 0, last = 0;
 	Line line;
 
 	if (term.esc || (term.c.state & (CURSOR_WRAPNEXT|CURSOR_ORIGIN)) ||
@@ -4227,19 +4261,49 @@ tputascii(const char *s, int len)
 	/* the first cell of a row may hold the mark of a prompt: tsetchar's */
 	if (x == 0 && (line[0].mode & ATTR_PROMPT))
 		return 0;
-	for (i = 0; i < len && x < term.col; i++, x++) {
-		uchar b = s[i];
-
-		if (b < 0x20 || b > 0x7e ||
-		    (line[x].mode & (ATTR_WIDE|ATTR_WDUMMY|ATTR_IMAGE)))
+	for (i = 0; i < len && x < term.col; i += n, x += w) {
+		u = b[i];
+		n = w = 1;
+		if (!BETWEEN(u, 0x20, 0x7e)) {
+			if (!utf8 || u < 0xc2 || u > 0xef)
+				break;
+			if (u < 0xe0) {
+				if (len - i < 2 || (b[i+1] & 0xc0) != 0x80)
+					break;
+				u = (u & 0x1f) << 6 | (b[i+1] & 0x3f);
+				n = 2;
+			} else {
+				if (len - i < 3 || (b[i+1] & 0xc0) != 0x80 ||
+				    (b[i+2] & 0xc0) != 0x80)
+					break;
+				u = (u & 0x0f) << 12 | (b[i+1] & 0x3f) << 6 |
+					(b[i+2] & 0x3f);
+				if (u < 0x800 || BETWEEN(u, 0xd800, 0xdfff))
+					break;
+				n = 3;
+			}
+			if ((w = runewidth(u)) > 2)
+				break;
+		}
+		if (line[x].mode & (ATTR_WIDE|ATTR_WDUMMY|ATTR_IMAGE))
 			break;
+		if (w == 2) {
+			/* one that ends the row is tputc's */
+			if (x + 2 >= term.col ||
+			    (line[x+1].mode & (ATTR_WIDE|ATTR_WDUMMY|ATTR_IMAGE)))
+				break;
+			line[x+1].u = '\0';
+			line[x+1].mode = ATTR_WDUMMY;
+		}
 		line[x] = term.c.attr;
-		line[x].u = b;
+		line[x].u = last = u;
+		if (w == 2)
+			line[x].mode |= ATTR_WIDE;
 	}
 	if (i == 0)
 		return 0;
 	term.dirty[y] |= 1;
-	term.lastc = (uchar)s[i-1];
+	term.lastc = last;
 	USED(y, x);
 	/* tputc moves right after each character, and at the last column
 	 * stays and waits to wrap */
@@ -4258,7 +4322,7 @@ twrite(const char *buf, int buflen, int show_ctrl)
 
 	for (n = 0; n < buflen; n += charsize) {
 #ifndef NO_ASCII_FAST
-		if ((charsize = tputascii(buf + n, buflen - n)) > 0)
+		if ((charsize = tputrun(buf + n, buflen - n)) > 0)
 			continue;
 #endif
 		if (term.esc == (ESC_START|ESC_CSI) && !IS_SET(MODE_PRINT)) {

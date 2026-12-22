@@ -28,7 +28,9 @@ build model-graphics "-g -fsanitize=address,undefined -fno-sanitize-recover=unde
 	"$(pkg-config --cflags --libs pixman-1 libpng zlib)"
 
 # random escape-sequence streams: the screen must end the same as it always has
-sum=$("$out/model-stream" 5000 | md5sum | cut -d' ' -f1)
+"$out/model-stream" 5000 >"$out/streams"
+[ "$(wc -l <"$out/streams")" = 5000 ] || { echo "model-stream: ended early" >&2; exit 1; }
+sum=$(md5sum <"$out/streams" | cut -d' ' -f1)
 want=$(cat tests/model-stream.md5)
 [ "$sum" = "$want" ] || { echo "model-stream: $sum, expected $want" >&2; exit 1; }
 echo "model-stream: 5000 streams as recorded"

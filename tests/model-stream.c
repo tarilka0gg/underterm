@@ -46,6 +46,13 @@ static const char *pieces[] = {
 	"\xc3\xa9", "\xe6\x97\xa5\xe6\x9c\xac", "\xcc\x81", "\033D", "\033M", "\033E", "\033[S", "\033[T", "\033[20G",
 	"\033[1@", "\xe2\x94\x80",
 };
+/* text past ASCII, whole, broken and combining (streams after the first half) */
+static const char *others[] = {
+	"\xd0\xbf\xd1\x80\xd0\xb8\xd0\xb2\xd1\x96\xd1\x82", "\xe6\xbc\xa2\xe5\xad\x97a", "\xc4\x85\xc4\x99 x", "\xef\xbd\xb1",
+	"\xe2\x9d\xa4\xef\xb8\x8f", "\xf0\x9f\x98\x80", "\xe2\x80\x8d", "\xe2\x80\x8b", "\xcc\x85", "\xcc\x8d", "\xf4\x8e\xbb\xae",
+	"\xee\xba\xae", "\xc2\x85", "\xc2\x9b", "\xc2\xa0", "\xc0\x80", "\xc1\xbf", "\xe0\x80\x80", "\xe0\xa0\x80", "\xed\xa0\x80", "\xef\xbf\xbf",
+	"\xd0", "\xe6\x97", "\x80", "\xff", "\xf8", "\xe6""a", "\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88",
+};
 static void dump(unsigned long long *h) {
 	int x, y;
 #define MIX(v) (*h = (*h ^ (unsigned long long)(v)) * 1099511628211ULL)
@@ -67,13 +74,21 @@ int main(int argc, char **argv) {
 	int streams = argc > 1 ? atoi(argv[1]) : 2000, s, k;
 	static char buf[1 << 16];
 	if (!setlocale(LC_CTYPE, "C.UTF-8") || wcwidth(0x65e5) != 2) { fprintf(stderr, "no UTF-8 locale\n"); return 1; }
+	/* some streams ask the terminal something: its answers go nowhere */
+	if ((cmdfd = open("/dev/null", O_RDWR)) < 0) return 1;
 	for (s = 0; s < streams; s++) {
 		unsigned long long h = 1469598103934665603ULL;
 		int len = 0;
 		tnew(80 + s % 7, 24 + s % 3);
 		while (len < 6000) {
 			unsigned r = rnd() % 100;
-			if (r < 12) {          /* wide characters, then back to a random column */
+			if (s >= streams / 2 && r < 45) {
+				int n = 1 + rnd() % 20;
+				for (k = 0; k < n; k++) {
+					const char *p = others[rnd() % (sizeof(others) / sizeof(*others))];
+					memcpy(buf + len, p, strlen(p)); len += strlen(p);
+				}
+			} else if (r < 12) {   /* wide characters, then back to a random column */
 				int n = 1 + rnd() % 6;
 				for (k = 0; k < n; k++) { memcpy(buf + len, "\xe6\x97\xa5", 3); len += 3; }
 				len += sprintf(buf + len, "\033[%dG", 1 + rnd() % 90);
