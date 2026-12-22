@@ -176,6 +176,23 @@ static void pasting(void) {
 	free(big); free(got);
 }
 
+static int copies(int x1, int y1, int x2, int y2, int type, const char *want) {
+	char *g; int ok;
+	selstart(x1, y1, 0); selextend(x2, y2, type, 0); selextend(x2, y2, type, 1);
+	g = getsel(); ok = g && !strcmp(g, want); free(g); selclear();
+	return ok;
+}
+
+static void copying(void) {
+	int i;
+	fresh("");
+	for (i = 0; i < 79; i++) put("x");
+	put(" and on\r\nnext");
+	expect("a wrapped row is copied as one line", copies(77, 0, 1, 2, SEL_REGULAR, "xx and on\nne"));
+	expect("a rectangle is its rows", copies(78, 0, 79, 1, SEL_RECTANGULAR, "x\n\n"));
+	fresh("");
+}
+
 int main(void) {
 	if (!setlocale(LC_CTYPE, "C.UTF-8")) { fprintf(stderr, "no UTF-8 locale\n"); return 1; }
 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, ptys)) { perror("socketpair"); return 1; }
@@ -187,7 +204,9 @@ int main(void) {
 	notprinted();
 	replies();
 	modes();
+	twrite("\033(\0", 3, 0); /* no charset: read out of bounds once */
 	pasting();
+	copying();
 	if (!fails) puts("model-parse: sequences are understood, left out and answered as they should be");
 	return fails != 0;
 }

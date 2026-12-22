@@ -712,7 +712,7 @@ char *
 getsel(void)
 {
 	char *str, *ptr;
-	int y, bufsize, lastx, linelen;
+	int y, bufsize, lastx, linelen, wrapped;
 	const Glyph *gp, *last;
 
 	if (sel.ob.x == -1)
@@ -736,7 +736,11 @@ getsel(void)
 			lastx = (sel.ne.y == y) ? sel.ne.x : term.col-1;
 		}
 		last = &HLINE(y)[MIN(lastx, linelen-1)];
-		while (last >= gp && last->u == ' ')
+		/* the row below goes on with this one: one line, and the blanks
+		 * at the end of the row are in the middle of it */
+		wrapped = sel.type != SEL_RECTANGULAR && lastx == term.col-1 &&
+		          HLINE(y)[term.col-1].mode & ATTR_WRAP;
+		while (!wrapped && last >= gp && last->u == ' ')
 			--last;
 
 		for ( ; gp <= last; ++gp) {
@@ -761,8 +765,7 @@ getsel(void)
 		 * st.
 		 * FIXME: Fix the computer world.
 		 */
-		if ((y < sel.ne.y || lastx >= linelen) &&
-		    (last < gp || !(last->mode & ATTR_WRAP) || sel.type == SEL_RECTANGULAR))
+		if ((y < sel.ne.y || lastx >= linelen) && !wrapped)
 			*ptr++ = '\n';
 	}
 	*ptr = 0;
@@ -3577,7 +3580,7 @@ tdeftran(char ascii)
 	static int vcs[] = {CS_GRAPHIC0, CS_USA};
 	char *p;
 
-	if ((p = strchr(cs, ascii)) == NULL) {
+	if (!ascii || (p = strchr(cs, ascii)) == NULL) {
 		complain( "esc unhandled charset: ESC ( %c\n", ascii);
 	} else {
 		term.trantbl[term.icharset] = vcs[p - cs];
