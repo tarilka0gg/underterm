@@ -1432,6 +1432,7 @@ wlkey(xkb_keycode_t code)
 	xkb_keysym_t sym = xkb_state_key_get_one_sym(xw.xstate, code);
 
 	wlkeybase(code);
+	clock_gettime(CLOCK_MONOTONIC, &xw.keyat);
 
 	if (xw.cstate && xkb_compose_state_feed(xw.cstate, sym) == XKB_COMPOSE_FEED_ACCEPTED) {
 		switch (xkb_compose_state_get_status(xw.cstate)) {
@@ -2104,6 +2105,8 @@ run(void)
 {
 	fd_set rfd, wset;
 	int wfd = wl_display_get_fd(xw.dpy), ttyfd, xev, drawing, maxfd, n, trim;
+	int echo = 0;
+	size_t got = 0;
 	struct timespec seltv, *tv, now, lastblink, trigger;
 	double timeout;
 	uint64_t expired;
@@ -2186,7 +2189,7 @@ run(void)
 		if (FD_ISSET(ttyfd, &wset))
 			ttyflush();
 		if (FD_ISSET(ttyfd, &rfd))
-			ttyread();
+			got += ttyread();
 		if (userwatch >= 0 && FD_ISSET(userwatch, &rfd)) {
 			wluserfiles();
 			maxfd = MAX(maxfd, userwatch);
@@ -2218,9 +2221,16 @@ run(void)
 			if (!drawing) {
 				trigger = now;
 				drawing = 1;
+				echo = TIMEDIFF(now, xw.keyat) < 50;
 			}
+			/*
+			 * The answer to a key is a few bytes: an echo is all
+			 * there is, a line coloured anew is written in one go
+			 * or close to it. No long wait for more then.
+			 */
 			timeout = (maxlatency - TIMEDIFF(now, trigger)) \
-			          / maxlatency * minlatency;
+			          / maxlatency * (!echo || got > 256 ? minlatency :
+			          got > 32 ? MIN(minlatency, 0.3) : 0);
 			if (timeout > 0)
 				continue;  /* we have time, try to find idle */
 		}
@@ -2248,6 +2258,7 @@ run(void)
 		else
 			draw();
 		drawing = 0;
+		got = 0;
 	}
 }
 

@@ -995,7 +995,8 @@ ttyread(void)
 {
 	static char buf[BUFSIZ];
 	static int buflen = 0;
-	int ret, written, first = 0, turn;
+	int ret, written, turn;
+	size_t got = 0;
 
 	/*
 	 * A program that prints a lot is read here a few hundred bytes at a
@@ -1019,8 +1020,7 @@ ttyread(void)
 		if (ret < 0)
 			die("couldn't read from shell: %s\n", strerror(errno));
 
-		if (!turn)
-			first = ret;
+		got += ret;
 		buflen += ret;
 		written = twrite(buf, buflen, 0);
 		buflen -= written;
@@ -1028,7 +1028,7 @@ ttyread(void)
 		if (buflen > 0)
 			memmove(buf, buf + written, buflen);
 	}
-	return first;
+	return got;
 }
 
 /* What the tty had no room for yet: sent on when it has (ttyflush). */
@@ -1880,7 +1880,21 @@ tscrollup(int orig, int n)
 	}
 
 	shift = n > 0 && !term.scr && tcanshift(orig, term.bot, n);
-	tclearregion(0, orig, term.col-1, orig+n-1);
+	if (n == 1 && term.tailok[orig] && sel.ob.x == -1 && orig != term.c.y &&
+	    term.c.attr.fg == defaultfg && term.c.attr.bg == defaultbg &&
+	    term.c.attr.decor == DECOR_DEFAULT_COLOR) {
+		/* tclearregion for the usual row: past its words it is the
+		 * default blank already */
+		const Glyph blank = { .u = ' ', .fg = defaultfg, .bg = defaultbg,
+				.decor = DECOR_DEFAULT_COLOR };
+
+		for (i = 0; i < term.used[orig]; i++)
+			term.line[orig][i] = blank;
+		term.used[orig] = 0;
+		term.dirty[orig] |= 1;
+	} else {
+		tclearregion(0, orig, term.col-1, orig+n-1);
+	}
 	if (shift) {
 		softbot = -1;
 		memmove(term.dirty + orig, term.dirty + orig + n,
@@ -1914,9 +1928,12 @@ tscrollup(int orig, int n)
 		u = term.tailok[orig];
 		memmove(term.tailok + orig, term.tailok + orig + 1, cnt);
 		term.tailok[term.bot] = u;
-		temp = term.under[orig];
-		memmove(term.under + orig, term.under + orig + 1, cnt * sizeof(Line));
-		term.under[term.bot] = temp;
+		/* (without pictures all of these are the same empty row) */
+		if (term.underany) {
+			temp = term.under[orig];
+			memmove(term.under + orig, term.under + orig + 1, cnt * sizeof(Line));
+			term.under[term.bot] = temp;
+		}
 	} else {
 		for (i = orig; i <= term.bot-n; i++) {
 			temp = term.line[i];
@@ -4376,6 +4393,18 @@ twrite(const char *buf, int buflen, int show_ctrl)
 			if ((charsize = tputcsi(buf + n, buflen - n)) > 0)
 				continue;
 		} else if ((charsize = tputrun(buf + n, buflen - n)) > 0) {
+			continue;
+		} else if ((buf[n] == '\n' || buf[n] == '\r') && !term.esc &&
+		           !IS_SET(MODE_PRINT) && !show_ctrl) {
+			/* the end of a line, as tputc and tcontrolcode do it */
+			if (buf[n] == '\r') {
+				term.c.x = 0;
+				term.c.state &= ~CURSOR_WRAPNEXT;
+			} else {
+				tnewline(IS_SET(MODE_CRLF));
+			}
+			term.lastc = 0;
+			charsize = 1;
 			continue;
 		}
 #endif

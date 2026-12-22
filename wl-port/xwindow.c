@@ -74,6 +74,7 @@ typedef struct {
 	 * whether it is pressed (1) or repeats (2), for the kitty protocol */
 	KeySym kunshifted, kbase;
 	int ktype;
+	struct timespec keyat;  /* the last key pressed */
 	/* the input method (text-input-v3): what it is composing, shown at the
 	 * cursor (spotx, spoty), and what it sent and is not yet done */
 	struct zwp_text_input_manager_v3 *timgr;
