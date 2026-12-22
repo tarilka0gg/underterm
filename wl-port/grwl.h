@@ -318,32 +318,27 @@ static int
 grwl_over_row_const_avx2(uint32_t *o, const uint32_t *s, int n, uint32_t c)
 {
 	const __m256i zero = _mm256_setzero_si256();
-	const __m256i full = _mm256_set1_epi32(255), top = _mm256_set1_epi32((int)0xff000000);
-	const __m256i c256 = _mm256_set1_epi32(256);
-	const __m256i d = _mm256_set1_epi32((int)c);
-	const __m256i dlo = _mm256_unpacklo_epi8(d, zero), dhi = _mm256_unpackhi_epi8(d, zero);
-	__m256i p, k, lo, hi, r, none, av;
+	const __m256i top = _mm256_set1_epi32((int)0xff000000);
+	const __m256i c256 = _mm256_set1_epi16(256), high = _mm256_set1_epi32(0xff00);
+	/* a pixel's alpha in both of its 16-bit halves */
+	const __m256i alpha = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+			3, -1, 3, -1, 7, -1, 7, -1, 11, -1, 11, -1, 15, -1, 15, -1));
+	const __m256i rb = _mm256_set1_epi32((int)(c & 0xff00ff));
+	const __m256i g = _mm256_set1_epi32((int)(c >> 8 & 0xff));
+	__m256i p, a, k, r;
 	int x = 0;
 
 	for (; x + 8 <= n; x += 8) {
 		p = _mm256_loadu_si256((const __m256i *)(s + x));
-		av = _mm256_srli_epi32(p, 24);
-		if (_mm256_movemask_epi8(_mm256_cmpeq_epi32(av, full)) == -1) {
-			_mm256_storeu_si256((__m256i *)(o + x), p);
-			continue;
-		}
-		none = _mm256_cmpeq_epi32(av, zero);
-		if (_mm256_movemask_epi8(none) == -1) {
-			_mm256_storeu_si256((__m256i *)(o + x), d);
-			continue;
-		}
-		k = _mm256_sub_epi32(c256, _mm256_add_epi32(av, _mm256_srli_epi32(av, 7)));
-		k = _mm256_or_si256(k, _mm256_slli_epi32(k, 16));
-		lo = _mm256_srli_epi16(_mm256_mullo_epi16(dlo, _mm256_unpacklo_epi32(k, k)), 8);
-		hi = _mm256_srli_epi16(_mm256_mullo_epi16(dhi, _mm256_unpackhi_epi32(k, k)), 8);
-		r = _mm256_or_si256(_mm256_add_epi8(_mm256_packus_epi16(lo, hi), p), top);
-		r = _mm256_blendv_epi8(r, d, none);
-		_mm256_storeu_si256((__m256i *)(o + x), r);
+		a = _mm256_shuffle_epi8(p, alpha);
+		/* what is under keeps (256 - f) / 256, f = a + (a >> 7) */
+		k = _mm256_sub_epi16(c256, _mm256_add_epi16(a, _mm256_srli_epi16(a, 7)));
+		r = _mm256_or_si256(_mm256_srli_epi16(_mm256_mullo_epi16(rb, k), 8),
+				_mm256_and_si256(_mm256_mullo_epi16(g, k), high));
+		/* a clear pixel adds nothing, whatever its colour says */
+		p = _mm256_andnot_si256(_mm256_cmpeq_epi32(a, zero), p);
+		_mm256_storeu_si256((__m256i *)(o + x),
+				_mm256_or_si256(_mm256_add_epi8(r, p), top));
 	}
 	return x;
 }
