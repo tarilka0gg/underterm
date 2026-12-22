@@ -16,6 +16,7 @@
 #include <sys/wait.h>
 #include <fcntl.h>
 #include <strings.h>
+#include <wchar.h>
 #include <wctype.h>
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
@@ -74,6 +75,7 @@ static void zoomreset(const Arg *);
 static void ttysend(const Arg *);
 static void wheelup(const Arg *);
 static void promptjump(const Arg *);
+void search(const Arg *);
 static void wheeldown(const Arg *);
 static void pageup(const Arg *);
 static void pagedown(const Arg *);
@@ -672,6 +674,57 @@ void
 promptjump(const Arg *arg)
 {
 	tpromptjump(arg->i);
+}
+
+/* Starts the search in the scrollback; again: to the match before. */
+void
+search(const Arg *arg)
+{
+	if (tfinding())
+		tfindgo(1);
+	else
+		tfind(1);
+}
+
+/*
+ * A key while searching: 1 if it was for the search, 2 if it may be a
+ * shortcut but nothing else.
+ */
+static int
+searchkey(KeySym k, uint state, const char *buf, int len)
+{
+	int plain = !(state & (ControlMask | Mod1Mask | Mod4Mask));
+
+	if (!tfinding())
+		return 0;
+	if (k == XK_Escape) {
+		tfind(0);
+	} else if (k == XK_Return || k == XK_KP_Enter) {
+		tfindgo(state & ShiftMask ? -1 : 1);
+	} else if (k == XK_Up && plain) {
+		tfindgo(1);
+	} else if (k == XK_Down && plain) {
+		tfindgo(-1);
+	} else if (k == XK_BackSpace) {
+		if (plain)
+			tfindtext(NULL, 0);
+		else
+			tfind(0), tfind(1);
+	} else if (state & ControlMask && (k == XK_c || k == XK_C)) {
+		char *s = getsel(); /* what was found is copied, as always */
+
+		if (s && *s) {
+			free(s);
+			return 2;
+		}
+		free(s);
+		tfind(0);
+	} else if (plain && len > 0 && (uchar)buf[0] >= ' ' && buf[0] != 0177) {
+		tfindtext(buf, len);
+	} else {
+		return 2;
+	}
+	return 1;
 }
 
 void
@@ -2336,28 +2389,57 @@ toasttick(const struct timespec *now, double *timeout)
 	return 0;
 }
 
-/* The notice, over the bottom right of the text, in reversed colours. */
+/* Whether something is drawn over the text at the bottom right. */
+int
+xtoasted(void)
+{
+	return toast[0] || tfinding();
+}
+
+/* The search or the notice, over the bottom right of the text, in reversed
+ * colours. */
 void
 xdrawtoast(void)
 {
-	Glyph g[LEN(toast)];
-	XftGlyphFontSpec specs[LEN(toast)];
-	int i, n = strlen(toast), cols = win.tw / win.cw, rows = win.th / win.ch;
-	int x, y, num;
+	Glyph g[128];
+	XftGlyphFontSpec specs[LEN(g)];
+	char bar[320];
+	const char *s = toast;
+	int n = 0, i = 0, cols = win.tw / win.cw, rows = win.th / win.ch;
+	int x, y = rows - 1, num, w;
+	size_t l, left;
+	Rune r;
 
 	xdrawhover();
 #ifdef WAYLAND
 	wldrawpreedit();
 #endif
-	if (!n || cols < n + 1 || rows < 1)
+	if (tfinding()) {
+		y = MIN(tfindbar(bar, sizeof(bar)), y);
+		s = bar;
+	}
+	for (left = strlen(s); left && n < (int)LEN(g) - 1; s += l, left -= l) {
+		if (!(l = utf8decode(s, &r, left)))
+			break;
+		w = wcwidth(r) == 2 ? 2 : 1;
+		g[n++] = (Glyph){ .u = r, .mode = ATTR_REVERSE | ATTR_BOLD | (w == 2 ? ATTR_WIDE : 0),
+		                  .fg = defaultfg, .bg = defaultbg };
+		if (w == 2)
+			g[n++] = (Glyph){ .mode = ATTR_WDUMMY };
+	}
+	if (!n || rows < 1)
 		return;
+	if (cols < n + 1) {
+		/* of the search the end is shown, of a notice nothing */
+		if (!tfinding() || cols < 2)
+			return;
+		i = n + 1 - cols;
+		i += g[i].mode & ATTR_WDUMMY && i + 1 < n;
+	}
+	n -= i;
 	x = cols - n - 1;
-	y = rows - 1;
-	for (i = 0; i < n; i++)
-		g[i] = (Glyph){ .u = (uchar)toast[i], .mode = ATTR_REVERSE | ATTR_BOLD,
-		                .fg = defaultfg, .bg = defaultbg };
-	num = xmakeglyphfontspecs(specs, g, n, x, y);
-	xdrawglyphfontspecs(specs, g[0], num, x, y);
+	num = xmakeglyphfontspecs(specs, g + i, n, x, y);
+	xdrawglyphfontspecs(specs, g[i], num, x, y);
 }
 
 /* ---- ligatures: the text of a run shaped by HarfBuzz ---- */
@@ -3638,6 +3720,7 @@ kpress(XEvent *ev)
 	Rune c;
 	Status status;
 	Shortcut *bp;
+	int find;
 
 	if (IS_SET(MODE_KBDLOCK))
 		return;
@@ -3649,6 +3732,9 @@ kpress(XEvent *ev)
 	} else {
 		len = XLookupString(e, buf, sizeof buf, &ksym, NULL);
 	}
+	if ((find = searchkey(ksym, e->state, buf, len)) == 1)
+		return;
+
 	/* 1. shortcuts */
 	for (bp = shortcuts; bp < shortcuts + LEN(shortcuts); bp++) {
 		if (ksym == bp->keysym && match(bp->mod, e->state)) {
@@ -3656,6 +3742,9 @@ kpress(XEvent *ev)
 			return;
 		}
 	}
+
+	if (find)
+		return;
 
 	/* 2. the kitty keyboard protocol, for a program that asked */
 	if (tkbdflags()) {
@@ -3704,7 +3793,7 @@ krelease(XEvent *ev)
 
 	if (e->keycode == heldkey)
 		heldkey = 0;
-	if (!(tkbdflags() & 2) || IS_SET(MODE_KBDLOCK))
+	if (!(tkbdflags() & 2) || IS_SET(MODE_KBDLOCK) || tfinding())
 		return;
 	len = XLookupString(e, buf, sizeof buf, &ksym, NULL);
 	kittykey(ksym, XkbKeycodeToKeysym(xw.dpy, e->keycode, g, 0),

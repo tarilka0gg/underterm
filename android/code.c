@@ -100,7 +100,8 @@ xsetsel(char *str)
 void
 ut_paste(const char *s)
 {
-	kscroll(-HISTSIZE); /* what is typed is seen where it goes */
+	if (!tfinding())
+		kscroll(-HISTSIZE); /* what is typed is seen where it goes */
 	pastestr(s);
 	xw.need = 1;
 }
@@ -330,8 +331,12 @@ kpress(KeySym ksym, uint state, char *buf, int len)
 	char *customkey;
 	Rune c;
 	Shortcut *bp;
+	int find;
 
 	if (IS_SET(MODE_KBDLOCK))
+		return;
+
+	if ((find = searchkey(ksym, state, buf, len)) == 1)
 		return;
 
 	/* 1. shortcuts */
@@ -341,6 +346,9 @@ kpress(KeySym ksym, uint state, char *buf, int len)
 			return;
 		}
 	}
+
+	if (find)
+		return;
 
 	/* 2. the kitty keyboard protocol, for a program that asked */
 	if (kittykey(ksym, xw.kunshifted, xw.kbase, state, buf, len, xw.ktype))
@@ -393,6 +401,10 @@ ut_text(const char *s, unsigned mods)
 	xw.need = 1;
 	if (!n)
 		return;
+	if (tfinding() && !(mods & (ControlMask | Mod1Mask | Mod4Mask))) {
+		tfindtext(s, n);
+		return;
+	}
 	kscroll(-HISTSIZE); /* what is typed is seen where it goes */
 	if (!(mods & (ControlMask | Mod1Mask | Mod4Mask)) && !(tkbdflags() & 8)) {
 		ttywrite(s, n, 1);
@@ -433,7 +445,7 @@ ut_key(uint32_t ksym, unsigned mods)
 	xw.kunshifted = xw.kbase = ksym;
 	xw.ktype = 1;
 	/* Shift+PageUp and the like move the view themselves */
-	if (!(mods & ShiftMask))
+	if (!(mods & ShiftMask) && !tfinding())
 		kscroll(-HISTSIZE);
 	kpress(ksym, mods, buf, len);
 	xw.need = 1;

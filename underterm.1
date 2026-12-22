@@ -159,6 +159,15 @@ Copy the selected text to the clipboard selection.
 .TP
 .B Ctrl-Shift-v
 Paste from the clipboard selection.
+.TP
+.B Ctrl-Shift-Up, Ctrl-Shift-Down
+Go to the shell prompt before or after (the shell has to mark them, OSC 133).
+.TP
+.B Ctrl-Shift-f
+Search the scrollback. The text typed is searched for upward; Enter or Up goes
+to older text, Shift-Enter or Down to newer, Ctrl-c copies what was found and
+Escape ends the search. Upper and lower case are the same unless the text has
+an upper case letter.
 .SH CUSTOMIZATION
 .B underterm
 can be customized by creating a custom config.h and (re)compiling the source

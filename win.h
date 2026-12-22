@@ -31,6 +31,7 @@ void xflushunder(void);
 void xdrawline_front(Line, int, int, int);
 void xfinishdraw(void);
 void xdrawtoast(void);
+int xtoasted(void);
 void xscroll(int, int, int);
 void xloadcols(void);
 int xsetcolorname(int, const char *);

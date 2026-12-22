@@ -20,6 +20,7 @@ build model-history
 build model-draw
 build model-emoji
 build model-parse
+build model-find "-g -fsanitize=address,undefined"
 pix="$(pkg-config --cflags --libs pixman-1)"
 build scaler-check "$pix"
 build over-row-check
@@ -35,6 +36,7 @@ echo "model-stream: 5000 streams as recorded"
 "$out/model-draw" 1000
 "$out/model-emoji"
 "$out/model-parse"
+"$out/model-find"
 "$out/scaler-check"
 "$out/over-row-check"
 ASAN_OPTIONS=hard_rss_limit_mb=2000 "$out/model-graphics"

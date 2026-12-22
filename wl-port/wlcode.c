@@ -891,7 +891,10 @@ tidone(void *data, struct zwp_text_input_v3 *ti, uint32_t serial)
 	xw.nextpreedit = NULL;
 	xw.prerow = xw.spoty;
 	if (xw.nextcommit) {
-		ttywrite(xw.nextcommit, strlen(xw.nextcommit), 1);
+		if (tfinding())
+			tfindtext(xw.nextcommit, strlen(xw.nextcommit));
+		else
+			ttywrite(xw.nextcommit, strlen(xw.nextcommit), 1);
 		free(xw.nextcommit);
 		xw.nextcommit = NULL;
 	}
@@ -935,8 +938,12 @@ kpress(KeySym ksym, uint state, char *buf, int len)
 	char *customkey;
 	Rune c;
 	Shortcut *bp;
+	int find;
 
 	if (IS_SET(MODE_KBDLOCK))
+		return;
+
+	if ((find = searchkey(ksym, state, buf, len)) == 1)
 		return;
 
 	/* 1. shortcuts */
@@ -946,6 +953,9 @@ kpress(KeySym ksym, uint state, char *buf, int len)
 			return;
 		}
 	}
+
+	if (find)
+		return;
 
 	/* 2. the kitty keyboard protocol, for a program that asked */
 	if (kittykey(ksym, xw.kunshifted, xw.kbase, state, buf, len, xw.ktype))
@@ -1001,6 +1011,8 @@ wlkeyup(xkb_keycode_t code)
 	len = xkb_state_key_get_utf8(xw.xstate, code, buf, sizeof(buf));
 	if (len >= (int)sizeof(buf))
 		len = 0;
+	if (tfinding())
+		return;
 	kittykey(xkb_state_key_get_one_sym(xw.xstate, code), xw.kunshifted,
 	         xw.kbase, xw.mods, buf, len, 3);
 	xw.need = 1;

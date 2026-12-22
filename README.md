@@ -17,6 +17,7 @@ What it does:
 - **Kitty graphics protocol**, with frames taken from shared memory. A picture made for the window is drawn at its own size, pixel for pixel; larger or smaller ones are scaled as they are drawn. Pictures can sit under the text, which is how `yt` shows video.
 - **Scrollback** of 100,000 lines (set at build time) that scrolls line by line and re-wraps when the window changes size.
 - **Synchronized output**, so full-screen programs redraw without tearing.
+- **Search in the scrollback** (Ctrl+Shift+F): type, and the view goes to what is found as you type; Enter goes on to older text, Shift+Enter to newer, Escape ends it. Upper and lower case are one unless you type an upper case letter.
 - **Prompt marks** (OSC 133): Ctrl+Shift+Up and Ctrl+Shift+Down jump to the prompt before and after.
 - **Ligatures**: `->`, `=>`, `!=` and the like as the font joins them (HarfBuzz); only runs with such pairs are shaped, so plain text costs nothing more.
 - **Kitty keyboard protocol**, for programs that ask for it (Neovim, Helix, fish, kakoune): Ctrl+I apart from Tab, key releases, all modifiers.
@@ -153,6 +154,7 @@ cursor-color = #f2ecff
 | Ctrl+Shift+C / V | copy / paste |
 | Shift+PageUp / PageDown, wheel | scroll back |
 | Ctrl+Shift+Up / Down | to the prompt before / after |
+| Ctrl+Shift+F | searches the scrollback: Enter or Up older, Shift+Enter or Down newer, Ctrl+C copies what was found, Escape ends |
 | Ctrl+- / Ctrl+= / Ctrl+0 | smaller / larger / default font |
 | Ctrl+click | opens the link under the pointer |
 

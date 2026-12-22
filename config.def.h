@@ -248,6 +248,8 @@ static Shortcut shortcuts[] = {
 	/* to the shell prompt before / after (the shell marks them, OSC 133) */
 	{ TERMMOD,              XK_Up,          promptjump,     {.i = +1} },
 	{ TERMMOD,              XK_Down,        promptjump,     {.i = -1} },
+	/* search in the scrollback */
+	{ TERMMOD,              XK_F,           search,         {.i =  0} },
 	{ TERMMOD,              XK_F1,          togglegrdebug,  {.i =  0} },
 	{ TERMMOD,              XK_F6,          dumpgrstate,    {.i =  0} },
 	{ TERMMOD,              XK_F7,          unloadimages,   {.i =  0} },

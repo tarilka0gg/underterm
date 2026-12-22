@@ -20,6 +20,7 @@
 #include <termios.h>
 #include <unistd.h>
 #include <wchar.h>
+#include <wctype.h>
 
 #include "term.h"
 #include "win.h"
@@ -1154,6 +1155,11 @@ ttypaste(char *s, size_t n, int first, int last)
 	size_t i;
 	int marked = xmodeset(MODE_BRCKTPASTE);
 
+	if (tfinding()) {
+		if (first)
+			tfindtext(s, n);
+		return;
+	}
 	if (first) {
 		cr = 0;
 		if (marked)
@@ -1476,7 +1482,8 @@ tdroppend(void)
 /*
  * Whether rows top to bot scrolling by n (up: n > 0) can be shown by
  * moving what is drawn. Not with a selection (its rows are marked where
- * they were), pictures (theirs are placed by cell), a scrolled view, or a
+ * they were), pictures (theirs are placed by cell), a notice over the text
+ * (it would move along), a scrolled view, or a
  * move waiting for other rows or the other way.
  */
 static int
@@ -1485,7 +1492,7 @@ tcanshift(int top, int bot, int n)
 #ifdef NO_SHIFT
 	return 0;
 #endif
-	if (sel.ob.x != -1 || gr_image_count())
+	if (sel.ob.x != -1 || gr_image_count() || xtoasted())
 		return 0;
 	/* output faster than it is drawn scrolls it all away between two
 	 * draws: nothing to move, and no more is tried until the next one */
@@ -1976,6 +1983,163 @@ kscroll(int n)
 		tsoftdirt(0, term.row-1);
 	}
 	return 1;
+}
+
+/*
+ * Search in the screen and the scrollback. What is found is the selection,
+ * so it is shown, copied and moved with its text as one. Upper and lower
+ * case are one unless the text searched for has an upper case letter.
+ */
+static struct {
+	int on, n;
+	int miss;       /* 1: found nowhere, 2: no more that way */
+	int cased;
+	Rune r[64];
+} find;
+
+static int
+findeq(Rune u, Rune r)
+{
+	if (u == r)
+		return 1;
+	if (find.cased)
+		return 0;
+	if (u < 128)
+		return BETWEEN(u, 'A', 'Z') && u + 32 == r;
+	return towlower(u) == r;
+}
+
+/* Whether the text searched for is at x, y, going on where the row is
+ * wrapped, and where it ends. */
+static int
+findat(int x, int y, int *ex, int *ey)
+{
+	Line l = HLINE(y);
+	int i;
+
+	for (i = 0; i < find.n; x++) {
+		if (x == term.col) {
+			if (y == term.row - 1 || !(l[x-1].mode & ATTR_WRAP))
+				return 0;
+			y++, x = 0;
+			l = HLINE(y);
+		}
+		if (i && l[x].mode & (ATTR_WDUMMY | ATTR_WPAD))
+			continue;
+		if (l[x].mode & (ATTR_WDUMMY | ATTR_IMAGE) || !findeq(l[x].u, find.r[i]))
+			return 0;
+		*ex = x + (l[x].mode & ATTR_WIDE && x + 1 < term.col);
+		*ey = y;
+		i++;
+	}
+	return 1;
+}
+
+/*
+ * To what is found next: older (dir > 0) or newer (dir < 0) than what is
+ * selected, or that one still if the text searched for is there (dir 0).
+ * With nothing selected the search goes up from the end of the view.
+ */
+void
+tfindgo(int dir)
+{
+	int x, y, ex, ey, here = sel.ob.x != -1 && sel.alt == IS_SET(MODE_ALTSCREEN);
+	int step = dir < 0 ? 1 : -1, top = HTOP, again = 0;
+
+	if (!find.on)
+		return;
+	tfulldirt();
+	find.miss = 0;
+	if (!find.n) {
+		selclear();
+		return;
+	}
+	y = here ? sel.nb.y : term.row - 1 - term.scr;
+	x = here ? sel.nb.x + (dir ? step : 0) : term.col - 1;
+again:
+	for (; BETWEEN(y, top, term.row - 1); y += step, x = step < 0 ? term.col - 1 : 0) {
+		Line l = HLINE(y);
+
+		for (; BETWEEN(x, 0, term.col - 1); x += step) {
+			if (!findeq(l[x].u, find.r[0]) || !findat(x, y, &ex, &ey))
+				continue;
+			selclear();
+			/* not in the view: to the middle of it */
+			if (!BETWEEN(y + term.scr, 0, term.row - 1) ||
+			    !BETWEEN(ey + term.scr, 0, term.row - 1))
+				kscroll(term.row / 2 - y - term.scr);
+			selstart(x, y + term.scr, 0);
+			selextend(ex, ey + term.scr, SEL_REGULAR, 0);
+			selextend(ex, ey + term.scr, SEL_REGULAR, 1);
+			tfulldirt();
+			find.miss = 0;
+			return;
+		}
+	}
+	find.miss = dir && here ? 2 : 1;
+	if (find.miss == 2)
+		return;
+	/* neither here nor above: from the end of the screen, once */
+	selclear();
+	if (!dir && !again) {
+		again = 1;
+		y = term.row - 1, x = term.col - 1;
+		goto again;
+	}
+}
+
+/* Starts and ends the search. */
+void
+tfind(int on)
+{
+	if (on == find.on)
+		return;
+	find.on = on;
+	find.n = find.miss = 0;
+	selclear();
+	tfulldirt();
+}
+
+int
+tfinding(void)
+{
+	return find.on;
+}
+
+/* Text typed or pasted while searching; NULL takes the last letter away. */
+void
+tfindtext(const char *s, size_t n)
+{
+	size_t l;
+	int i;
+	Rune r;
+
+	if (!s)
+		find.n -= find.n > 0;
+	for (; s && n > 0 && (uchar)*s >= ' ' && find.n < LEN(find.r); s += l, n -= l) {
+		if (!(l = utf8decode(s, &r, n)))
+			break;
+		find.r[find.n++] = r;
+	}
+	/* all of it in lower case is compared so (findeq) */
+	for (find.cased = i = 0; i < find.n; i++)
+		find.cased |= towlower(find.r[i]) != find.r[i];
+	tfindgo(0);
+}
+
+/* The line that shows the search, and the row of the view it goes in. */
+int
+tfindbar(char *buf, size_t size)
+{
+	static const char *end[] = { "", "  not found", "  no more" };
+	size_t n = snprintf(buf, size, " Find: ");
+	int i;
+
+	for (i = 0; i < find.n && n + UTF_SIZ + 14 < size; i++)
+		n += utf8encode(find.r[i], buf + n);
+	snprintf(buf + n, size - n, "%s ", find.n ? end[find.miss] : "");
+	/* not over what was found */
+	return sel.ob.x != -1 && sel.ne.y + term.scr == term.row - 1 ? 0 : term.row - 1;
 }
 
 /* Rows in one page of the view. */
