@@ -1380,6 +1380,30 @@ static const struct wl_pointer_listener ptrlistener = {
 static void
 seatcaps(void *data, struct wl_seat *seat, uint32_t caps)
 {
+	/*
+	 * The last keyboard or mouse is unplugged (or the machine sleeps):
+	 * what was asked for is dead then, and is asked for again when there
+	 * is one again.
+	 */
+	if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && xw.keyboard) {
+		wlrepeat(0);
+		xw.mods = 0;
+		if (wl_keyboard_get_version(xw.keyboard) >= WL_KEYBOARD_RELEASE_SINCE_VERSION)
+			wl_keyboard_release(xw.keyboard);
+		else
+			wl_keyboard_destroy(xw.keyboard);
+		xw.keyboard = NULL;
+	}
+	if (!(caps & WL_SEAT_CAPABILITY_POINTER) && xw.pointer) {
+		if (xw.shapedev)
+			wp_cursor_shape_device_v1_destroy(xw.shapedev);
+		xw.shapedev = NULL;
+		if (wl_pointer_get_version(xw.pointer) >= WL_POINTER_RELEASE_SINCE_VERSION)
+			wl_pointer_release(xw.pointer);
+		else
+			wl_pointer_destroy(xw.pointer);
+		xw.pointer = NULL;
+	}
 	if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !xw.keyboard) {
 		xw.keyboard = wl_seat_get_keyboard(seat);
 		wl_keyboard_add_listener(xw.keyboard, &kblistener, NULL);
