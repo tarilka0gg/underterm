@@ -5429,6 +5429,28 @@ char *gr_base64dec(const char *src, size_t *size) {
 	char *result, *dst;
 
 	result = dst = malloc((in_len + 3) / 4 * 3 + 1);
+	// All of it but the end, and what is not plain base64, four at a time.
+	static unsigned char plain[256]; // 64 and more: something else
+	if (!plain[0]) {
+		memset(plain, 64, sizeof(plain));
+		for (int i = 0; i < 256; ++i)
+			if ((i >= 'A' && i <= 'Z') || (i >= 'a' && i <= 'z') ||
+			    (i >= '0' && i <= '9') || i == '+' || i == '/')
+				plain[i] = gr_base64_digits[i];
+	}
+	for (const char *end = src + in_len; end - src >= 4; src += 4) {
+		unsigned a = plain[(unsigned char)src[0]];
+		unsigned b = plain[(unsigned char)src[1]];
+		unsigned c = plain[(unsigned char)src[2]];
+		unsigned d = plain[(unsigned char)src[3]];
+		if ((a | b | c | d) & 64)
+			break;
+		unsigned v = a << 18 | b << 12 | c << 6 | d;
+		dst[0] = v >> 16;
+		dst[1] = v >> 8;
+		dst[2] = v;
+		dst += 3;
+	}
 	while (*src) {
 		int a = gr_base64_digits[(unsigned char)gr_base64_getc(&src)];
 		int b = gr_base64_digits[(unsigned char)gr_base64_getc(&src)];

@@ -4854,6 +4854,46 @@ written:
 	return i;
 }
 
+/*
+ * The text of a string sequence (a picture in base64, mostly) up to its first
+ * byte that is not plain ASCII is kept in one go, as tputc would byte by
+ * byte. Its length; the rest is tputc's.
+ */
+static int
+tputstr(const char *s, int len)
+{
+	int n = 0;
+
+#ifdef __SSE2__
+	const __m128i lo = _mm_set1_epi8(0x1f), hi = _mm_set1_epi8(0x7f);
+
+	/* (bytes from 0x80 are negative here) */
+	for (; n + 16 <= len; n += 16) {
+		__m128i v = _mm_loadu_si128((const __m128i *)(s + n));
+		int plain = _mm_movemask_epi8(_mm_and_si128(
+			_mm_cmpgt_epi8(v, lo), _mm_cmplt_epi8(v, hi)));
+		if (plain != 0xffff) {
+			len = n + __builtin_ctz(~plain);
+			n = len;
+			break;
+		}
+	}
+#endif
+	while (n < len && BETWEEN((uchar)s[n], 0x20, 0x7e))
+		n++;
+	if (!n)
+		return 0;
+	while (strescseq.len + n >= strescseq.siz) {
+		if (strescseq.siz > (SIZE_MAX - UTF_SIZ) / 2)
+			return 0;
+		strescseq.siz *= 2;
+		strescseq.buf = xrealloc(strescseq.buf, strescseq.siz);
+	}
+	memcpy(strescseq.buf + strescseq.len, s, n);
+	strescseq.len += n;
+	return n;
+}
+
 int
 twrite(const char *buf, int buflen, int show_ctrl)
 {
@@ -4882,6 +4922,9 @@ twrite(const char *buf, int buflen, int show_ctrl)
 			continue;
 		}
 #endif
+		if ((term.esc & ESC_STR) && !IS_SET(MODE_PRINT) &&
+		    (charsize = tputstr(buf + n, buflen - n)) > 0)
+			continue;
 		if (term.esc == (ESC_START|ESC_CSI) && !IS_SET(MODE_PRINT)) {
 			/*
 			 * The numbers and separators of a control sequence
