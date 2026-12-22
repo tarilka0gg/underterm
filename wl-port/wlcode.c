@@ -593,16 +593,45 @@ static const struct zwp_linux_dmabuf_feedback_v1_listener fblistener = {
 	.tranche_flags = fbflags,
 };
 
+/* Whether the compositor can be given memory in place (0 while that is not
+ * known: it is asked for once, at the first video, and known a frame later). */
+static int
+wdirectok(void)
+{
+	static int asked;
+
+	if (!xw.dmabuf)
+		return 0;
+	if (xw.direct < 0 && !asked) {
+		asked = 1;
+		zwp_linux_dmabuf_feedback_v1_add_listener(
+				zwp_linux_dmabuf_v1_get_default_feedback(xw.dmabuf),
+				&fblistener, NULL);
+	}
+	return xw.direct > 0;
+}
+
+/* The memory of a memfd as a dma-buf: -1 when that is not to be had. */
+static int
+wudmabuf(int memfd, size_t size)
+{
+	struct udmabuf_create c = { .memfd = memfd, .flags = UDMABUF_FLAGS_CLOEXEC, .size = size };
+	int dev, fd;
+
+	if ((dev = open("/dev/udmabuf", O_RDWR | O_CLOEXEC)) < 0)
+		return -1;
+	fd = ioctl(dev, UDMABUF_CREATE, &c);
+	close(dev);
+	return fd;
+}
+
 /* Whether this frame, of `rows` changed pixel rows, goes out in place. */
 static int
 wdirect(WBuf *b, int rows)
 {
-	struct zwp_linux_dmabuf_feedback_v1 *f;
 	struct zwp_linux_buffer_params_v1 *p;
-	struct udmabuf_create c = { .memfd = b->fd, .flags = UDMABUF_FLAGS_CLOEXEC };
 	struct timespec ts;
 	double t;
-	int dev;
 
 	if (!xw.direct || !xw.dmabuf)
 		return 0;
@@ -610,28 +639,13 @@ wdirect(WBuf *b, int rows)
 	t = ts.tv_sec + ts.tv_nsec / 1e9;
 	xw.stream = rows >= win.h / 4 && t - xw.streamt < 0.1 ? xw.stream + 1 : 0;
 	xw.streamt = t;
-	if (xw.stream < 8 || xw.covers)
+	if (xw.stream < 8 || xw.covers || !wdirectok())
 		return 0;
-	if (xw.direct < 0) {
-		/* asked for once, at the first video: known a frame later */
-		if (xw.stream == 8) {
-			f = zwp_linux_dmabuf_v1_get_default_feedback(xw.dmabuf);
-			zwp_linux_dmabuf_feedback_v1_add_listener(f, &fblistener, NULL);
-		}
-		return 0;
-	}
 	if (b->dma)
 		return 1;
 	if (b->dmareq || b->dmafd >= 0)
 		return 0;
-	if ((dev = open("/dev/udmabuf", O_RDWR | O_CLOEXEC)) < 0) {
-		xw.direct = 0;
-		return 0;
-	}
-	c.size = b->size;
-	b->dmafd = ioctl(dev, UDMABUF_CREATE, &c);
-	close(dev);
-	if (b->dmafd < 0) {
+	if ((b->dmafd = wudmabuf(b->fd, b->size)) < 0) {
 		xw.direct = 0;
 		return 0;
 	}
@@ -641,6 +655,221 @@ wdirect(WBuf *b, int rows)
 	/* DRM_FORMAT_XRGB8888 */
 	zwp_linux_buffer_params_v1_create(p, win.w, win.h, 0x34325258, 0);
 	return 0;
+}
+
+/*
+ * A video whose pictures a GPU draws (yt) needs nothing of us but its place:
+ * the program's own memory goes to the compositor as a second surface over
+ * the window, and the picture is put in the window by the compositor's GPU.
+ * Text could not be seen over it, so that is only done while there is none
+ * (tlay in term.c); otherwise the picture is drawn into the window as any
+ * other. Both surfaces change in the same frame.
+ *
+ * A surface starts and ends on whole units of the compositor, at a scale of
+ * 1.25 every fifth pixel. A layer larger than the picture is shown, with some
+ * of the blank margin the program left around it, or it would be resampled.
+ */
+static void
+lbufrelease(void *data, struct wl_buffer *buf)
+{
+	LBuf *l = data;
+
+	l->busy = 0;
+	if (!xw.lay) {
+		wl_buffer_destroy(l->buf);
+		memset(l, 0, sizeof(*l));
+	}
+}
+
+static const struct wl_buffer_listener lbuflistener = { .release = lbufrelease };
+
+static void
+lbufcreated(void *data, struct zwp_linux_buffer_params_v1 *p, struct wl_buffer *buf)
+{
+	LBuf *l = data;
+
+	zwp_linux_buffer_params_v1_destroy(p);
+	l->req = NULL;
+	l->buf = buf;
+	wl_buffer_add_listener(buf, &lbuflistener, l);
+}
+
+static void
+lbuffailed(void *data, struct zwp_linux_buffer_params_v1 *p)
+{
+	LBuf *l = data;
+
+	zwp_linux_buffer_params_v1_destroy(p);
+	memset(l, 0, sizeof(*l));
+	xw.direct = 0;
+}
+
+static const struct zwp_linux_buffer_params_v1_listener lbufparams = {
+	.created = lbufcreated,
+	.failed = lbuffailed,
+};
+
+/* Let go of those not used since `before`, but for what is still with the
+ * compositor (that one goes when it comes back, or later). */
+static void
+lbufexpire(double before)
+{
+	LBuf *l;
+
+	for (l = xw.lbufs; l < xw.lbufs + LEN(xw.lbufs); l++) {
+		if (!l->buf || l->busy || l == xw.lay || l->used >= before)
+			continue;
+		wl_buffer_destroy(l->buf);
+		memset(l, 0, sizeof(*l));
+	}
+}
+
+/* That memory for the compositor; NULL while it is not ready. */
+static LBuf *
+lbufget(const GrApart *a, int rows, double now)
+{
+	struct zwp_linux_buffer_params_v1 *p;
+	struct stat st;
+	LBuf *l, *new = NULL;
+	int fd;
+
+	if (fstat(a->fd, &st) < 0 || (int64_t)rows * a->stride * 4 > st.st_size)
+		return NULL;
+	for (l = xw.lbufs; l < xw.lbufs + LEN(xw.lbufs); l++) {
+		if (!l->buf && !l->req) {
+			new = new ? new : l;
+		} else if (l->ino == st.st_ino && l->dev == st.st_dev &&
+		           l->w == a->stride && l->h == rows) {
+			l->used = now;
+			return l->buf ? l : NULL;
+		}
+	}
+	if (!(l = new))
+		return NULL;
+	if ((fd = wudmabuf(a->fd, st.st_size)) < 0) {
+		xw.direct = 0;
+		return NULL;
+	}
+	l->dev = st.st_dev;
+	l->ino = st.st_ino;
+	l->w = a->stride;
+	l->h = rows;
+	l->used = now;
+	p = l->req = zwp_linux_dmabuf_v1_create_params(xw.dmabuf);
+	zwp_linux_buffer_params_v1_add_listener(p, &lbufparams, l);
+	zwp_linux_buffer_params_v1_add(p, fd, 0, 0, a->stride * 4, 0, 0);
+	close(fd);
+	/* DRM_FORMAT_ARGB8888 */
+	zwp_linux_buffer_params_v1_create(p, l->w, l->h, 0x34325241, 0);
+	return NULL;
+}
+
+/* The pixels from..to as whole units of the compositor: where they start and
+ * how many (*from and *to become the pixels those are). */
+static void
+wunits(int *from, int *to, int *at, int *len)
+{
+	int a = xw.scale, b = 120, t;
+
+	while (b)
+		t = a % b, a = b, b = t;
+	/* xw.scale / a pixels are 120 / a units */
+	t = xw.scale / a;
+	*from = *from / t * t;
+	*to = (*to + t - 1) / t * t;
+	*at = *from / t * (120 / a);
+	*len = (*to - *from) / t * (120 / a);
+}
+
+/*
+ * Have the compositor show this picture, its first cell at column x and row
+ * y, from the next frame on; fresh: it is another than in the last one.
+ * Returns whether it will. With no picture (0) the layer is taken away.
+ */
+int
+xlayer(uint32_t image_id, uint32_t placement_id, int x, int y, int cols,
+		int rows, int fresh)
+{
+	static uint32_t shown, shownplace;
+	struct wl_region *none;
+	struct timespec ts;
+	GrApart a;
+	LBuf *l;
+	double now;
+	int x0, y0, x1, y1, mx, my, wx, wy, ux, uy, uw, uh;
+
+	gr_layered_image = 0;
+	if (!image_id) {
+		if (xw.lay) {
+			xw.lay = NULL;
+			xw.laychange = 1;
+		}
+		return 0;
+	}
+	if (!xw.subcompositor || !xw.viewport || !wdirectok() ||
+	    !gr_apart(image_id, placement_id, cols, rows, win.cw, win.ch, &a))
+		return 0;
+	x0 = wx = win.hborderpx + x * win.cw;
+	y0 = wy = win.vborderpx + y * win.ch;
+	x1 = x0 + a.w;
+	y1 = y0 + a.h;
+	wunits(&x0, &x1, &ux, &uw);
+	wunits(&y0, &y1, &uy, &uh);
+	mx = a.origin % a.stride;
+	my = a.origin / a.stride;
+	if (wx - x0 > mx || x1 - wx - a.w > MIN(mx, a.stride - mx - a.w) ||
+	    wy - y0 > my || y1 - wy - a.h > my)
+		return 0;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	now = ts.tv_sec + ts.tv_nsec / 1e9;
+	lbufexpire(now - 1);
+	if (!(l = lbufget(&a, a.h + 2 * my, now)))
+		return 0;
+	gr_layered_image = image_id;
+	gr_layered_placement = placement_id;
+	if (!fresh && l == xw.lay && shown == image_id && shownplace == placement_id)
+		return 1;
+	shown = image_id;
+	shownplace = placement_id;
+
+	if (!xw.laysurface) {
+		xw.laysurface = wl_compositor_create_surface(xw.compositor);
+		xw.laysub = wl_subcompositor_get_subsurface(xw.subcompositor,
+				xw.laysurface, xw.surface);
+		xw.layport = wp_viewporter_get_viewport(xw.viewporter, xw.laysurface);
+		/* the pointer is the window's */
+		none = wl_compositor_create_region(xw.compositor);
+		wl_surface_set_input_region(xw.laysurface, none);
+		wl_region_destroy(none);
+	}
+	/* (it may reach past the window by less than a unit) */
+	xdg_surface_set_window_geometry(xw.xsurface, 0, 0, xw.lw, xw.lh);
+	wl_subsurface_set_position(xw.laysub, ux, uy);
+	wp_viewport_set_source(xw.layport, wl_fixed_from_int(mx - (wx - x0)),
+			wl_fixed_from_int(my - (wy - y0)),
+			wl_fixed_from_int(x1 - x0), wl_fixed_from_int(y1 - y0));
+	wp_viewport_set_destination(xw.layport, uw, uh);
+	xw.lay = l;
+	xw.laychange = 1;
+	return 1;
+}
+
+/* What xlayer said goes along with the window's frame. */
+static void
+wlaycommit(void)
+{
+	xw.laychange = 0;
+	if (!xw.laysurface)
+		return;
+	wl_surface_attach(xw.laysurface, xw.lay ? xw.lay->buf : NULL, 0, 0);
+	if (xw.lay) {
+		xw.lay->busy = 1;
+		wl_surface_damage_buffer(xw.laysurface, 0, 0, xw.lay->w, xw.lay->h);
+	}
+	wl_surface_commit(xw.laysurface);
+	if (!xw.lay)
+		lbufexpire(1e300);
 }
 
 /* The GPU is still reading it, though the compositor gave it back. */
@@ -695,6 +924,7 @@ static int
 wlspare(int free_them)
 {
 	WBuf *b;
+	LBuf *l;
 	int n = 0;
 
 	for (b = xw.bufs; b < xw.bufs + LEN(xw.bufs); b++) {
@@ -704,6 +934,11 @@ wlspare(int free_them)
 		if (free_them)
 			wbuffree(b);
 	}
+	/* a paused video's other pictures */
+	for (l = xw.lbufs; l < xw.lbufs + LEN(xw.lbufs); l++)
+		n += l->buf && !l->busy && l != xw.lay;
+	if (free_them)
+		lbufexpire(1e300);
 	return n;
 }
 
@@ -743,6 +978,8 @@ xresize(int col, int row)
 		xw.lh = (win.h * 120 + xw.scale - 1) / xw.scale;
 	if (xw.viewport)
 		wp_viewport_set_destination(xw.viewport, xw.lw, xw.lh);
+	if (xw.laysurface)
+		xdg_surface_set_window_geometry(xw.xsurface, 0, 0, xw.lw, xw.lh);
 
 	/* resize to new width */
 	xw.specbuf = xrealloc(xw.specbuf, col * sizeof(GlyphFontSpec));
@@ -882,8 +1119,17 @@ xfinishdraw(void)
 	int y, y0, rows = 0;
 
 	wmaterial(0, win.h);
-	if (!xw.dmgany || !xw.configured || b->busy)
+	if ((!xw.dmgany && !xw.laychange) || !xw.configured || b->busy)
 		return;
+	if (xw.laychange)
+		wlaycommit();
+	if (!xw.dmgany) {
+		/* a new picture in the layer, and the window as it was */
+		xw.framecb = wl_surface_frame(xw.surface);
+		wl_callback_add_listener(xw.framecb, &framelistener, NULL);
+		wl_surface_commit(xw.surface);
+		return;
+	}
 	/* all of it is shown: what was not drawn is brought up to date */
 	wsync(0, win.h);
 	for (o = xw.bufs; o < xw.bufs + LEN(xw.bufs); o++) {
@@ -1687,6 +1933,8 @@ regglobal(void *data, struct wl_registry *r, uint32_t name, const char *iface,
 {
 	if (!strcmp(iface, wl_compositor_interface.name))
 		xw.compositor = wl_registry_bind(r, name, &wl_compositor_interface, MIN(ver, 4));
+	else if (!strcmp(iface, wl_subcompositor_interface.name))
+		xw.subcompositor = wl_registry_bind(r, name, &wl_subcompositor_interface, 1);
 	else if (!strcmp(iface, wl_shm_interface.name))
 		xw.shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
 	else if (!strcmp(iface, xdg_wm_base_interface.name))

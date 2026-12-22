@@ -14,6 +14,17 @@ typedef struct {
 	int nstale;
 } WBuf;
 
+/* a program's picture as the compositor shows it (see xlayer) */
+typedef struct {
+	dev_t dev;     /* that memory */
+	ino_t ino;
+	struct zwp_linux_buffer_params_v1 *req;
+	struct wl_buffer *buf;
+	int w, h;
+	int busy;
+	double used;
+} LBuf;
+
 typedef struct {
 	struct wl_display *dpy;
 	Colormap cmap;
@@ -28,6 +39,7 @@ typedef struct {
 
 	struct wl_registry *registry;
 	struct wl_compositor *compositor;
+	struct wl_subcompositor *subcompositor;
 	struct wl_shm *shm;
 	struct zwp_linux_dmabuf_v1 *dmabuf;
 	int direct;    /* it may be used: -1 not known yet */
@@ -98,6 +110,13 @@ typedef struct {
 	int ttyup;
 	int need;               /* something happened that may need drawing */
 	int wantdraw;           /* a draw was put off until the compositor is ready */
+	/* the layer over the window with a program's picture */
+	struct wl_surface *laysurface;
+	struct wl_subsurface *laysub;
+	struct wp_viewport *layport;
+	LBuf lbufs[16];
+	LBuf *lay;              /* what it shows; NULL: it is not there */
+	int laychange;          /* since the last frame */
 	WBuf bufs[4];
 	WBuf *front;            /* the buffer the compositor has: the latest picture */
 	WBuf *back;             /* the buffer drawn in */

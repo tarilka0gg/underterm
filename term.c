@@ -4814,6 +4814,79 @@ rowimage(Line l, Line under)
 	return 0;
 }
 
+/*
+ * The picture under the text that the compositor puts over the window
+ * itself (xlayer): a video, drawn by a GPU and shown by one. Its rows of the
+ * window hold their background only, and nothing is done in them for a new
+ * picture.
+ */
+static struct {
+	int on, x, y, cols, rows;
+} laid;
+
+/* Whether nothing is to be seen over the picture put under the text last,
+ * nor another picture beside it. */
+static int
+tlaybare(void)
+{
+	int x, y, x1 = last.x + last.cols;
+	Line l, under;
+
+	if (term.scr || !last.valid || last.gen != undergen ||
+	    last.row != term.row || last.col != term.col ||
+	    x1 > term.col || last.y + last.rows > term.row || xoverlaid())
+		return 0;
+	if (!xmodeset(MODE_HIDE) && BETWEEN(term.c.y, last.y, last.y + last.rows - 1) &&
+	    BETWEEN(term.c.x, last.x - 1, x1))
+		return 0;
+	for (y = last.y; y < last.y + last.rows; y++) {
+		if (selectedrow(y))
+			return 0;
+		l = TLINE(y);
+		under = term.under[y];
+		for (x = last.x; x < x1; x++) {
+			if (l[x].u != ' ' || l[x].mode)
+				return 0;
+		}
+		for (x = 0; x < term.col; x++) {
+			if (x == last.x)
+				x = x1;
+			if (x < term.col && ((l[x].mode | under[x].mode) & ATTR_IMAGE))
+				return 0;
+		}
+	}
+	return 1;
+}
+
+/* Decide who shows the picture in the frame about to be drawn. */
+static void
+tlay(void)
+{
+	int on, y;
+
+	on = term.underany && tlaybare() &&
+		xlayer(last.image_id, last.placement_id, last.x, last.y,
+				last.cols, last.rows, term.dirty[last.y]);
+	if (!on && !laid.on)
+		return;
+	if (on && laid.on && laid.x == last.x && laid.y == last.y &&
+	    laid.cols == last.cols && laid.rows == last.rows)
+		return;
+	if (!on)
+		xlayer(0, 0, 0, 0, 0, 0, 0);
+	/* the rows it was in are drawn with their picture again, the rows it
+	 * is in now without */
+	for (y = laid.y; laid.on && y < MIN(laid.y + laid.rows, term.row); y++)
+		term.dirty[y] |= 1;
+	laid.on = on;
+	laid.x = last.x;
+	laid.y = last.y;
+	laid.cols = last.cols;
+	laid.rows = last.rows;
+	for (y = laid.y; on && y < laid.y + laid.rows; y++)
+		term.dirty[y] |= 1;
+}
+
 /* cell x of a row looks as it is shown */
 #define SHOWNSAME(l, sh, x) ((l)[x].u == (sh)[x].u && \
 		(l)[x].mode == (sh)[x].mode && (l)[x].fg == (sh)[x].fg && \
@@ -4845,10 +4918,14 @@ drawregion(int x1, int y1, int x2, int y2)
 		if (!term.dirty[y])
 			continue;
 		l = TLINE(y);
-		ext = selectedrow(y) || rowimage(l, tunderline(y));
+		if (laid.on && BETWEEN(y, laid.y, laid.y + laid.rows - 1))
+			ext = 2;	/* (nothing selected, no other picture) */
+		else
+			ext = selectedrow(y) || rowimage(l, tunderline(y));
 		from[y] = x1;
 		to[y] = x2;
-		if (term.dirty[y] == 1 && term.shownok[y] && !ext && !term.shownext[y]) {
+		if (term.dirty[y] == 1 && term.shownok[y] && ext != 1 &&
+		    ext == term.shownext[y]) {
 			sh = term.shown[y];
 			for (x = 0; x < term.col && SHOWNSAME(l, sh, x); x++)
 				;
@@ -4856,6 +4933,8 @@ drawregion(int x1, int y1, int x2, int y2)
 				term.dirty[y] = 0, softbot = -1;
 				continue;
 			}
+			if (ext)
+				goto whole;
 			/*
 			 * Only the cells from the first that changed to the last
 			 * are drawn, with as much on each side as reaches a
@@ -4875,6 +4954,7 @@ drawregion(int x1, int y1, int x2, int y2)
 			from[y] = MAX(x1, a);
 			to[y] = MIN(x2, b + 1);
 		}
+whole:
 		memcpy(term.shown[y], l, term.col * sizeof(Glyph));
 		term.shownok[y] = 1;
 		term.shownext[y] = ext;
@@ -4964,6 +5044,7 @@ draw(void)
 		pend.n = 0;
 	}
 	pend.over = 0;
+	tlay();
 	if (term.scr) {
 		/*
 		 * a scrolled view: screen rows are drawn lower than their

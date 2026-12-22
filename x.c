@@ -2396,6 +2396,27 @@ xtoasted(void)
 	return toast[0] || tfinding();
 }
 
+/* Whether anything at all is drawn over the text. */
+int
+xoverlaid(void)
+{
+#ifdef WAYLAND
+	if (xw.preedit && *xw.preedit)
+		return 1;
+#endif
+	return xtoasted() || hover.on;
+}
+
+#ifndef WAYLAND
+/* Whether the compositor puts this picture in the window: on X it does not. */
+int
+xlayer(uint32_t image_id, uint32_t placement_id, int x, int y, int cols,
+		int rows, int fresh)
+{
+	return 0;
+}
+#endif
+
 /* The search or the notice, over the bottom right of the text, in reversed
  * colours. */
 void

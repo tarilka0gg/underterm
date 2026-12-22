@@ -27,7 +27,7 @@ build over-row-check
 sed -n '/^wblend(/,/^#endif/{p}' wl-port/shim.c | sed '1i static inline uint32_t' >"$out/mask-row.h"
 sed -n '/^grwl_lerp(/,/^ \* For `count` pixels/p' wl-port/grwl.h | sed '1i static inline uint32_t' | head -n -2 >>"$out/mask-row.h"
 build mask-row-check
-build model-graphics "-g -fsanitize=address,undefined -fno-sanitize-recover=undefined" \
+build model-graphics "-D_GNU_SOURCE -g -fsanitize=address,undefined -fno-sanitize-recover=undefined" \
 	"$(pkg-config --cflags --libs pixman-1 libpng zlib)"
 
 # random escape-sequence streams: the screen must end the same as it always has

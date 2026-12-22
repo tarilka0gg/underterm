@@ -43,6 +43,22 @@ void gr_flush_rects(Drawable buf);
 /// Set while drawing the layer under the text: a missing picture is left out
 /// there instead of outlined.
 extern char gr_drawing_under;
+
+/// A picture in memory the compositor can show itself: the sender's sealed
+/// memfd, premultiplied BGRA, with a blank margin around the picture as wide
+/// as what lies before it (`origin % stride` pixels and `origin / stride`
+/// rows). In pixels.
+typedef struct {
+	int fd;
+	int w, h;
+	int stride, origin;
+} GrApart;
+/// Whether this placement, `cols` x `rows` cells of cw x ch pixels, shows such
+/// a picture whole, at its own size, from its top-left cell on.
+int gr_apart(uint32_t image_id, uint32_t placement_id, int cols, int rows,
+	     int cw, int ch, GrApart *out);
+/// The placement the compositor shows (0: none): not drawn into the window.
+extern uint32_t gr_layered_image, gr_layered_placement;
 /// Mark rows containing animations as dirty if it's time to redraw them. Must
 /// be called right after `gr_start_drawing`.
 void gr_mark_dirty_animations(int *dirty, int rows);

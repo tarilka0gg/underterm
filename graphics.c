@@ -277,6 +277,9 @@ typedef struct ImageFrame {
 	/// For a kept GR_FORMAT_PREMUL frame at offset 0: the shared memory
 	/// object, for the X server to map (0: none; always >= 3 otherwise).
 	int shm_fd;
+	/// Such a frame in a sealed memfd (see GrApart): pixels from row to row
+	/// and before the first one. Otherwise 0, its rows follow each other.
+	int shm_stride, shm_origin;
 } ImageFrame;
 
 static void gr_release_shared_frame(ImageFrame *frame);
@@ -2014,7 +2017,7 @@ static void gr_premultiply_alpha(DATA32 *data, size_t num_pixels) {
  * spent its time waiting on those reads). A kept mapping holds its object,
  * so the same device and inode are the same object.
  */
-#define GR_SHM_KEPT 6
+#define GR_SHM_KEPT 12
 static struct {
 	dev_t dev;
 	ino_t ino;
@@ -2158,12 +2161,57 @@ static int gr_keep_shared_frame(ImageFrame *frame, unsigned char *map,
 	return 1;
 }
 
+#ifdef WAYLAND
+/// Opens a sender's sealed memfd, named "/proc/<pid>/fd/<n>:<stride>:<origin>"
+/// instead of a shared memory object (in pixels, see GrApart). What programs
+/// write may come from anywhere, so nothing else is opened: only a file that
+/// has no name of its own and says it is underlay's, and it cannot shrink
+/// while it is read. -1: it is not one.
+static int gr_open_apart(const char *name, int w, int h, int *stride,
+			 int *origin) {
+	int pid, num, end = 0;
+	char path[64], link[64];
+	struct stat st;
+	if (sscanf(name, "/proc/%d/fd/%d:%d:%d%n", &pid, &num, stride, origin,
+		   &end) != 4 ||
+	    name[end] || pid <= 0 || num < 0 || w <= 0 || h <= 0 ||
+	    *stride <= 0 || *stride > 65536 || *origin < 0 ||
+	    *origin % *stride + (int64_t)w > *stride)
+		return -1;
+	snprintf(path, sizeof(path), "/proc/%d/fd/%d", pid, num);
+	ssize_t n = readlink(path, link, sizeof(link) - 1);
+	if (n < 0)
+		return -1;
+	link[n] = '\0';
+	if (strcmp(link, "/memfd:underlay (deleted)"))
+		return -1;
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+	if (fd < 0)
+		return -1;
+	int seals = fcntl(fd, F_GET_SEALS);
+	if (seals < 0 || !(seals & F_SEAL_SHRINK) || fstat(fd, &st) < 0 ||
+	    ((int64_t)*origin + (int64_t)*stride * (h - 1) + w) * 4 >
+		    st.st_size) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+#endif
+
 /// Converts a kept shared memory frame to premultiplied 0xAARRGGBB. Without
 /// branches, so the compiler can do several pixels at once.
 __attribute__((optimize("O3"))) static void
 gr_shm_to_argb(ImageFrame *frame, DATA32 *restrict to) {
 	const unsigned char *restrict pixels = frame->shm_pixels;
 	size_t n = (size_t)frame->data_pix_width * frame->data_pix_height;
+	if (frame->shm_stride) {
+		size_t w = frame->data_pix_width;
+		for (size_t y = 0; y < frame->data_pix_height; ++y)
+			memcpy(to + y * w,
+			       pixels + y * frame->shm_stride * 4, w * 4);
+		return;
+	}
 	if (frame->format == GR_FORMAT_PREMUL) {
 		memcpy(to, pixels, n * 4);
 		return;
@@ -2276,6 +2324,7 @@ static void gr_release_shared_frame(ImageFrame *frame) {
 	frame->shm_map = NULL;
 	frame->shm_pixels = NULL;
 	frame->shm_map_size = 0;
+	frame->shm_stride = 0;
 	if (frame->shm_fd) {
 		close(frame->shm_fd);
 		frame->shm_fd = 0;
@@ -2699,7 +2748,9 @@ Pixmap gr_load_pixmap(ImagePlacement *placement, int frameidx, int cw, int ch) {
 			     ((uintptr_t)frame->shm_pixels & 3) == 0;
 		pixmap = direct ? pixman_image_create_bits_no_clear(
 					  PIXMAN_a8r8g8b8, w, h,
-					  (uint32_t *)frame->shm_pixels, w * 4)
+					  (uint32_t *)frame->shm_pixels,
+					  (frame->shm_stride ? frame->shm_stride
+							     : w) * 4)
 				: gr_new_frame_pixmap(NULL, NULL, w, h);
 		if (pixmap) {
 			if (!direct)
@@ -3369,9 +3420,45 @@ static void gr_update_next_redraw_time(int row, Milliseconds next_redraw) {
 }
 
 char gr_drawing_under = 0;
+uint32_t gr_layered_image, gr_layered_placement;
+
+int gr_apart(uint32_t image_id, uint32_t placement_id, int cols, int rows,
+	     int cw, int ch, GrApart *out) {
+	ImagePlacement *placement =
+		gr_find_image_and_placement(image_id, placement_id);
+	if (!placement || !graphics_display_images || graphics_debug_mode)
+		return 0;
+	Image *img = placement->image;
+	ImageFrame *frame = gr_get_frame(img, 1);
+	if (!frame || !frame->shm_stride || !frame->shm_fd ||
+	    img->current_frame > 1)
+		return 0;
+	if (placement->scaled_cw != cw || placement->scaled_ch != ch) {
+		gr_unload_placement(placement);
+		placement->scaled_cw = cw;
+		placement->scaled_ch = ch;
+		gr_compute_pixmap_transformation(placement);
+	}
+	// as grwl_draw takes it: a few pixels less than its cells is its own
+	// size too
+	PixmapTransformation *tr = &placement->pixmap_transformation;
+	int w = frame->data_pix_width, h = frame->data_pix_height;
+	if (!gr_placement_is_unscaled(placement, frame) || tr->dst_x ||
+	    tr->dst_y || abs(w - tr->dst_w) > 3 || abs(h - tr->dst_h) > 3 ||
+	    w > cols * cw || h > rows * ch)
+		return 0;
+	gr_touch_placement(placement);
+	gr_touch_frame(frame);
+	*out = (GrApart){frame->shm_fd, w, h, frame->shm_stride,
+			 frame->shm_origin};
+	return 1;
+}
 
 /// Draws the given part of an image.
 static void gr_drawimagerect(Drawable buf, ImageRect *rect) {
+	if (gr_layered_image && rect->image_id == gr_layered_image &&
+	    rect->placement_id == gr_layered_placement)
+		return;
 	ImagePlacement *placement =
 		gr_find_image_and_placement(rect->image_id, rect->placement_id);
 	// If the image does not exist or image display is switched off, draw
@@ -4538,6 +4625,47 @@ static ImageFrame *gr_handle_transmit_command(GraphicsCommand *cmd) {
 		char *original_filename = gr_base64dec(cmd->payload, NULL);
 		GR_LOG("Loading image from shared memory %s\n",
 		       sanitized_filename(original_filename));
+#ifdef WAYLAND
+		int stride, origin, apart = -1;
+		if (frame->format == GR_FORMAT_PREMUL && !cmd->offset &&
+		    !strncmp(original_filename, "/proc/", 6))
+			apart = gr_open_apart(original_filename,
+					      frame->data_pix_width,
+					      frame->data_pix_height, &stride,
+					      &origin);
+		if (apart >= 0) {
+			free(original_filename);
+			size_t len = ((size_t)origin +
+				      (size_t)stride *
+					      (frame->data_pix_height - 1) +
+				      frame->data_pix_width) * 4;
+			void *map = gr_shm_map(apart, len, 0);
+			if (map == MAP_FAILED ||
+			    !gr_keep_shared_frame(
+				    frame, map, len,
+				    (unsigned char *)map + (size_t)origin * 4)) {
+				if (map != MAP_FAILED)
+					gr_shm_unmap(map, len);
+				close(apart);
+				frame->status = STATUS_UPLOADING_ERROR;
+				frame->uploading_failure = ERROR_CANNOT_OPEN_SHM;
+				gr_reporterror_cmd(
+					cmd, "EINVAL: not a whole picture");
+				return frame;
+			}
+			frame->shm_fd = apart;
+			frame->shm_stride = stride;
+			frame->shm_origin = origin;
+			gr_schedule_image_redraw(frame->image);
+			gr_reportsuccess_frame(frame);
+			if (frame->image->query_id) {
+				gr_delete_image(frame->image);
+				return NULL;
+			}
+			gr_check_limits();
+			return frame;
+		}
+#endif
 		// Open the shared memory object.
 		int fd = shm_open(original_filename, O_RDONLY, 0);
 		if (fd == -1) {

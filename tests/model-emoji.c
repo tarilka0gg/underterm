@@ -16,6 +16,8 @@ void xflushunder(void) {}
 void xfinishdraw(void) {}
 void xdrawtoast(void) {}
 int xtoasted(void) { return 0; }
+int xoverlaid(void) { return 0; }
+int xlayer(uint32_t a, uint32_t b, int c, int d, int e, int f, int g) { return 0; }
 void xfinishimagedraw(void) {}
 void xstartimagedraw(int *a, int b) {}
 int xgetcolor(int a, unsigned char *b, unsigned char *c, unsigned char *d) { return 1; }
