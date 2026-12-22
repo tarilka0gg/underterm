@@ -145,6 +145,23 @@ main(void)
 	snprintf(path, sizeof(path), "/dev/shm/%s", name);
 	unlink(path);
 
+	/* a picture in pieces: the answer comes with the last, and is for the
+	 * whole of it; the pieces after the first have no id */
+	is("no answer to the first piece", !*say("Ga=T,i=5,p=6,f=24,s=2,v=1,m=1;AAAA"));
+	is("the answer to the last", strstr(say("Gm=0;AAAA"), "i=5,p=6;OK") != NULL);
+	say("Ga=T,i=5,f=24,s=3,v=1,m=1;AAAA");
+	is("no answer to one between", !*say("Gm=1;AAAA"));
+	is("an error is told too", strstr(say("Gm=0;"), "i=5;E") != NULL);
+	say("Ga=T,i=5,q=1,f=24,s=2,v=1,m=1;AAAA");
+	is("no OK when not wanted", !*say("Gm=0;AAAA"));
+	say("Ga=T,i=5,q=2,f=24,s=3,v=1,m=1;AAAA");
+	is("nor an error", !*say("Gm=0;AAAA"));
+	say("Ga=T,i=5,f=24,s=2,v=1,m=1;AAAA");
+	is("nor when a later piece says so", !*say("Gm=0,q=2;AAAA"));
+	say("Ga=T,f=24,s=2,v=1,m=1;AAAA");
+	is("nor for a picture without an id", !*say("Gm=0;AAAA"));
+	say("Ga=d,d=I,i=5");
+
 	/* sizes no picture has */
 	BAD("negative size", "Ga=T,i=4,f=24,s=-2147483648,v=2;AAAA");
 	BAD("huge size", "Ga=T,i=4,f=24,s=2147483647,v=2147483647;AAAA");

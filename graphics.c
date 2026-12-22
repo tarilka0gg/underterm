@@ -3848,6 +3848,8 @@ typedef struct {
 	char action;
 	/// 'q=', 1 to suppress OK response, 2 to suppress errors too.
 	int quiet;
+	/// 'q=' as it was given, where `quiet` was raised for want of an id.
+	int quiet_said;
 	/// 'f=', use 24 or 32 for raw pixel data, 100 to autodetect with
 	/// imlib2. If 'f=0', will try to load with imlib2, then fallback to
 	/// 32-bit pixel data.
@@ -4547,6 +4549,7 @@ static ImageFrame *gr_handle_transmit_command(GraphicsCommand *cmd) {
 	if (!cmd->transmission_medium)
 		cmd->transmission_medium = 'd';
 
+	int unnamed = !cmd->image_id && !cmd->image_number;
 	// If neither id, nor image number is specified, and the transmission
 	// medium is 'd' (or unspecified), and there is an active direct upload,
 	// this is a continuation of the upload.
@@ -4588,6 +4591,10 @@ static ImageFrame *gr_handle_transmit_command(GraphicsCommand *cmd) {
 			// This is a continuation of the previous transmission.
 			cmd->is_direct_transmission_continuation = 1;
 			cmd->image_id = frame->image->image_id;
+			// The answer comes with the last piece, if the first one
+			// asked for it.
+			if (unnamed)
+				cmd->quiet = MAX(cmd->quiet_said, frame->quiet);
 			gr_append_data(frame, cmd->payload, cmd->more);
 			return frame;
 		}
@@ -5026,7 +5033,9 @@ static void gr_handle_animation_control_command(GraphicsCommand *cmd) {
 static void gr_handle_command(GraphicsCommand *cmd) {
 	if (!cmd->image_id && !cmd->image_number) {
 		// If there is no image id or image number, nobody expects a
-		// response, so set quiet to 2.
+		// response, so set quiet to 2. (The next piece of a picture has
+		// no id either: gr_handle_transmit_command sees to that.)
+		cmd->quiet_said = cmd->quiet;
 		cmd->quiet = 2;
 	}
 
