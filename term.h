@@ -121,7 +121,6 @@ void tsetdirtattr(int);
 void ttyhangup(void);
 int ttynew(const char *, char *, const char *, char **);
 size_t ttyread(void);
-int ttywaitfd(int *);
 void ttyresize(int, int);
 void ttywrite(const char *, size_t, int);
 int ttyflush(void);

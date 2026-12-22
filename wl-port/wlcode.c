@@ -1685,8 +1685,7 @@ void
 run(void)
 {
 	fd_set rfd, wset;
-	int wfd = wl_display_get_fd(xw.dpy), ttyfd, xev, drawing, maxfd, n, trim,
-	    infd, ttyin;
+	int wfd = wl_display_get_fd(xw.dpy), ttyfd, xev, drawing, maxfd, n, trim;
 	struct timespec seltv, *tv, now, lastblink, trigger;
 	double timeout;
 	uint64_t expired;
@@ -1706,12 +1705,8 @@ run(void)
 		if (wl_display_flush(xw.dpy) < 0 && errno != EAGAIN)
 			die("the connection to the compositor was lost\n");
 
-		/* the tty, or what is read from it by another thread */
-		infd = ttywaitfd(&ttyin);
-		maxfd = MAX(maxfd, infd);
-
 		FD_ZERO(&rfd);
-		FD_SET(infd, &rfd);
+		FD_SET(ttyfd, &rfd);
 		FD_SET(wfd, &rfd);
 		FD_SET(xw.repfd, &rfd);
 		if (userwatch >= 0)
@@ -1738,10 +1733,6 @@ run(void)
 		seltv.tv_sec = timeout / 1E3;
 		seltv.tv_nsec = 1E6 * (timeout - 1E3 * seltv.tv_sec);
 		tv = timeout >= 0 ? &seltv : NULL;
-		if (ttyin) {
-			seltv = (struct timespec){0};
-			tv = &seltv;
-		}
 
 		if ((n = pselect(maxfd+1, &rfd, &wset, NULL, tv, NULL)) < 0) {
 			wl_display_cancel_read(xw.dpy);
@@ -1750,11 +1741,9 @@ run(void)
 			die("select failed: %s\n", strerror(errno));
 		}
 		clock_gettime(CLOCK_MONOTONIC, &now);
-		if (FD_ISSET(infd, &rfd))
-			ttyin = 1;
 		if (trim) {
 			timeout = -1;
-			if (n == 0 && !ttyin) {
+			if (n == 0) {
 				wl_display_cancel_read(xw.dpy);
 				wlspare(1);
 				continue;
@@ -1778,7 +1767,7 @@ run(void)
 
 		if (FD_ISSET(ttyfd, &wset))
 			ttyflush();
-		if (ttyin)
+		if (FD_ISSET(ttyfd, &rfd))
 			ttyread();
 		if (userwatch >= 0 && FD_ISSET(userwatch, &rfd)) {
 			wluserfiles();
@@ -1793,7 +1782,7 @@ run(void)
 		 * frame was shown, a buffer is free again): drawing on each
 		 * of those would bring the next one, for ever.
 		 */
-		if (n > 0 && !xev && !drawing && !ttyin)
+		if (n > 0 && !xev && !drawing && !FD_ISSET(ttyfd, &rfd))
 			continue;
 
 		/*
@@ -1807,7 +1796,7 @@ run(void)
 		 * maximum latency intervals during `cat huge.txt`, and perfect
 		 * sync with periodic updates from animations/key-repeats/etc.
 		 */
-		if (ttyin || xev) {
+		if (FD_ISSET(ttyfd, &rfd) || xev) {
 			if (!drawing) {
 				trigger = now;
 				drawing = 1;
