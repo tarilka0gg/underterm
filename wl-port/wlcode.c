@@ -963,6 +963,8 @@ xresize(int col, int row)
 	xw.buf = xw.back->img;
 	xw.dmg = xrealloc(xw.dmg, win.h);
 	memset(xw.dmg, 0, win.h);
+	xw.unseen = xrealloc(xw.unseen, win.h);
+	memset(xw.unseen, 0, win.h);
 	pendx1 = xrealloc(pendx1, win.h * sizeof(*pendx1));
 	pendx2 = xrealloc(pendx2, win.h * sizeof(*pendx2));
 	pendc = xrealloc(pendc, win.h * sizeof(*pendc));
@@ -1116,7 +1118,7 @@ void
 xfinishdraw(void)
 {
 	WBuf *b = xw.back, *o;
-	int y, y0, rows = 0;
+	int y, y0, rows = 0, direct;
 
 	wmaterial(0, win.h);
 	if ((!xw.dmgany && !xw.laychange) || !xw.configured || b->busy)
@@ -1144,7 +1146,21 @@ xfinishdraw(void)
 	}
 	for (y = 0; y < win.h; y++)
 		rows += xw.dmg[y];
-	wl_surface_attach(xw.surface, wdirect(b, rows) ? b->dma : b->buf, 0, 0);
+	/*
+	 * A frame given in place is not in the copy the compositor keeps of
+	 * those it copies: the next of these brings the rows it missed, or
+	 * what the window showed before comes back in them.
+	 */
+	direct = wdirect(b, rows);
+	for (y = 0; y < win.h; y++) {
+		if (direct)
+			xw.unseen[y] |= xw.dmg[y];
+		else
+			xw.dmg[y] |= xw.unseen[y];
+	}
+	if (!direct)
+		memset(xw.unseen, 0, win.h);
+	wl_surface_attach(xw.surface, direct ? b->dma : b->buf, 0, 0);
 	for (y = 0; y < win.h; y++) {
 		if (!xw.dmg[y])
 			continue;
