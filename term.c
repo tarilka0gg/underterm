@@ -990,12 +990,242 @@ ttynew(const char *line, char *cmd, const char *out, char **args)
 	return cmdfd;
 }
 
+#ifdef TTYPUMP
+/*
+ * While a program prints a lot, a second thread does nothing but read the
+ * tty into a ring, and this one takes it from there: the kernel hands text
+ * on in small pieces, slowly, and that time is no longer added to the time
+ * of handling it. The thread sleeps whenever the output is not a flood
+ * (PUMPRATE bytes in PUMPMS), and then all is read as without it.
+ *
+ * The ring's memory is mapped twice in a row, so a piece of it never has to
+ * be cut at the end. head counts the bytes put in, tail those taken out.
+ */
+#include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
+
+#ifndef PUMPSIZ
+#define PUMPSIZ  (1 << 18)
+#define PUMPRATE 65536
+#define PUMPMS   5
+#endif
+#define PUMPSOME 4096     /* worth waking up for */
+
+static struct {
+	uchar *ring;
+	atomic_size_t head, tail;
+	atomic_int on;      /* the thread is reading */
+	atomic_int waits;   /* the terminal sleeps until datafd says something */
+	atomic_int full;    /* the thread sleeps until roomfd does */
+	int startfd, datafd, roomfd;
+	/* the terminal's own */
+	int used;           /* text comes from the ring */
+	int failed;
+	size_t stuck;       /* bytes left that are no whole character yet */
+} pump;
+
+static void
+pumptell(int fd)
+{
+	uint64_t one = 1;
+
+	while (write(fd, &one, sizeof(one)) < 0 && errno == EINTR)
+		;
+}
+
+static void
+pumphear(int fd)
+{
+	uint64_t n;
+
+	while (read(fd, &n, sizeof(n)) < 0 && errno == EINTR)
+		;
+}
+
+static size_t
+pumpleft(void)
+{
+	return atomic_load(&pump.head) - atomic_load(&pump.tail);
+}
+
+static void *
+pumprun(void *arg)
+{
+	struct pollfd p = { cmdfd, POLLIN, 0 };
+	const struct timespec soon = { 0, 50000 }, quiet = { 0, 3000000 };
+	size_t head, room;
+	ssize_t r;
+	int n;
+
+	(void)arg;
+	for (;;) {
+		pumphear(pump.startfd);
+		for (;;) {
+			head = atomic_load_explicit(&pump.head, memory_order_relaxed);
+			room = PUMPSIZ - (head - atomic_load(&pump.tail));
+			if (room < PUMPSOME) {
+				atomic_store(&pump.full, 1);
+				if (PUMPSIZ - pumpleft() < PUMPSOME)
+					pumphear(pump.roomfd);
+				atomic_store(&pump.full, 0);
+				continue;
+			}
+			r = read(cmdfd, pump.ring + head % PUMPSIZ, room);
+			if (r > 0) {
+				atomic_store(&pump.head, head + r);
+				if (atomic_load(&pump.waits) && pumpleft() >= PUMPSOME &&
+				    atomic_exchange(&pump.waits, 0))
+					pumptell(pump.datafd);
+				continue;
+			}
+			if (r < 0 && errno == EINTR)
+				continue;
+			if (r == 0 || errno != EAGAIN)
+				break; /* the terminal finds out itself */
+			if ((n = ppoll(&p, 1, &soon, NULL)) == 0) {
+				if (pumpleft() && atomic_exchange(&pump.waits, 0))
+					pumptell(pump.datafd);
+				n = ppoll(&p, 1, &quiet, NULL);
+			}
+			if (n == 0)
+				break;
+		}
+		atomic_store(&pump.on, 0);
+		if (atomic_exchange(&pump.waits, 0))
+			pumptell(pump.datafd);
+	}
+	return NULL;
+}
+
+static int
+pumpmake(void)
+{
+	pthread_t t;
+	pthread_attr_t a;
+	sigset_t all, old;
+	uchar *m;
+	int fd, ok;
+
+	pump.startfd = eventfd(0, EFD_CLOEXEC);
+	pump.roomfd = eventfd(0, EFD_CLOEXEC);
+	pump.datafd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	fd = memfd_create("tty", MFD_CLOEXEC);
+	if (pump.startfd < 0 || pump.roomfd < 0 || pump.datafd < 0 || fd < 0 ||
+	    ftruncate(fd, PUMPSIZ) < 0)
+		return 0;
+	m = mmap(NULL, 2 * PUMPSIZ, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (m == MAP_FAILED ||
+	    mmap(m, PUMPSIZ, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
+	         fd, 0) == MAP_FAILED ||
+	    mmap(m + PUMPSIZ, PUMPSIZ, PROT_READ | PROT_WRITE,
+	         MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED)
+		return 0;
+	close(fd);
+	/* signals are the first thread's */
+	sigfillset(&all);
+	pthread_sigmask(SIG_SETMASK, &all, &old);
+	pthread_attr_init(&a);
+	pthread_attr_setstacksize(&a, 1 << 16);
+	pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+	ok = pthread_create(&t, &a, pumprun, NULL) == 0;
+	pthread_attr_destroy(&a);
+	pthread_sigmask(SIG_SETMASK, &old, NULL);
+	if (ok)
+		pump.ring = m;
+	return ok;
+}
+
+/* From here on the thread reads; the len bytes at s come before all that. */
+static int
+pumpstart(const char *s, int len)
+{
+	size_t tail = atomic_load(&pump.tail);
+
+	if (pump.failed || (!pump.ring && (pump.failed = !pumpmake())))
+		return 0;
+	memcpy(pump.ring + tail % PUMPSIZ, s, len);
+	atomic_store(&pump.head, tail + len);
+	pump.stuck = 0;
+	pump.used = 1;
+	atomic_store(&pump.on, 1);
+	pumptell(pump.startfd);
+	return 1;
+}
+
+/* Handles what is in the ring. Once the thread has stopped and all is taken,
+ * the start of a character left over goes to rest: its length, or -1. */
+static int
+pumpread(char *rest)
+{
+	size_t tail = atomic_load(&pump.tail), left, done = 0;
+	int n, on;
+
+	for (;;) {
+		on = atomic_load(&pump.on);
+		left = atomic_load(&pump.head) - tail;
+		if (left <= pump.stuck || (done && on && left < PUMPSOME) ||
+		    done >= PUMPSIZ)
+			break;
+		n = twrite((char *)pump.ring + tail % PUMPSIZ, MIN(left, PUMPSIZ / 8), 0);
+		pump.stuck = n ? 0 : left;
+		tail += n;
+		done += n;
+		atomic_store(&pump.tail, tail);
+		if (PUMPSIZ - left + n >= PUMPSIZ / 2 && atomic_exchange(&pump.full, 0))
+			pumptell(pump.roomfd);
+	}
+	if (on || left > pump.stuck)
+		return -1;
+	memcpy(rest, pump.ring + tail % PUMPSIZ, left);
+	atomic_store(&pump.tail, tail + left);
+	pump.used = 0;
+	return left;
+}
+#endif
+
+/*
+ * For the main loop: the descriptor that tells when there is something for
+ * ttyread, and in *now whether there is already.
+ */
+int
+ttywaitfd(int *now)
+{
+	*now = 0;
+#ifdef TTYPUMP
+	if (pump.used) {
+		atomic_store(&pump.waits, 1);
+		if (!atomic_load(&pump.on) || pumpleft() >= pump.stuck + PUMPSOME) {
+			atomic_store(&pump.waits, 0);
+			*now = 1;
+		}
+		return pump.datafd;
+	}
+#endif
+	return cmdfd;
+}
+
 size_t
 ttyread(void)
 {
 	static char buf[BUFSIZ];
 	static int buflen = 0;
 	int ret, written, first = 0, turn;
+#ifdef TTYPUMP
+	static struct timespec since;
+	static size_t flood;
+	struct timespec now;
+
+	if (pump.used) {
+		atomic_store(&pump.waits, 0);
+		pumphear(pump.datafd);
+		if ((ret = pumpread(buf)) >= 0)
+			buflen = ret;
+		return 1;
+	}
+#endif
 
 	/*
 	 * A program that prints a lot is read here a few hundred bytes at a
@@ -1021,6 +1251,9 @@ ttyread(void)
 
 		if (!turn)
 			first = ret;
+#ifdef TTYPUMP
+		flood += ret;
+#endif
 		buflen += ret;
 		written = twrite(buf, buflen, 0);
 		buflen -= written;
@@ -1028,6 +1261,16 @@ ttyread(void)
 		if (buflen > 0)
 			memmove(buf, buf + written, buflen);
 	}
+#ifdef TTYPUMP
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	if (cmdnb && flood >= PUMPRATE && TIMEDIFF(now, since) <= PUMPMS &&
+	    pumpstart(buf, buflen))
+		buflen = 0;
+	if (flood >= PUMPRATE || TIMEDIFF(now, since) > PUMPMS) {
+		since = now;
+		flood = 0;
+	}
+#endif
 	return first;
 }
 
@@ -1661,7 +1904,7 @@ hpack(PRow *p, const Glyph *l, int len)
 	static uchar *buf;
 	static int bufcap;
 	const Glyph *g, *b;
-	uchar *o, *f, *e, lk[25];
+	uchar *o, *f, *e;
 	ushort m0;
 	uint64_t u, k0, k1, w0, w1, pk0, pk1;
 	int i, n, need, pair, fl, c;
@@ -1685,8 +1928,9 @@ hpack(PRow *p, const Glyph *l, int len)
 		/* the run's looks as two words, its flags as the header has them */
 		k0 = (hword(b, 4) & ~(uint64_t)0xffff) | m0;
 		k1 = hword(b, 12);
-		/* the header but its count, known before the cells are */
-		e = lk;
+		/* the header, with room as if the count were under 128 */
+		f = o;
+		e = f + 2;
 		fl = 0;
 		if (k0 != pk0 || k1 != pk1)
 			fl = ((ushort)k0 != (ushort)pk0) |
@@ -1704,9 +1948,7 @@ hpack(PRow *p, const Glyph *l, int len)
 			e = hput(e, b->decor);
 		if (fl & 16)
 			e = hput(e, b->link);
-		/* room for it as if the count were under 128 */
-		f = o;
-		o += 2 + (e - lk);
+		o = e;
 		for (n = 0; i < len && n < 0x7fff; i++, n++) {
 			g = &l[i];
 			w0 = hword(g, 4);
@@ -1741,13 +1983,11 @@ hpack(PRow *p, const Glyph *l, int len)
 		/* a longer run's count takes a byte or two more */
 		if (n >= 0x80) {
 			c = n >= 0x4000 ? 2 : 1;
-			memmove(f + 2 + (e - lk) + c, f + 2 + (e - lk),
-			        o - (f + 2 + (e - lk)));
+			memmove(f + 2 + c, f + 2, o - (f + 2));
 			o += c;
 		}
 		f[0] = fl;
-		f = hput(f + 1, n);
-		memcpy(f, lk, e - lk);
+		hput(f + 1, n);
 		pk0 = k0;
 		pk1 = k1;
 	}
@@ -3401,7 +3641,9 @@ csidump(void)
 void
 csireset(void)
 {
-	memset(&csiescseq, 0, sizeof(csiescseq));
+	/* all but the text, which is only read as far as len */
+	memset((char *)&csiescseq + offsetof(CSIEscape, len), 0,
+			sizeof(csiescseq) - offsetof(CSIEscape, len));
 }
 
 void
@@ -4211,6 +4453,54 @@ check_control_code:
 }
 
 /*
+ * A control sequence (ESC [ ... letter) that is all there, done in one go as
+ * tputc would byte by byte. Returns its length; 0 when it is not whole, has
+ * anything unusual in it, or is not one: then it is tputc's.
+ */
+static int
+tputcsi(const char *s, int len)
+{
+	int arg[ESC_ARG_SIZ], narg = 0, v = 0, n;
+	uint32_t sub = 0;
+	uchar c;
+
+	if (len < 3 || s[0] != '\033' || s[1] != '[' || term.esc || IS_SET(MODE_PRINT))
+		return 0;
+	len = MIN(len, (int)sizeof(csiescseq.buf) - 4);
+	/* colours, most of them: read as csiparse does, but on the way */
+	for (n = 2; n < len; n++) {
+		c = s[n];
+		if (BETWEEN(c, '0', '9')) {
+			v = MIN(v * 10 + (c - '0'), 65535);
+			continue;
+		}
+		if (c != ';' && c != ':' && c != 'm')
+			break;
+		if (narg < ESC_ARG_SIZ)
+			arg[narg++] = v;
+		if (c == 'm') {
+			if (complaining())
+				break;
+			tsetattr(arg, sub, narg);
+			return n + 1;
+		}
+		if (c == ':' && narg < ESC_ARG_SIZ)
+			sub |= 1u << narg;
+		v = 0;
+	}
+	for (; n < len && BETWEEN((uchar)s[n], 0x20, 0x3f); n++)
+		;
+	if (n >= len || !BETWEEN((uchar)s[n], 0x40, 0x7e))
+		return 0;
+	csireset();
+	memcpy(csiescseq.buf, s + 2, n - 1);
+	csiescseq.len = n - 1;
+	csiparse();
+	csihandle();
+	return n + 1;
+}
+
+/*
  * What tputc would make of a character past ASCII: 1 or 2 for one that is
  * just written into that many cells, 3 for anything else (combining, an
  * image's placeholder or its diacritics). Worked out once per character.
@@ -4249,6 +4539,8 @@ tputrun(const char *s, int len)
 	const uchar *b = (const uchar *)s;
 	int x = term.c.x, y = term.c.y, i, n, w;
 	int utf8 = IS_SET(MODE_UTF8);
+	/* a cell's looks: the 16 bytes after its character */
+	uint64_t w0 = hword(&term.c.attr, 4), w1 = hword(&term.c.attr, 12);
 	Rune u = 0, last = 0;
 	Line line;
 
@@ -4295,8 +4587,9 @@ tputrun(const char *s, int len)
 			line[x+1].u = '\0';
 			line[x+1].mode = ATTR_WDUMMY;
 		}
-		line[x] = term.c.attr;
 		line[x].u = last = u;
+		memcpy((char *)&line[x] + 4, &w0, 8);
+		memcpy((char *)&line[x] + 12, &w1, 8);
 		if (w == 2)
 			line[x].mode |= ATTR_WIDE;
 	}
@@ -4322,8 +4615,12 @@ twrite(const char *buf, int buflen, int show_ctrl)
 
 	for (n = 0; n < buflen; n += charsize) {
 #ifndef NO_ASCII_FAST
-		if ((charsize = tputrun(buf + n, buflen - n)) > 0)
+		if (buf[n] == '\033' && !show_ctrl) {
+			if ((charsize = tputcsi(buf + n, buflen - n)) > 0)
+				continue;
+		} else if ((charsize = tputrun(buf + n, buflen - n)) > 0) {
 			continue;
+		}
 #endif
 		if (term.esc == (ESC_START|ESC_CSI) && !IS_SET(MODE_PRINT)) {
 			/*
