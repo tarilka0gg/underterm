@@ -128,3 +128,7 @@ typedef struct {
 
 /// The result of a graphics command.
 extern GraphicsCommandResult graphics_command_result;
+
+#ifdef WAYLAND
+extern int grwl_textover; /* wl-port/grwl.h */
+#endif

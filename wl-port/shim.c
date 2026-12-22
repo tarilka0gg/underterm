@@ -200,6 +200,15 @@ wdeferrect(const XftColor *c, int x, int y, unsigned int w, unsigned int h)
 	}
 	if (x1 >= x2 || y1 >= y2)
 		return;
+	/* the span to the left goes on, in the same colour: one longer span */
+	for (yy = y1; yy < y2 && pendx2[yy] == x1 && pendx1[yy] < x1 &&
+			pendc[yy] == (c->pixel | 0xff000000); yy++)
+		;
+	if (yy == y2) {
+		for (yy = y1; yy < y2; yy++)
+			pendx2[yy] = x2;
+		return;
+	}
 	/* brings the rows up to date, and paints what was put off there */
 	wsync(y1, y2);
 	for (yy = y1; yy < y2; yy++) {
@@ -316,6 +325,54 @@ wblend(uint32_t f, uint32_t d, uint32_t a)
 	return 0xff000000 | rb | g;
 }
 
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#define WMASK_AVX2 1
+/* A glyph's row of n coverages in colour f over the pixels p, each as wblend
+ * does it, eight at a time: over a picture no two pixels are the same, and
+ * over a flat colour it is no slower than looking them up. */
+__attribute__((target("avx2")))
+static void
+wmaskrow_avx2(uint32_t *p, const unsigned char *m, int n, uint32_t f)
+{
+	const __m256i low = _mm256_set1_epi32(0xff00ff), half = _mm256_set1_epi16(0x80);
+	const __m256i frb = _mm256_set1_epi32((int)(f & 0xff00ff));
+	const __m256i fg = _mm256_set1_epi32((int)(f >> 8 & 0xff));
+	const __m256i top = _mm256_set1_epi32((int)0xff000000), full = _mm256_set1_epi16(255);
+	const __m256i nth = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+	__m256i a, k, d, rb, g, some;
+	uint64_t cov;
+	int i;
+
+	for (; n > 0; n -= 8, p += 8, m += 8) {
+		if (n >= 8) {
+			memcpy(&cov, m, 8);
+		} else {
+			for (cov = 0, i = 0; i < n; i++)
+				cov |= (uint64_t)m[i] << (8 * i);
+		}
+		if (!cov)
+			continue;
+		a = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)cov));
+		/* the pixels it covers at all: the others stay as they are,
+		 * and are not read past the row's end */
+		some = _mm256_cmpgt_epi32(a, _mm256_setzero_si256());
+		if (n < 8)
+			some = _mm256_and_si256(some, _mm256_cmpgt_epi32(_mm256_set1_epi32(n), nth));
+		a = _mm256_or_si256(a, _mm256_slli_epi32(a, 16));
+		k = _mm256_sub_epi16(full, a);
+		d = _mm256_maskload_epi32((const int *)p, some);
+		rb = _mm256_add_epi16(_mm256_add_epi16(_mm256_mullo_epi16(frb, a),
+				_mm256_mullo_epi16(_mm256_and_si256(d, low), k)), half);
+		g = _mm256_add_epi16(_mm256_add_epi16(_mm256_mullo_epi16(fg, a),
+				_mm256_mullo_epi16(_mm256_and_si256(_mm256_srli_epi32(d, 8), low), k)), half);
+		rb = _mm256_srli_epi16(_mm256_add_epi16(rb, _mm256_srli_epi16(rb, 8)), 8);
+		g = _mm256_slli_epi32(_mm256_srli_epi16(_mm256_add_epi16(g, _mm256_srli_epi16(g, 8)), 8), 8);
+		_mm256_maskstore_epi32((int *)p, some, _mm256_or_si256(top, _mm256_or_si256(rb, g)));
+	}
+}
+#endif
+
 /*
  * Text is mostly one colour on one colour: what each coverage gives for
  * such a pair is worked out once, and a glyph is then put by looking its
@@ -357,7 +414,7 @@ XftDrawGlyphFontSpec(XftDraw *d, const XftColor *c,
 {
 	uint32_t *bits = pixman_image_get_data(xw.buf), *p, fg, bg, dpx, a;
 	const unsigned char *mask, *m;
-	WLut *lut;
+	WLut *lut = NULL;
 	WGlyph *g;
 	int i, x, y, gx, gy, x0, y0, x1, y1, stride;
 	int cx0 = clipped ? clipbox.x1 : 0, cy0 = clipped ? clipbox.y1 : 0;
@@ -366,9 +423,20 @@ XftDrawGlyphFontSpec(XftDraw *d, const XftColor *c,
 	if (cx0 >= cx1 || cy0 >= cy1)
 		return;
 	fg = (c->pixel & 0xffffff) | 0xff000000;
-	/* the corner of what is drawn in is of the background, as a rule */
-	bg = bits[(size_t)cy0 * win.w + cx0] | 0xff000000;
-	lut = wlut(fg, bg);
+#ifdef WMASK_AVX2
+	static int avx2 = -1;
+
+	if (avx2 < 0)
+		avx2 = __builtin_cpu_supports("avx2") != 0;
+	if (avx2)
+		bg = 0;
+	else
+#endif
+	{
+		/* the corner of what is drawn in is of the background, as a rule */
+		bg = bits[(size_t)cy0 * win.w + cx0] | 0xff000000;
+		lut = wlut(fg, bg);
+	}
 
 	for (i = 0; i < len; i++) {
 		g = wglyph(specs[i].font, specs[i].glyph);
@@ -392,6 +460,12 @@ XftDrawGlyphFontSpec(XftDraw *d, const XftColor *c,
 		for (y = y0; y < y1; y++) {
 			m = mask + (size_t)(y - gy) * stride + (x0 - gx);
 			p = bits + (size_t)y * win.w + x0;
+#ifdef WMASK_AVX2
+			if (avx2) {
+				wmaskrow_avx2(p, m, x1 - x0, fg);
+				continue;
+			}
+#endif
 			for (x = 0; x < x1 - x0; x++) {
 				if (!(a = m[x]))
 					continue;

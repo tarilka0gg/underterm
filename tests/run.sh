@@ -24,6 +24,9 @@ build model-find "-g -fsanitize=address,undefined"
 pix="$(pkg-config --cflags --libs pixman-1)"
 build scaler-check "$pix"
 build over-row-check
+sed -n '/^wblend(/,/^#endif/{p}' wl-port/shim.c | sed '1i static inline uint32_t' >"$out/mask-row.h"
+sed -n '/^grwl_lerp(/,/^ \* For `count` pixels/p' wl-port/grwl.h | sed '1i static inline uint32_t' | head -n -2 >>"$out/mask-row.h"
+build mask-row-check
 build model-graphics "-g -fsanitize=address,undefined -fno-sanitize-recover=undefined" \
 	"$(pkg-config --cflags --libs pixman-1 libpng zlib)"
 
@@ -41,5 +44,6 @@ echo "model-stream: 5000 streams as recorded"
 "$out/model-find"
 "$out/scaler-check"
 "$out/over-row-check"
+"$out/mask-row-check"
 ASAN_OPTIONS=hard_rss_limit_mb=2000 "$out/model-graphics"
 echo "all checks passed"

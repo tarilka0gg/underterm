@@ -239,6 +239,8 @@ imlib_create_cropped_scaled_image(int sx, int sy, int sw, int sh, int dw, int dh
 void grwl_touch(int y0, int y1);
 void grwl_touch_keep(int y0, int y1);
 int grwl_pending(int y, int *x1, int *x2, uint32_t *c);
+/* text is to be drawn over the pictures now put off */
+int grwl_textover;
 
 /* b over a by f of 256, the four channels of a pixel at once */
 static inline uint32_t
@@ -312,10 +314,13 @@ grwl_over_row(uint32_t *o, const uint32_t *s, int n, uint32_t solid)
 #if defined(__x86_64__) && defined(__GNUC__)
 #include <immintrin.h>
 #define GRWL_AVX2 1
-/* grwl_over_row_const, eight pixels at a time, where the processor can */
+/* grwl_over_row_const, eight pixels at a time, where the processor can.
+ * `past`: written past the cache (then _mm_sfence), for a picture too large
+ * to stay in it: what it held of the window needs no reading first. */
 __attribute__((target("avx2")))
 static int
-grwl_over_row_const_avx2(uint32_t *o, const uint32_t *s, int n, uint32_t c)
+grwl_over_row_const_avx2(uint32_t *o, const uint32_t *s, int n, uint32_t c,
+		int past)
 {
 	const __m256i zero = _mm256_setzero_si256();
 	const __m256i top = _mm256_set1_epi32((int)0xff000000);
@@ -326,8 +331,15 @@ grwl_over_row_const_avx2(uint32_t *o, const uint32_t *s, int n, uint32_t c)
 	const __m256i rb = _mm256_set1_epi32((int)(c & 0xff00ff));
 	const __m256i g = _mm256_set1_epi32((int)(c >> 8 & 0xff));
 	__m256i p, a, k, r;
+	uint32_t px, q;
 	int x = 0;
 
+	for (; past && x < n && ((uintptr_t)(o + x) & 31); x++) {
+		px = s[x];
+		q = px >> 24;
+		o[x] = q == 255 ? px : !q ? c
+			: 0xff000000 | (px + grwl_lerp(c, 0, q + (q >> 7)));
+	}
 	for (; x + 8 <= n; x += 8) {
 		p = _mm256_loadu_si256((const __m256i *)(s + x));
 		a = _mm256_shuffle_epi8(p, alpha);
@@ -337,8 +349,11 @@ grwl_over_row_const_avx2(uint32_t *o, const uint32_t *s, int n, uint32_t c)
 				_mm256_and_si256(_mm256_mullo_epi16(g, k), high));
 		/* a clear pixel adds nothing, whatever its colour says */
 		p = _mm256_andnot_si256(_mm256_cmpeq_epi32(a, zero), p);
-		_mm256_storeu_si256((__m256i *)(o + x),
-				_mm256_or_si256(_mm256_add_epi8(r, p), top));
+		r = _mm256_or_si256(_mm256_add_epi8(r, p), top);
+		if (past)
+			_mm256_stream_si256((__m256i *)(o + x), r);
+		else
+			_mm256_storeu_si256((__m256i *)(o + x), r);
 	}
 	return x;
 }
@@ -348,7 +363,7 @@ grwl_over_row_const_avx2(uint32_t *o, const uint32_t *s, int n, uint32_t c)
  * what painting c and then grwl_over_row would leave. */
 static void
 grwl_over_row_const(uint32_t *o, const uint32_t *s, int n, uint32_t solid,
-		uint32_t c)
+		uint32_t c, int past)
 {
 	int x = 0;
 	uint32_t px, a;
@@ -358,7 +373,7 @@ grwl_over_row_const(uint32_t *o, const uint32_t *s, int n, uint32_t solid,
 	if (avx2 < 0)
 		avx2 = __builtin_cpu_supports("avx2") != 0;
 	if (avx2 && !solid)
-		x = grwl_over_row_const_avx2(o, s, n, c);
+		x = grwl_over_row_const_avx2(o, s, n, c, past);
 #endif
 #ifdef __SSE2__
 	const __m128i zero = _mm_setzero_si128();
@@ -545,6 +560,8 @@ grwl_scale(pixman_image_t *dst, pixman_image_t *pix, int pw, int ph, double xs,
 		int inside = sx < pw ? (sw < pw - sx ? sw : pw - sx) : 0;
 		int p1, p2;
 		uint32_t pc;
+		/* 4 MB and more, and no text to be drawn over it */
+		int past = !grwl_textover && (size_t)sw * sh >= 1 << 20;
 
 		for (y = 0; y < sh; y++) {
 			y0 = sy + y < ph ? sy + y : ph - 1;
@@ -555,7 +572,7 @@ grwl_scale(pixman_image_t *dst, pixman_image_t *pix, int pw, int ph, double xs,
 				if (p1 <= wx && wx + sw <= p2) {
 					for (x = p1 - wx; x < 0; x++)
 						o[x] = pc;
-					grwl_over_row_const(o, r0 + sx, inside, solid, pc);
+					grwl_over_row_const(o, r0 + sx, inside, solid, pc, past);
 					for (x = inside; x < sw; x++) {
 						o[x] = pc;
 						grwl_put(o + x, r0[pw - 1] | solid);
@@ -571,6 +588,10 @@ grwl_scale(pixman_image_t *dst, pixman_image_t *pix, int pw, int ph, double xs,
 			for (x = inside; x < sw; x++)
 				grwl_put(o + x, r0[pw - 1] | solid);
 		}
+#ifdef __SSE2__
+		if (past)
+			_mm_sfence();
+#endif
 		return;
 	}
 	if (!(col = malloc(sw * sizeof(*col))))

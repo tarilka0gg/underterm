@@ -2927,6 +2927,26 @@ xdrawglyphfontspecs(const XftGlyphFontSpec *specs, Glyph base, int len, int x, i
 	if (drawpass == 2)
 		goto text;
 
+#ifdef WAYLAND
+	if (drawpass == 1) {
+		/* A picture comes over it: see wmaterial. The borders too, and
+		 * from left to right, so that a row stays one span. */
+		int top = y == 0 ? 0 : winy;
+		int end = winy + win.ch >= win.vborderpx + win.th ? win.h : winy + win.ch;
+		Color *border = &dc.col[IS_SET(MODE_REVERSE) ? defaultfg : defaultbg];
+
+		if (x == 0)
+			wdeferrect(border, 0, top, win.hborderpx, end - top);
+		if (y == 0)
+			wdeferrect(border, winx, 0, width, win.vborderpx);
+		wdeferrect(bg, winx, winy, width, win.ch);
+		if (end > winy + win.ch)
+			wdeferrect(border, winx, winy + win.ch, width, end - winy - win.ch);
+		if (winx + width >= win.hborderpx + win.tw && win.w > winx + width)
+			wdeferrect(border, winx + width, top, win.w - winx - width, end - top);
+		return;
+	}
+#endif
 	/* Intelligent cleaning up of the borders. */
 	if (x == 0) {
 		xclear(0, (y == 0)? 0 : winy, win.hborderpx,
@@ -2943,13 +2963,6 @@ xdrawglyphfontspecs(const XftGlyphFontSpec *specs, Glyph base, int len, int x, i
 		xclear(winx, winy + win.ch, winx + width, win.h);
 
 	/* Clean up the region we want to draw to. */
-#ifdef WAYLAND
-	if (drawpass == 1) {
-		/* a picture comes over it: see wmaterial */
-		wdeferrect(bg, winx, winy, width, win.ch);
-		return;
-	}
-#endif
 	XftDrawRect(xw.draw, bg, winx, winy, width, win.ch);
 	if (drawpass == 1)
 		return;
@@ -3496,6 +3509,9 @@ xdrawline_back(Line line, int x1, int y1, int x2)
 	specs = rowspecs + (size_t)y1 * x2;
 	numspecs = xmakeglyphfontspecs(specs, &line[x1], x2 - x1, x1, y1);
 	rownumspecs[y1] = numspecs;
+#ifdef WAYLAND
+	grwl_textover = 1;
+#endif
 	drawpass = 1;
 	xdrawruns(line, x1, y1, x2, specs, numspecs, 0);
 	drawpass = 0;
@@ -3510,6 +3526,7 @@ xflushunder(void)
 {
 	gr_flush_rects(xw.buf);
 #ifdef WAYLAND
+	grwl_textover = 0;
 	wmaterial(0, win.h);
 #endif
 }
