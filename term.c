@@ -1,6 +1,9 @@
 /* See LICENSE for license details. */
 #include <ctype.h>
 #include <errno.h>
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 #include <fcntl.h>
 #ifdef __GLIBC__
 #include <malloc.h>
@@ -1655,6 +1658,59 @@ hbase(Glyph *g)
 	g->decor = DECOR_DEFAULT_COLOR;
 }
 
+#ifdef __SSE2__
+/* Four cells with these looks (their 16 bytes) and no character. */
+static inline void
+hlooks(__m128i k[5], uint64_t k0, uint64_t k1)
+{
+	__m128i l = _mm_set_epi64x(k1, k0);
+
+	k[0] = _mm_slli_si128(l, 4);
+	k[1] = _mm_or_si128(_mm_srli_si128(l, 12), _mm_slli_si128(l, 8));
+	k[2] = _mm_or_si128(_mm_srli_si128(l, 8), _mm_slli_si128(l, 12));
+	k[3] = _mm_srli_si128(l, 4);
+	k[4] = l;
+}
+
+/*
+ * The characters of sixteen cells as bytes, when all of them are ASCII and
+ * have the looks `k` is made of (hlooks): 0 if one is not or does not.
+ * Four cells are five vectors: with the looks taken off, all that is left
+ * in them is a character each, in a place of its own.
+ */
+static inline int
+hsixteen(uchar *o, const Glyph *g, const __m128i k[5])
+{
+	const __m128i m0 = _mm_setr_epi32(-1, 0, 0, 0), m1 = _mm_setr_epi32(0, -1, 0, 0),
+			m2 = _mm_setr_epi32(0, 0, -1, 0), m3 = _mm_setr_epi32(0, 0, 0, -1);
+	__m128i a, b, c, d, bad = _mm_setzero_si128(), u[4];
+	int i;
+
+	for (i = 0; i < 4; i++) {
+		const __m128i *v = (const __m128i *)(g + 4 * i);
+
+		a = _mm_xor_si128(_mm_loadu_si128(v), k[0]);
+		b = _mm_xor_si128(_mm_loadu_si128(v + 1), k[1]);
+		c = _mm_xor_si128(_mm_loadu_si128(v + 2), k[2]);
+		d = _mm_xor_si128(_mm_loadu_si128(v + 3), k[3]);
+		bad = _mm_or_si128(bad, _mm_xor_si128(_mm_loadu_si128(v + 4),
+				k[4]));
+		bad = _mm_or_si128(bad, _mm_or_si128(
+				_mm_or_si128(_mm_andnot_si128(m0, a), _mm_andnot_si128(m1, b)),
+				_mm_or_si128(_mm_andnot_si128(m2, c), _mm_andnot_si128(m3, d))));
+		u[i] = _mm_or_si128(_mm_or_si128(a, b), _mm_or_si128(c, d));
+	}
+	if (_mm_movemask_epi8(_mm_cmpeq_epi8(bad, _mm_setzero_si128())) != 0xffff)
+		return 0;
+	/* (what is past 0x7f stays past it, and 0 stays 0) */
+	a = _mm_packus_epi16(_mm_packs_epi32(u[0], u[1]), _mm_packs_epi32(u[2], u[3]));
+	if (_mm_movemask_epi8(_mm_or_si128(a, _mm_cmpeq_epi8(a, _mm_setzero_si128()))))
+		return 0;
+	_mm_storeu_si128((__m128i *)o, a);
+	return 1;
+}
+#endif
+
 static PRow *
 hpack(PRow *p, const Glyph *l, int len)
 {
@@ -1689,6 +1745,17 @@ hpack(PRow *p, const Glyph *l, int len)
 		f = o;
 		e = f + 2;
 		fl = 0;
+		if (k1 == pk1 && (uint32_t)k0 == (uint32_t)pk0) {
+			/* the same but for the letters' colour, if that */
+			if (k0 != pk0 && b->fg < 0x4000) {
+				fl = 2;
+				c = b->fg >= 0x80;
+				e[0] = b->fg | c << 7;
+				e[1] = b->fg >> 7;
+				e += 1 + c;
+				goto cells;
+			}
+		}
 		if (k0 != pk0 || k1 != pk1)
 			fl = ((ushort)k0 != (ushort)pk0) |
 			     ((k0 ^ pk0) >> 32 != 0) << 1 |
@@ -1705,8 +1772,45 @@ hpack(PRow *p, const Glyph *l, int len)
 			e = hput(e, b->decor);
 		if (fl & 16)
 			e = hput(e, b->link);
+cells:
 		o = e;
-		for (n = 0; i < len && n < 0x7fff; i++, n++) {
+		n = 0;
+#ifdef __SSE2__
+		/* (words of a colour each are over before that) */
+		if (len - i >= 16 && !(b->mode & ATTR_WIDE) &&
+		    hword(b + 15, 4) == k0 && hword(b + 15, 12) == k1 &&
+		    hword(b + 7, 4) == k0 && hword(b + 7, 12) == k1) {
+			__m128i like[5];
+
+			hlooks(like, k0, k1);
+			while (len - i >= 16 && n < 0x7fff - 16 &&
+			       hsixteen(o, &l[i], like))
+				i += 16, n += 16, o += 16;
+			/* what is left at the row's end: its last sixteen,
+			 * some of them once more */
+			if (n && i < len && len - i < 16 && n < 0x7fff - 16 &&
+			    hsixteen(o - (16 - (len - i)), &l[len-16], like)) {
+				o += len - i;
+				n += len - i;
+				i = len;
+			}
+		}
+#endif
+		/* the usual cells: ASCII, narrow, as the run looks */
+		if (!(k0 & ATTR_WIDE)) {
+			for (; i < len && n < 0x7fff; i++, n++) {
+				g = &l[i];
+				if (((hword(g, 4) ^ k0) | (hword(g, 12) ^ k1)) != 0 ||
+				    g->u - 1 >= 0x7f)
+					break;
+				*o++ = g->u;
+			}
+			/* the next run, which is not a wide letter of this one */
+			if (n && i < len && !(l[i].mode & ATTR_WIDE) &&
+			    ((hword(&l[i], 4) ^ k0) | (hword(&l[i], 12) ^ k1)) != 0)
+				goto counted;
+		}
+		for (; i < len && n < 0x7fff; i++, n++) {
 			g = &l[i];
 			w0 = hword(g, 4);
 			w1 = hword(g, 12);
@@ -1737,6 +1841,7 @@ hpack(PRow *p, const Glyph *l, int len)
 			}
 			o = hput(o, u);
 		}
+counted:
 		/* a longer run's count takes a byte or two more */
 		if (n >= 0x80) {
 			c = n >= 0x4000 ? 2 : 1;
@@ -1885,11 +1990,15 @@ tscrollup(int orig, int n)
 	    term.c.attr.decor == DECOR_DEFAULT_COLOR) {
 		/* tclearregion for the usual row: past its words it is the
 		 * default blank already */
-		const Glyph blank = { .u = ' ', .fg = defaultfg, .bg = defaultbg,
+		const Glyph b = { .u = ' ', .fg = defaultfg, .bg = defaultbg,
 				.decor = DECOR_DEFAULT_COLOR };
+		const Glyph blank[4] = { b, b, b, b };
+		Line l = term.line[orig];
 
-		for (i = 0; i < term.used[orig]; i++)
-			term.line[orig][i] = blank;
+		for (i = 0; i + 4 <= term.used[orig]; i += 4)
+			memcpy(l + i, blank, sizeof(blank));
+		for (; i < term.used[orig]; i++)
+			l[i] = b;
 		term.used[orig] = 0;
 		term.dirty[orig] |= 1;
 	} else {
@@ -4227,6 +4336,58 @@ check_control_code:
 }
 
 /*
+ * The colours most programs use, as tsetattr sets them: 38;5;N and 48;5;N
+ * (N up to 255), 38;2;R;G;B and 48;2;R;G;B, one or a letter's and its
+ * background's, and 0 alone. s is what follows ESC [. Returns the length
+ * with the m; 0: anything else, and nothing is set.
+ */
+static inline int
+tputcolour(const uchar *s, int len)
+{
+	uint32_t v[3], c, set[2] = { term.c.attr.fg, term.c.attr.bg };
+	int i, n = 0, want, which, turn;
+
+	if (len < 38) /* (the longest is two of 38;2;255;255;255m) */
+		return 0;
+	if (s[0] == '0' && s[1] == 'm') {
+		const int none = 0;
+
+		tsetattr(&none, 0, 1);
+		return 2;
+	}
+	for (turn = 0; turn < 2; turn++) {
+		if ((s[n] != '3' && s[n] != '4') || s[n+1] != '8' ||
+		    s[n+2] != ';' || (s[n+3] != '5' && s[n+3] != '2') ||
+		    s[n+4] != ';')
+			return 0;
+		which = s[n] == '4';
+		want = s[n+3] == '5' ? 1 : 3;
+		for (i = 0, n += 5; i < want; i++) {
+			if ((v[i] = s[n++] - '0') > 9)
+				return 0;
+			if ((c = s[n] - '0') <= 9) {
+				v[i] = v[i] * 10 + c;
+				if ((c = s[++n] - '0') <= 9) {
+					v[i] = v[i] * 10 + c;
+					n++;
+				}
+			}
+			if (v[i] > 255 || (s[n] != ';' &&
+			    (s[n] != 'm' || i != want - 1)))
+				return 0;
+			n++;
+		}
+		set[which] = want == 1 ? v[0] : TRUECOLOR(v[0], v[1], v[2]);
+		if (s[n-1] == 'm') {
+			term.c.attr.fg = set[0];
+			term.c.attr.bg = set[1];
+			return n;
+		}
+	}
+	return 0;
+}
+
+/*
  * A control sequence (ESC [ ... letter) that is all there, done in one go as
  * tputc would byte by byte. Returns its length; 0 when it is not whole, has
  * anything unusual in it, or is not one: then it is tputc's.
@@ -4240,6 +4401,8 @@ tputcsi(const char *s, int len)
 
 	if (len < 3 || s[0] != '\033' || s[1] != '[' || term.esc || IS_SET(MODE_PRINT))
 		return 0;
+	if ((n = tputcolour((const uchar *)s + 2, len - 2)) > 0)
+		return n + 2;
 	len = MIN(len, (int)sizeof(csiescseq.buf) - 4);
 	/* colours, most of them: read as csiparse does, but on the way */
 	for (n = 2; n < len; n++) {
@@ -4297,6 +4460,28 @@ runewidth(Rune u)
 	return seen[u];
 }
 
+/* How many of the bytes, up to n, are printable ASCII. */
+static inline int
+asciirun(const uchar *b, int n)
+{
+	int i = 0;
+
+#ifdef __SSE2__
+	for (; n - i >= 16; i += 16) {
+		__m128i v = _mm_loadu_si128((const __m128i *)(b + i));
+		int m = _mm_movemask_epi8(_mm_and_si128(
+				_mm_cmpgt_epi8(v, _mm_set1_epi8(0x1f)),
+				_mm_cmplt_epi8(v, _mm_set1_epi8(0x7f))));
+
+		if (m != 0xffff)
+			return i + __builtin_ctz(~m);
+	}
+#endif
+	while (i < n && BETWEEN(b[i], 0x20, 0x7e))
+		i++;
+	return i;
+}
+
 /*
  * A run of printable characters written straight into the cursor's row, as
  * tputc would one at a time, when nothing tputc does besides writing the
@@ -4327,7 +4512,33 @@ tputrun(const char *s, int len)
 	/* the first cell of a row may hold the mark of a prompt: tsetchar's */
 	if (x == 0 && (line[0].mode & ATTR_PROMPT))
 		return 0;
-	for (i = 0; i < len && x < term.col; i += n, x += w) {
+	i = 0;
+	/* past what the row has in use its cells are the default blank:
+	 * nothing in them to look at before they are written */
+	if (x >= term.used[y] && term.tailok[y] &&
+	    (n = asciirun(b, MIN(len, term.col - x))) > 0) {
+		char *l = (char *)&line[x];
+#ifdef __SSE2__
+		const __m128i looks = _mm_set_epi64x(w1, w0);
+
+		for (; i < n; i++, l += sizeof(Glyph)) {
+			_mm_storeu_si128((__m128i *)(l + 4), looks);
+			((Glyph *)l)->u = b[i];
+		}
+#else
+		for (; i < n; i++, l += sizeof(Glyph)) {
+			((Glyph *)l)->u = b[i];
+			memcpy(l + 4, &w0, 8);
+			memcpy(l + 12, &w1, 8);
+		}
+#endif
+		x += n;
+		last = b[n-1];
+		/* most runs end at the row's or the word's end */
+		if (i < len && b[i] < 0x20)
+			goto written;
+	}
+	for (; i < len && x < term.col; i += n, x += w) {
 		u = b[i];
 		n = w = 1;
 		if (!BETWEEN(u, 0x20, 0x7e)) {
@@ -4369,6 +4580,7 @@ tputrun(const char *s, int len)
 	}
 	if (i == 0)
 		return 0;
+written:
 	term.dirty[y] |= 1;
 	term.lastc = last;
 	USED(y, x);
