@@ -77,6 +77,7 @@ Read these with their conditions in mind:
 - The key's delay is from a key sent to the compositor until its picture has changed, five rounds of 50 keys.
 - Memory is each program's own share (PSS), processor time that of all its threads. The GPU's memory and work are not in them.
 - st and xterm ran through Xwayland, whose own time and memory are not counted.
+- `underterm-x11`, measured the same way through Xwayland after 1.2.1, reads text as fast as the Wayland program. From key to picture it takes 4.9 ms, xterm 5.1, Alacritty on X11 6.9 and st 9.4 (1.2.1 itself also took 9.4).
 - underterm is the program from the release archive, kitty its own release; foot, Alacritty, st and xterm are Debian sid's builds. These ran in one container, Ghostty on the host system, which made underterm about 8 % slower when tried.
 
 **Video:** with [`yt`](https://github.com/tarilka0gg/ytcli) and its GPU helper, a 1080p60 video filling a 2560x1440 window takes about 1 % of one core in underterm, because the compositor shows the frames itself.

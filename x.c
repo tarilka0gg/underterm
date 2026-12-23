@@ -1618,9 +1618,29 @@ xsetcolorname(int x, const char *name)
 /*
  * Absolute coordinates.
  */
+#ifndef WAYLAND
+/*
+ * What of the buffer differs from the window: only that is copied, so that
+ * the X server and the compositor have less to do and are done sooner.
+ */
+static struct { int x1, y1, x2, y2; } stale = { 0, 0, INT_MAX, INT_MAX };
+
+static void
+xstale(int x1, int y1, int x2, int y2)
+{
+	stale.x1 = MIN(stale.x1, x1);
+	stale.y1 = MIN(stale.y1, y1);
+	stale.x2 = MAX(stale.x2, x2);
+	stale.y2 = MAX(stale.y2, y2);
+}
+#else
+#define xstale(x1, y1, x2, y2) ((void)0)
+#endif
+
 void
 xclear(int x1, int y1, int x2, int y2)
 {
+	xstale(x1, y1, x2, y2);
 	XftDrawRect(xw.draw,
 			&dc.col[IS_SET(MODE_REVERSE)? defaultfg : defaultbg],
 			x1, y1, x2-x1, y2-y1);
@@ -3042,6 +3062,7 @@ xdrawglyphfontspecs(const XftGlyphFontSpec *specs, Glyph base, int len, int x, i
 		xclear(winx, winy + win.ch, winx + width, win.h);
 
 	/* Clean up the region we want to draw to. */
+	xstale(winx, winy, winx + width, winy + win.ch);
 	XftDrawRect(xw.draw, bg, winx, winy, width, win.ch);
 	if (drawpass == 1)
 		return;
@@ -3196,6 +3217,8 @@ xdrawcursor(int cx, int cy, Glyph g, int ox, int oy, Glyph og)
 	}
 
 	/* draw the new one */
+	xstale(win.hborderpx + cx * win.cw, win.vborderpx + cy * win.ch,
+	       win.hborderpx + (cx + 1) * win.cw, win.vborderpx + (cy + 1) * win.ch);
 	if (IS_SET(MODE_FOCUSED)) {
 		switch (win.cursor) {
 		case 7: /* st extension */
@@ -3636,6 +3659,8 @@ xscroll(int top, int bot, int n)
 
 	if (h <= 0)
 		return;
+	xstale(0, win.vborderpx + top * win.ch, win.w,
+	       win.vborderpx + (bot + 1) * win.ch);
 	if (n > 0)
 		XCopyArea(xw.dpy, xw.buf, xw.buf, dc.gc, 0, y + n * win.ch,
 				win.w, h, 0, y);
@@ -3647,8 +3672,19 @@ xscroll(int top, int bot, int n)
 void
 xfinishdraw(void)
 {
-	XCopyArea(xw.dpy, xw.buf, xw.win, dc.gc, 0, 0, win.w,
-			win.h, 0, 0);
+	int x, y, w, h;
+
+	/* pictures and what lies over the text are not kept track of */
+	if (gr_image_count() || xoverlaid() || graphics_debug_mode)
+		xstale(0, 0, win.w, win.h);
+	x = MAX(stale.x1, 0);
+	y = MAX(stale.y1, 0);
+	w = MIN(stale.x2, win.w) - x;
+	h = MIN(stale.y2, win.h) - y;
+	if (w > 0 && h > 0)
+		XCopyArea(xw.dpy, xw.buf, xw.win, dc.gc, x, y, w, h, x, y);
+	stale.x1 = stale.y1 = INT_MAX;
+	stale.x2 = stale.y2 = 0;
 	XSetForeground(xw.dpy, dc.gc,
 			dc.col[IS_SET(MODE_REVERSE)?
 				defaultfg : defaultbg].pixel);
@@ -3669,6 +3705,7 @@ xximspot(int x, int y)
 void
 expose(XEvent *ev)
 {
+	xstale(0, 0, win.w, win.h);
 	redraw();
 }
 
@@ -3806,6 +3843,8 @@ kmap(KeySym k, uint state)
 	return NULL;
 }
 
+static struct timespec keyat;  /* the last key pressed */
+
 void
 kpress(XEvent *ev)
 {
@@ -3818,6 +3857,7 @@ kpress(XEvent *ev)
 	Shortcut *bp;
 	int find;
 
+	clock_gettime(CLOCK_MONOTONIC, &keyat);
 	if (IS_SET(MODE_KBDLOCK))
 		return;
 
@@ -3958,7 +3998,8 @@ run(void)
 	XEvent ev;
 	int w = win.w, h = win.h;
 	fd_set rfd, wset;
-	int xfd = XConnectionNumber(xw.dpy), ttyfd, xev, drawing;
+	int xfd = XConnectionNumber(xw.dpy), ttyfd, xev, drawing, echo;
+	size_t got = 0;  /* read since the last drawing */
 	struct timespec seltv, *tv, now, lastblink, trigger;
 	double timeout;
 	unsigned long flushed = 0;
@@ -4028,15 +4069,16 @@ run(void)
 		if (FD_ISSET(ttyfd, &wset))
 			ttyflush();
 		if (FD_ISSET(ttyfd, &rfd))
-			ttyread();
+			got += ttyread();
 		if (userwatch >= 0 && FD_ISSET(userwatch, &rfd))
 			xuserfiles();
 
 		xev = 0;
 		while (FD_ISSET(xfd, &rfd) ? XPending(xw.dpy)
 		                           : XEventsQueued(xw.dpy, QueuedAlready)) {
-			xev = 1;
 			XNextEvent(xw.dpy, &ev);
+			/* a key let go changes nothing that is drawn */
+			xev |= ev.type != KeyRelease;
 			if (XFilterEvent(&ev, None))
 				continue;
 			if (handler[ev.type])
@@ -4059,8 +4101,16 @@ run(void)
 				trigger = now;
 				drawing = 1;
 			}
+			/*
+			 * The answer to a key is a few bytes: an echo is all
+			 * there is, a line coloured anew is written in one go
+			 * or close to it. No long wait for more then. (The
+			 * key itself, got 0, waits for its answer.)
+			 */
+			echo = got && TIMEDIFF(now, keyat) < 50;
 			timeout = (maxlatency - TIMEDIFF(now, trigger)) \
-			          / maxlatency * minlatency;
+			          / maxlatency * (!echo || got > 256 ? minlatency :
+			          got > 32 ? MIN(minlatency, 0.3) : 0);
 			if (timeout > 0)
 				continue;  /* we have time, try to find idle */
 		}
@@ -4089,6 +4139,7 @@ run(void)
 			draw();
 		XFlush(xw.dpy);
 		drawing = 0;
+		got = 0;
 	}
 }
 
