@@ -8,7 +8,7 @@ It is built for pictures and video *under* the text: programs like [`yt`](https:
 
 ## What it is
 
-underterm is a small terminal written in C. It draws on the CPU straight into the window's buffers: no GPU needed, no toolkit. A window takes about 11 MB, and a program inside it runs within about 15 ms.
+underterm is a small terminal written in C. It draws on the CPU straight into the window's buffers: no GPU needed, no toolkit. A window takes about 10 MB, and a program inside it runs within about 10 ms.
 
 Two programs are built from one source: `underterm`, a native Wayland client (no Xwayland), and `underterm-x11`.
 
@@ -55,27 +55,27 @@ What each has, as shipped:
 
 Measured on 2026-12-23, all on one machine. Lower is better, the best of each row is bold:
 
-| | underterm 1.2.0 | foot 1.28.0 | Alacritty 0.17.0 | kitty 0.51.1 | Ghostty 1.3.1 | st 0.9.3 | xterm 414 |
+| | underterm 1.2.1 | foot 1.28.0 | Alacritty 0.17.0 | kitty 0.51.1 | Ghostty 1.3.1 | st 0.9.3 | xterm 414 |
 |---|---|---|---|---|---|---|---|
-| Key press to changed picture | **4.6 ms** | 5.1 ms | 5.3 ms | 9.1 ms | 16 ms | 9.4 ms | 5.2 ms |
-| Start, until a program inside has its first answer | 12–16 ms | **11 ms** | 40 ms | 121 ms | 185 ms | 19 ms | 26 ms |
-| Memory, window just opened | 11 MB | 10 MB | 61 MB | 143 MB | 164 MB | **6 MB** | 9 MB |
-| Memory after 5 x 6.9 MB of output | 14 MB | 16 MB | 106 MB | 143 MB | 175 MB | **6 MB** | 14 MB |
-| 1M short lines, 6.9 MB | 0.32 s | 0.28 s | **0.26 s** | 0.32 s | 0.68 s | 0.46 s | 0.53 s |
-| Plain text, 8 MB | 75 ms | **65 ms** | 72 ms | 73 ms | 430 ms | 104 ms | 182 ms |
-| Coloured words, 8 MB | **33 ms** | 35 ms | 60 ms | 83 ms | 670 ms | 91 ms | 150 ms |
-| Mixed scripts, 8 MB | **61 ms** | 84 ms | 70 ms | 80 ms | 280 ms | 89 ms | 210 ms |
-| Full-screen redraws in true colour, 8 MB | **13 ms** | 32 ms | 40 ms | 42 ms | 82 ms | 88 ms | 692 ms |
+| Key press to changed picture | **3.8 ms** | 4.6 ms | 4.5 ms | 7 ms | 16 ms | 7 ms | 4.1 ms |
+| Start, until a program inside has its first answer | **10 ms** | 12 ms | 49 ms | 133 ms | 185 ms | 21 ms | 27 ms |
+| Memory, window just opened | 9 MB | 10 MB | 87 MB | 169 MB | 164 MB | **6 MB** | 9 MB |
+| Memory after 5 x 6.9 MB of output | 12 MB | 16 MB | 132 MB | 167 MB | 175 MB | **6 MB** | 14 MB |
+| 1M short lines, 6.9 MB | **0.24 s** | 0.31 s | 0.25 s | 0.33 s | 0.80 s | 0.46 s | 0.57 s |
+| Plain text, 8 MB | **63 ms** | 74 ms | 79 ms | 76 ms | 470 ms | 108 ms | 197 ms |
+| Coloured words, 8 MB | **35 ms** | 36 ms | 64 ms | 87 ms | 540 ms | 96 ms | 164 ms |
+| Mixed scripts, 8 MB | **62 ms** | 95 ms | 76 ms | 89 ms | 370 ms | 93 ms | 228 ms |
+| Full-screen redraws in true colour, 8 MB | **14 ms** | 33 ms | 41 ms | 43 ms | 83 ms | 95 ms | 726 ms |
 
 Read these with their conditions in mind:
 
-- An Intel i7-14650HX laptop, an unseen sway at 1920x1080, 165 Hz and scale 1.25, one window filling it (about 172x43 cells), JetBrains Mono at 11 points, everything else as each terminal ships. All ran on the same six processor threads, taking turns.
-- underterm is not first everywhere: foot and Alacritty are quicker with short lines and plain text, foot starts a little sooner, and st needs less memory (it keeps no scrollback).
-- The speeds are the time until the terminal has read everything and answered a question sent after it, not until every line was seen. They are medians of 6 to 12 runs; Ghostty's varied most, up to twice from run to run.
-- The key's delay is from a key sent to the compositor until its picture has changed, two rounds of 40 keys.
+- An Intel i7-14650HX laptop, an unseen sway at 1920x1080, 165 Hz and scale 1.25, one window filling it (about 172x43 cells), JetBrains Mono at 11 points, everything else as each terminal ships. All ran on the same six processor threads, taking turns, while the laptop did a little other work.
+- Some of these are close: Alacritty with short lines, foot with coloured words and xterm with the key delay are within what differs from run to run. st needs less memory (it keeps no scrollback).
+- The speeds are the time until the terminal has read everything and answered a question sent after it, not until every line was seen. They are medians of 9 runs; Ghostty's varied most, several times over from run to run.
+- The key's delay is from a key sent to the compositor until its picture has changed: five rounds of 60 keys for underterm, foot, Alacritty and xterm, two of 40 for the others.
 - Memory is each program's own share (PSS). The GPU's memory is not in it.
 - st and xterm ran through Xwayland, whose own time and memory are not counted.
-- foot, Alacritty, st and xterm are Debian sid's builds, kitty is its own release. underterm and Ghostty ran on the host system, the others in a container on it.
+- foot, Alacritty, st and xterm are Debian sid's builds, kitty is its own release. All ran in one container but Ghostty, which ran on the host system. (The table for 1.2.0 had underterm on the host too, which cost it a little; both that and the program changed.)
 
 **Video:** with [`yt`](https://github.com/tarilka0gg/ytcli) and its GPU helper, a 1080p60 video filling a 2560x1440 window takes about 1 % of one core in underterm, because the compositor shows the frames itself.
 
@@ -84,8 +84,8 @@ Read these with their conditions in mind:
 For Linux x86_64 there is an archive with both programs on the [releases page](https://github.com/tarilka0gg/underterm/releases/latest):
 
 ```sh
-tar xf underterm-1.2.0-linux-x86_64.tar.xz
-underterm-1.2.0-linux-x86_64/install.sh      # into ~/.local: programs, terminal description, menu entry, icon
+tar xf underterm-1.2.1-linux-x86_64.tar.xz
+underterm-1.2.1-linux-x86_64/install.sh      # into ~/.local: programs, terminal description, menu entry, icon
 ```
 
 It needs glibc 2.38 or newer (Ubuntu 24.04, Debian 13, Fedora 39 and later) and the usual desktop libraries: Wayland, xkbcommon, pixman, fontconfig, freetype, HarfBuzz and libpng for `underterm`; Xlib, Xft, HarfBuzz and imlib2 for `underterm-x11`.

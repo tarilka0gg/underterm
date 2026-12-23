@@ -231,6 +231,7 @@ static void xhints(void);
 static int xloadcolor(int, const char *, Color *);
 static int xloadfont(Font *, FcPattern *);
 static void xloadfonts(const char *, double);
+static Font *xstyledfont(int);
 static void xunloadfont(Font *);
 static void xunloadfonts(void);
 static void xsetenv(void);
@@ -1759,6 +1760,8 @@ static struct {
 	FT_UInt idx[128];
 } asciicache[4];
 
+static FcPattern *stylepattern; /* what the bold and italic fonts are found by */
+
 void
 xloadfonts(const char *fontstr, double fontsize)
 {
@@ -1814,31 +1817,49 @@ xloadfonts(const char *fontstr, double fontsize)
 	win.cw = ceilf(dc.font.width * cwscale);
 	win.ch = ceilf(dc.font.height * chscale);
 
-	FcPatternDel(pattern, FC_SLANT);
-	FcPatternAddInteger(pattern, FC_SLANT, FC_SLANT_ITALIC);
-	if (xloadfont(&dc.ifont, pattern))
-		die("can't open font %s\n", fontstr);
+	/* bold and italic: when something is (xstyledfont) */
+	stylepattern = pattern;
+}
 
-	FcPatternDel(pattern, FC_WEIGHT);
-	FcPatternAddInteger(pattern, FC_WEIGHT, FC_WEIGHT_BOLD);
-	if (xloadfont(&dc.ibfont, pattern))
-		die("can't open font %s\n", fontstr);
+/*
+ * The font for bold, italic or both, loaded when it is asked for the first
+ * time: finding and opening the three takes as long as the rest of the start.
+ */
+Font *
+xstyledfont(int mode)
+{
+	Font *f = !(mode & ATTR_BOLD) ? &dc.ifont :
+	          mode & ATTR_ITALIC ? &dc.ibfont : &dc.bfont;
+	FcPattern *p;
 
-	FcPatternDel(pattern, FC_SLANT);
-	FcPatternAddInteger(pattern, FC_SLANT, FC_SLANT_ROMAN);
-	if (xloadfont(&dc.bfont, pattern))
-		die("can't open font %s\n", fontstr);
-
-	FcPatternDestroy(pattern);
+	if (f->match)
+		return f;
+	if (!(p = FcPatternDuplicate(stylepattern)))
+		die("out of memory for a font\n");
+	FcPatternDel(p, FC_SLANT);
+	FcPatternAddInteger(p, FC_SLANT, mode & ATTR_ITALIC ?
+			FC_SLANT_ITALIC : FC_SLANT_ROMAN);
+	if (mode & ATTR_BOLD) {
+		FcPatternDel(p, FC_WEIGHT);
+		FcPatternAddInteger(p, FC_WEIGHT, FC_WEIGHT_BOLD);
+	}
+	/* (a font file gone since the start: the plain one instead) */
+	if (xloadfont(f, p) && xloadfont(f, stylepattern))
+		die("can't open font %s\n", usedfont);
+	FcPatternDestroy(p);
+	return f;
 }
 
 void
 xunloadfont(Font *f)
 {
+	if (!f->match)
+		return;
 	XftFontClose(xw.dpy, f->match);
 	FcPatternDestroy(f->pattern);
 	if (f->set)
 		FcFontSetDestroy(f->set);
+	memset(f, 0, sizeof(*f));
 }
 
 void
@@ -1853,6 +1874,8 @@ xunloadfonts(void)
 	xunloadfont(&dc.bfont);
 	xunloadfont(&dc.ifont);
 	xunloadfont(&dc.ibfont);
+	FcPatternDestroy(stylepattern);
+	stylepattern = NULL;
 }
 
 int
@@ -2664,13 +2687,13 @@ xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x
 			frcflags = FRC_NORMAL;
 			runewidth = win.cw * ((mode & ATTR_WIDE) ? 2.0f : 1.0f);
 			if ((mode & ATTR_ITALIC) && (mode & ATTR_BOLD)) {
-				font = &dc.ibfont;
+				font = xstyledfont(mode);
 				frcflags = FRC_ITALICBOLD;
 			} else if (mode & ATTR_ITALIC) {
-				font = &dc.ifont;
+				font = xstyledfont(mode);
 				frcflags = FRC_ITALIC;
 			} else if (mode & ATTR_BOLD) {
-				font = &dc.bfont;
+				font = xstyledfont(mode);
 				frcflags = FRC_BOLD;
 			}
 			yp = winy + font->ascent;
@@ -2891,12 +2914,12 @@ xdrawglyphfontspecs(const XftGlyphFontSpec *specs, Glyph base, int len, int x, i
 	XRectangle r;
 
 	/* Fallback on color display for attributes not supported by the font */
-	if (base.mode & ATTR_ITALIC && base.mode & ATTR_BOLD) {
-		if (dc.ibfont.badslant || dc.ibfont.badweight)
+	if (base.mode & (ATTR_ITALIC | ATTR_BOLD)) {
+		const Font *f = xstyledfont(base.mode);
+
+		if ((base.mode & ATTR_ITALIC && f->badslant) ||
+		    (base.mode & ATTR_BOLD && f->badweight))
 			base.fg = defaultattr;
-	} else if ((base.mode & ATTR_ITALIC && dc.ifont.badslant) ||
-	    (base.mode & ATTR_BOLD && dc.bfont.badweight)) {
-		base.fg = defaultattr;
 	}
 
 	if (IS_TRUECOL(base.fg)) {
