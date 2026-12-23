@@ -611,8 +611,9 @@ clippaste(const Arg *dummy)
 	Atom clipboard;
 
 	clipboard = XInternAtom(xw.dpy, "CLIPBOARD", 0);
-	XConvertSelection(xw.dpy, clipboard, xsel.xtarget, clipboard,
-			xw.win, CurrentTime);
+	/* what it holds comes first: it may be a picture (see selnotify) */
+	XConvertSelection(xw.dpy, clipboard, XInternAtom(xw.dpy, "TARGETS", 0),
+			clipboard, xw.win, CurrentTime);
 }
 
 void
@@ -1233,6 +1234,40 @@ selnotify(XEvent *e)
 	if (e->type == SelectionNotify &&
 	    e->xselection.selection == xw.xdndselection) {
 		xdndreceive(e->xselection.property);
+		return;
+	}
+	if (e->type == SelectionNotify && e->xselection.target ==
+	    XInternAtom(xw.dpy, "TARGETS", 0)) {
+		int picture = 0, text = 0;
+		ulong i;
+		char *name;
+
+		data = NULL;
+		if (e->xselection.property != None &&
+		    !XGetWindowProperty(xw.dpy, xw.win, e->xselection.property,
+					0, 1024, True, XA_ATOM, &type, &format,
+					&nitems, &rem, &data) &&
+		    type == XA_ATOM && format == 32) {
+			for (i = 0; i < nitems; i++) {
+				Atom a = ((Atom *)data)[i];
+
+				if (a == xsel.xtarget || a == XA_STRING)
+					text = 1;
+				else if ((name = XGetAtomName(xw.dpy, a))) {
+					picture |= !strncmp(name, "image/", 6);
+					XFree(name);
+				}
+			}
+		}
+		if (data)
+			XFree(data);
+		if (picture && !text)
+			/* the program inside may know what to do with it */
+			ttywrite("\026", 1, 1);
+		else
+			XConvertSelection(xw.dpy, e->xselection.selection,
+					xsel.xtarget, e->xselection.selection,
+					xw.win, CurrentTime);
 		return;
 	}
 	if (e->type == SelectionNotify)

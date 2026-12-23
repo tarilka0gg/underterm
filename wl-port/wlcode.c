@@ -331,7 +331,13 @@ clippaste(const Arg *dummy)
 		pastestr(xsel.clipboard);
 		return;
 	}
-	if (!(mime = offermime(xw.seloffer)) || pipe2(fds, O_CLOEXEC) < 0)
+	mime = offermime(xw.seloffer);
+	if (xw.seloffer && !mime) {
+		/* a picture: the program inside may know what to do with it */
+		ttywrite("\026", 1, 1);
+		return;
+	}
+	if (!mime || pipe2(fds, O_CLOEXEC) < 0)
 		return;
 	wl_data_offer_receive(xw.seloffer, mime, fds[1]);
 	close(fds[1]);
