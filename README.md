@@ -8,16 +8,17 @@ It is built for pictures and video *under* the text: programs like [`yt`](https:
 
 ## What it is
 
-underterm is a small terminal written in C. It draws on the CPU straight into the window's buffers: no GPU, no toolkit, about 260 KB of program. A window takes a few tens of MB and is on the screen in about 50 ms.
+underterm is a small terminal written in C. It draws on the CPU straight into the window's buffers: no GPU needed, no toolkit. A window takes about 11 MB, and a program inside it runs within about 15 ms.
 
 Two programs are built from one source: `underterm`, a native Wayland client (no Xwayland), and `underterm-x11`.
 
 What it does:
 
-- **Kitty graphics protocol**, with frames taken from shared memory. A picture made for the window is drawn at its own size, pixel for pixel; larger or smaller ones are scaled as they are drawn. Pictures can sit under the text, which is how `yt` shows video.
+- **Kitty graphics protocol**, with frames taken from shared memory. A picture made for the window is drawn at its own size, pixel for pixel; larger or smaller ones are scaled as they are drawn. Pictures can sit under the text, which is how `yt` shows video. On Wayland with an Intel GPU a playing video goes to the compositor as it is, without a copy (`UNDERTERM_DIRECT=0` turns that off).
 - **Scrollback** of 100,000 lines (set at build time) that scrolls line by line and re-wraps when the window changes size.
 - **Synchronized output**, so full-screen programs redraw without tearing.
 - **Search in the scrollback** (Ctrl+Shift+F): type, and the view goes to what is found as you type; Enter goes on to older text, Shift+Enter to newer, Escape ends it. Upper and lower case are one unless you type an upper case letter.
+- **Pictures from the clipboard**: Ctrl+V with a picture copied reaches the program inside, so one that takes pictures (`chat`, for one) can fetch it.
 - **Prompt marks** (OSC 133): Ctrl+Shift+Up and Ctrl+Shift+Down jump to the prompt before and after.
 - **Ligatures**: `->`, `=>`, `!=` and the like as the font joins them (HarfBuzz); only runs with such pairs are shaped, so plain text costs nothing more.
 - **Kitty keyboard protocol**, for programs that ask for it (Neovim, Helix, fish, kakoune): Ctrl+I apart from Tab, key releases, all modifiers.
@@ -39,46 +40,52 @@ It identifies itself as `TERM=underterm-256color` (programs that judge colour su
 
 What each has, as shipped:
 
-| | underterm | st 0.9.3 | kitty | Alacritty |
-|---|---|---|---|---|
-| Runs on | Wayland, X11 | X11 | Wayland, X11, macOS | Wayland, X11, macOS, Windows |
-| Draws with | CPU | CPU (Xft) | GPU (OpenGL) | GPU (OpenGL) |
-| Pictures (kitty graphics protocol) | yes, also from shared memory | no | yes (it is kitty's protocol) | no |
-| Scrollback | 100,000 lines, re-wrapped on resize | none without a patch | 2,000 lines by default | 10,000 lines by default |
-| Settings | a small file, read again when it changes; `config.h` and a rebuild for keys | `config.h` and a rebuild | a file, read again on request | a file, read again when it changes |
-| Drag and drop of files and text | yes, files as quoted paths | no | yes | yes |
-| Tabs and splits | no | no | yes | no |
-| Ligatures | yes | no | yes | no |
-| Kitty keyboard protocol | yes | no | yes | yes |
-| Clickable links | yes, Ctrl+click (also OSC 8) | no | yes | yes |
+| | underterm | foot | st | kitty | Alacritty | Ghostty |
+|---|---|---|---|---|---|---|
+| Runs on | Wayland, X11 | Wayland | X11 | Wayland, X11, macOS | Wayland, X11, macOS, Windows | Wayland, X11, macOS |
+| Draws with | CPU | CPU | CPU (Xft) | GPU | GPU | GPU |
+| Pictures (kitty graphics protocol) | yes, also from shared memory | no (sixel) | no | yes (it is kitty's protocol) | no | yes |
+| Video handed to the compositor without a copy | yes, on Wayland with an Intel GPU | no | no | no | no | no |
+| Scrollback by default | 100,000 lines | 1,000 lines | none without a patch | 2,000 lines | 10,000 lines | 10 MB |
+| Settings | a small file, read again when it changes; `config.h` and a rebuild for keys | a file, read at start | `config.h` and a rebuild | a file, read again on request | a file, read again when it changes | a file, read again on request |
+| Tabs and splits | no | no | no | yes | no | yes |
+| Ligatures | yes | no | no | yes | no | yes |
+| Kitty keyboard protocol | yes | yes | no | yes | yes | yes |
+| Links | Ctrl+click (also OSC 8) | from the keyboard (also OSC 8) | no | yes | yes | yes |
 
-Measured on one machine (Intel i7-14650HX laptop, niri on Wayland, a 1013x1066 window at scale 1.25, JetBrains Mono, each terminal with its default settings apart from the font):
+Measured on 2026-12-23, all on one machine. Lower is better, the best of each row is bold:
 
-| | underterm | st 0.9.3 | kitty 0.51.1 | Alacritty 0.17.0 | Ghostty 1.3.1 |
-|---|---|---|---|---|---|
-| Memory, window just opened | 21 MB | 16 MB | 190 MB | 137 MB | 223 MB |
-| Memory after 5 x 6.9 MB of output | 24 MB | 16 MB | 197 MB | 161 MB | 234 MB |
-| 6.9 MB, 1M lines through `cat` | 0.31–0.39 s | 0.41–0.47 s | 0.29–0.35 s | 0.27–0.32 s | 0.39–0.50 s |
-| Time until the window is on screen | about 50 ms | about 30–60 ms | about 120–170 ms | about 80–100 ms | about 770 ms |
+| | underterm 1.2.0 | foot 1.28.0 | Alacritty 0.17.0 | kitty 0.51.1 | Ghostty 1.3.1 | st 0.9.3 | xterm 414 |
+|---|---|---|---|---|---|---|---|
+| Key press to changed picture | **4.6 ms** | 5.1 ms | 5.3 ms | 9.1 ms | 16 ms | 9.4 ms | 5.2 ms |
+| Start, until a program inside has its first answer | 12–16 ms | **11 ms** | 40 ms | 121 ms | 185 ms | 19 ms | 26 ms |
+| Memory, window just opened | 11 MB | 10 MB | 61 MB | 143 MB | 164 MB | **6 MB** | 9 MB |
+| Memory after 5 x 6.9 MB of output | 14 MB | 16 MB | 106 MB | 143 MB | 175 MB | **6 MB** | 14 MB |
+| 1M short lines, 6.9 MB | 0.32 s | 0.28 s | **0.26 s** | 0.32 s | 0.68 s | 0.46 s | 0.53 s |
+| Plain text, 8 MB | 75 ms | **65 ms** | 72 ms | 73 ms | 430 ms | 104 ms | 182 ms |
+| Coloured words, 8 MB | **33 ms** | 35 ms | 60 ms | 83 ms | 670 ms | 91 ms | 150 ms |
+| Mixed scripts, 8 MB | **61 ms** | 84 ms | 70 ms | 80 ms | 280 ms | 89 ms | 210 ms |
+| Full-screen redraws in true colour, 8 MB | **13 ms** | 32 ms | 40 ms | 42 ms | 82 ms | 88 ms | 692 ms |
 
 Read these with their conditions in mind:
 
-- st ran through Xwayland, the others as Wayland clients. st keeps no scrollback, so its memory does not grow; underterm's grows with its 100,000 lines.
-- underterm's memory and `cat` figures were measured again on 2026-12-21, after its scrollback was packed tighter and rows began to be drawn only where they change, in a headless sway at the same window size and scale (39x103 cells); the other columns and the time to a window are from the first measurement.
-- The scrollback keeps each line as little more than its text: 100,000 lines of 200-column text took 12.6 MB for plain English, 19.5 MB for Ukrainian and 19.8 MB for mixed scripts with Chinese and emoji (it was 14, 56 and 85 MB before).
-- The window sizes in cells differed a little (40 to 49 rows, 90 to 105 columns), because the terminals size fonts differently.
-- The time to a window includes about 20–30 ms of the measuring itself.
-- kitty and Alacritty are faster at pouring text and can do much that underterm cannot. underterm's case is the other columns: it starts at once, stays small, needs no GPU, and shows pictures from shared memory.
+- An Intel i7-14650HX laptop, an unseen sway at 1920x1080, 165 Hz and scale 1.25, one window filling it (about 172x43 cells), JetBrains Mono at 11 points, everything else as each terminal ships. All ran on the same six processor threads, taking turns.
+- underterm is not first everywhere: foot and Alacritty are quicker with short lines and plain text, foot starts a little sooner, and st needs less memory (it keeps no scrollback).
+- The speeds are the time until the terminal has read everything and answered a question sent after it, not until every line was seen. They are medians of 6 to 12 runs; Ghostty's varied most, up to twice from run to run.
+- The key's delay is from a key sent to the compositor until its picture has changed, two rounds of 40 keys.
+- Memory is each program's own share (PSS). The GPU's memory is not in it.
+- st and xterm ran through Xwayland, whose own time and memory are not counted.
+- foot, Alacritty, st and xterm are Debian sid's builds, kitty is its own release. underterm and Ghostty ran on the host system, the others in a container on it.
 
-With [`yt`](https://github.com/tarilka0gg/ytcli) playing 60 fps video in the same window, underterm, the player and ffmpeg together took about half of one CPU core; in Ghostty the same three took close to two cores, mostly because the player there cannot use the frame size and pixel format underterm accepts.
+**Video:** with [`yt`](https://github.com/tarilka0gg/ytcli) and its GPU helper, a 1080p60 video filling a 2560x1440 window takes about 1 % of one core in underterm, because the compositor shows the frames itself.
 
 ## Install from a release
 
 For Linux x86_64 there is an archive with both programs on the [releases page](https://github.com/tarilka0gg/underterm/releases/latest):
 
 ```sh
-tar xf underterm-1.1.0-linux-x86_64.tar.xz
-underterm-1.1.0-linux-x86_64/install.sh      # into ~/.local: programs, terminal description, menu entry, icon
+tar xf underterm-1.2.0-linux-x86_64.tar.xz
+underterm-1.2.0-linux-x86_64/install.sh      # into ~/.local: programs, terminal description, menu entry, icon
 ```
 
 It needs glibc 2.38 or newer (Ubuntu 24.04, Debian 13, Fedora 39 and later) and the usual desktop libraries: Wayland, xkbcommon, pixman, fontconfig, freetype, HarfBuzz and libpng for `underterm`; Xlib, Xft, HarfBuzz and imlib2 for `underterm-x11`.
