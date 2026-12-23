@@ -2909,6 +2909,19 @@ Line tunderline(int y) {
 	return y < term.scr ? noimages : term.under[y - term.scr];
 }
 
+/*
+ * The picture under the text that the compositor puts over the window
+ * itself (xlayer): a video, drawn into memory a GPU can read. Its cells of
+ * the window hold their background only, and nothing is done in them for a new
+ * picture: that is not a change of its rows, which may hold other pictures
+ * beside it.
+ */
+static struct {
+	int on, x, y, cols, rows;
+	uint32_t image_id, placement_id;
+	int fresh;	/* another picture than the last time */
+} laid;
+
 /// Places an image under the text, starting at the cursor. The cells of an
 /// earlier placement with the same ids are cleared first: placing again moves
 /// it, as in kitty.
@@ -2972,9 +2985,13 @@ void tcreateunderplaceholder(uint32_t image_id, uint32_t placement_id,
 			}
 		}
 	}
+	laid.fresh |= laid.image_id == image_id;
 	for (int row = 0; row < rows; ++row) {
 		int y = term.c.y + row;
 		if (y >= term.row)
+			break;
+		if (same && laid.on && laid.image_id == image_id &&
+		    laid.placement_id == placement_id)
 			break;
 		term.dirty[y] |= 1;
 		/* the same placement again: its cells are as they were written
@@ -3014,6 +3031,11 @@ void tcreateunderplaceholder(uint32_t image_id, uint32_t placement_id,
 }
 
 void gr_schedule_image_redraw_by_id(uint32_t image_id) {
+	/* (if it is elsewhere too, it is not the last one's only placement) */
+	if (laid.on && laid.image_id == image_id) {
+		laid.fresh = 1;
+		return;
+	}
 	for (int row = 0; row < term.row; ++row) {
 		if (term.dirty[row])
 			continue;
@@ -5360,23 +5382,27 @@ rowimage(Line l, Line under)
 	return 0;
 }
 
-/*
- * The picture under the text that the compositor puts over the window
- * itself (xlayer): a video, drawn by a GPU and shown by one. Its rows of the
- * window hold their background only, and nothing is done in them for a new
- * picture.
- */
-static struct {
-	int on, x, y, cols, rows;
-} laid;
+/* Whether a row of the laid picture has another one beside it. */
+static int
+laidbeside(Line l, Line under)
+{
+	int x;
 
-/* Whether nothing is to be seen over the picture put under the text last,
- * nor another picture beside it. */
+	for (x = 0; x < term.col; x++) {
+		if (x == laid.x)
+			x += laid.cols;
+		if (x < term.col && ((l[x].mode | under[x].mode) & ATTR_IMAGE))
+			return 1;
+	}
+	return 0;
+}
+
+/* Whether nothing is to be seen over the picture put under the text last. */
 static int
 tlaybare(void)
 {
 	int x, y, x1 = last.x + last.cols;
-	Line l, under;
+	Line l;
 
 	if (term.scr || !last.valid || last.gen != undergen ||
 	    last.row != term.row || last.col != term.col ||
@@ -5389,15 +5415,8 @@ tlaybare(void)
 		if (selectedrow(y))
 			return 0;
 		l = TLINE(y);
-		under = term.under[y];
 		for (x = last.x; x < x1; x++) {
 			if (l[x].u != ' ' || l[x].mode)
-				return 0;
-		}
-		for (x = 0; x < term.col; x++) {
-			if (x == last.x)
-				x = x1;
-			if (x < term.col && ((l[x].mode | under[x].mode) & ATTR_IMAGE))
 				return 0;
 		}
 	}
@@ -5412,10 +5431,13 @@ tlay(void)
 
 	on = term.underany && tlaybare() &&
 		xlayer(last.image_id, last.placement_id, last.x, last.y,
-				last.cols, last.rows, term.dirty[last.y]);
+				last.cols, last.rows, laid.fresh || !laid.on ||
+				laid.image_id != last.image_id);
+	laid.fresh = 0;
 	if (!on && !laid.on)
 		return;
-	if (on && laid.on && laid.x == last.x && laid.y == last.y &&
+	if (on && laid.on && laid.image_id == last.image_id &&
+	    laid.placement_id == last.placement_id && laid.x == last.x && laid.y == last.y &&
 	    laid.cols == last.cols && laid.rows == last.rows)
 		return;
 	if (!on)
@@ -5425,6 +5447,8 @@ tlay(void)
 	for (y = laid.y; laid.on && y < MIN(laid.y + laid.rows, term.row); y++)
 		term.dirty[y] |= 1;
 	laid.on = on;
+	laid.image_id = on ? last.image_id : 0;
+	laid.placement_id = last.placement_id;
 	laid.x = last.x;
 	laid.y = last.y;
 	laid.cols = last.cols;
@@ -5465,7 +5489,7 @@ drawregion(int x1, int y1, int x2, int y2)
 			continue;
 		l = TLINE(y);
 		if (laid.on && BETWEEN(y, laid.y, laid.y + laid.rows - 1))
-			ext = 2;	/* (nothing selected, no other picture) */
+			ext = laidbeside(l, tunderline(y)) ? 1 : 2; /* (nothing selected) */
 		else
 			ext = selectedrow(y) || rowimage(l, tunderline(y));
 		from[y] = x1;
