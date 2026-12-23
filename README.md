@@ -77,8 +77,8 @@ Read these with their conditions in mind:
 - The key's delay is from a key sent to the compositor until its picture has changed, five rounds of 50 keys.
 - Memory is each program's own share (PSS), processor time that of all its threads. The GPU's memory and work are not in them.
 - st and xterm ran through Xwayland, whose own time and memory are not counted.
-- `underterm-x11`, measured the same way through Xwayland after 1.2.1, reads text as fast as the Wayland program. From key to picture it takes 4.9 ms, xterm 5.1, Alacritty on X11 6.9 and st 9.4 (1.2.1 itself also took 9.4).
-- underterm is the program from the release archive, kitty its own release; foot, Alacritty, st and xterm are Debian sid's builds. These ran in one container, Ghostty on the host system, which made underterm about 8 % slower when tried.
+- `underterm-x11`, measured the same way through Xwayland in 1.2.2, reads text as fast as the Wayland program. From key to picture it takes 4.9 ms, xterm 5.1, Alacritty on X11 6.9 and st 9.4 (1.2.1 also took 9.4).
+- underterm is the program from the 1.2.1 release (on Wayland 1.2.2 is the same code), kitty its own release; foot, Alacritty, st and xterm are Debian sid's builds. These ran in one container, Ghostty on the host system, which made underterm about 8 % slower when tried.
 
 **Video:** with [`yt`](https://github.com/tarilka0gg/ytcli) and its GPU helper, a 1080p60 video filling a 2560x1440 window takes about 1 % of one core in underterm, because the compositor shows the frames itself.
 
@@ -87,8 +87,8 @@ Read these with their conditions in mind:
 For Linux x86_64 there is an archive with both programs on the [releases page](https://github.com/tarilka0gg/underterm/releases/latest):
 
 ```sh
-tar xf underterm-1.2.1-linux-x86_64.tar.xz
-underterm-1.2.1-linux-x86_64/install.sh      # into ~/.local: programs, terminal description, menu entry, icon
+tar xf underterm-1.2.2-linux-x86_64.tar.xz
+underterm-1.2.2-linux-x86_64/install.sh      # into ~/.local: programs, terminal description, menu entry, icon
 ```
 
 It needs glibc 2.38 or newer (Ubuntu 24.04, Debian 13, Fedora 39 and later) and the usual desktop libraries: Wayland, xkbcommon, pixman, fontconfig, freetype, HarfBuzz and libpng for `underterm`; Xlib, Xft, HarfBuzz and imlib2 for `underterm-x11`.
