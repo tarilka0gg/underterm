@@ -23,6 +23,7 @@ build model-parse
 build pump-check -pthread
 build model-find "-g -fsanitize=address,undefined"
 pix="$(pkg-config --cflags --libs pixman-1)"
+sed -n '/^\/\* b over a by f of 256/,/^ \* The pixmap (pw x ph/p' wl-port/grwl.h | head -n -2 >"$out/scaler.h"
 build scaler-check "$pix"
 build over-row-check
 sed -n '/^wblend(/,/^#endif/{p}' wl-port/shim.c | sed '1i static inline uint32_t' >"$out/mask-row.h"
