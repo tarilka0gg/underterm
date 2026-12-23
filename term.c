@@ -196,6 +196,7 @@ typedef struct {
 	Line *alt;    /* alternate screen */
 	Line *under;  /* image cells under the text (z < 0) */
 	Line *altunder; /* the same for the alternate screen */
+	Glyph *underrows; /* the rows of both */
 	int underany;    /* a cell of under may hold something (0: all are empty) */
 	int altunderany; /* the same for altunder */
 	int *dirty;   /* rows to draw: 1 if they differ from what is shown,
@@ -310,7 +311,7 @@ static void tsetscroll(int, int);
 static void tswapscreen(void);
 static void tsetmode(int, int, const int *, int);
 static int twrite(const char *, int, int);
-static void tfulldirt(void);
+void tfulldirt(void);
 static void tcontrolcode(uchar );
 static void tdectest(char );
 static void tdefutf8(char);
@@ -5242,9 +5243,12 @@ treflow(Line *scr, int col, int row, TCursor *c)
 	for (k = 0; k < top - nh; k++)
 		free(dst[k]);
 	/* slots kept for reuse after the scrollback was cleared */
-	for (k = 0; k < HISTSIZE; k++)
-		free(term.hist[k]);
-	memset(term.hist, 0, HISTSIZE * sizeof(PRow *));
+	for (k = 0; k < HISTSIZE; k++) {
+		if (term.hist[k]) {
+			free(term.hist[k]);
+			term.hist[k] = NULL;
+		}
+	}
 	for (k = 0; k < nh; k++)
 		term.hist[k] = dst[top - nh + k];
 	term.histn = nh;
@@ -5293,25 +5297,24 @@ tresize(int col, int row)
 		return;
 	}
 	if (!term.hist) {
-		term.hist = xmalloc(HISTSIZE * sizeof(PRow *));
-		memset(term.hist, 0, HISTSIZE * sizeof(PRow *));
+		/* (not written to: only what is used of it takes memory) */
+		if (!(term.hist = calloc(HISTSIZE, sizeof(PRow *))))
+			die("calloc: %s\n", strerror(errno));
 	}
 	if (term.row > 0)
 		selclear();
 
 	/* the layers under the text start empty at the new size */
 	undergen++;
-	for (i = 0; i < term.row; i++) {
-		free(term.under[i]);
-		free(term.altunder[i]);
-	}
+	/* (one piece for all, which takes no memory before a picture comes) */
+	free(term.underrows);
+	if (!(term.underrows = calloc(2 * (size_t)row * col, sizeof(Glyph))))
+		die("calloc: %s\n", strerror(errno));
 	term.under = xrealloc(term.under, row * sizeof(Line));
 	term.altunder = xrealloc(term.altunder, row * sizeof(Line));
 	for (i = 0; i < row; i++) {
-		term.under[i] = xmalloc(col * sizeof(Glyph));
-		term.altunder[i] = xmalloc(col * sizeof(Glyph));
-		memset(term.under[i], 0, col * sizeof(Glyph));
-		memset(term.altunder[i], 0, col * sizeof(Glyph));
+		term.under[i] = term.underrows + (size_t)i * col;
+		term.altunder[i] = term.underrows + (size_t)(row + i) * col;
 	}
 	term.underany = term.altunderany = 0;
 	noimages = xrealloc(noimages, col * sizeof(Glyph));

@@ -122,6 +122,7 @@ typedef struct {
 	WBuf bufs[4];
 	WBuf *front;            /* the buffer the compositor has: the latest picture */
 	WBuf *back;             /* the buffer drawn in */
+	int resting;            /* the picture was let go (wlrest) */
 	uchar *dmg;             /* pixel rows changed since the last frame */
 	int dmgany;
 } XWindow;

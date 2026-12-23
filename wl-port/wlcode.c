@@ -948,6 +948,53 @@ wlspare(int free_them)
 	return n;
 }
 
+#ifndef RESTMS
+#define RESTMS 20000
+#endif
+
+/*
+ * A window nobody types in and where nothing has changed for a while needs
+ * no picture of itself: the compositor has its own once it gave the buffer
+ * back, and what the window shows stays. The whole window is drawn again at
+ * the next change (wlwake). Tells whether there is one to let go; with
+ * free_it set, it goes.
+ */
+static int
+wlrest(int free_it)
+{
+	WBuf *b = xw.back;
+
+	if (IS_SET(MODE_FOCUSED) || !xw.buf || b != xw.front || b->busy ||
+	    b->nstale || xw.framecb || xw.dmgany || xw.lay || wreading(b))
+		return 0;
+	if (free_it) {
+		wbuffree(b);
+		xw.buf = NULL;
+		xw.front = NULL;
+		xw.resting = 1;
+		malloc_trim(0);
+	}
+	return 1;
+}
+
+static int
+wlwake(void)
+{
+	WBuf *b = xw.back;
+
+	if (!wbufnew(b))
+		return 0;
+	memset(b->stale, 0, win.h);
+	b->nstale = 0;
+	xw.buf = b->img;
+	xw.resting = 0;
+	clipped = 0;
+	xclear(0, 0, win.w, win.h);
+	wdamage(0, win.h);
+	tfulldirt();
+	return 1;
+}
+
 void
 xresize(int col, int row)
 {
@@ -961,6 +1008,7 @@ xresize(int col, int row)
 	for (b = xw.bufs; b < xw.bufs + LEN(xw.bufs); b++)
 		wbuffree(b);
 	xw.front = NULL;
+	xw.resting = 0;
 	xw.back = &xw.bufs[0];
 	if (!wbufnew(xw.back))
 		die("can't make a buffer for the window: %s\n", strerror(errno));
@@ -1022,7 +1070,7 @@ wlsize(int lw, int lh, int force)
 	}
 	/* told again the size it has (the window got or lost the focus,
 	 * say): nothing to do, and what is drawn stays */
-	if (w == win.w && h == win.h && xw.buf && !force)
+	if (w == win.w && h == win.h && (xw.buf || xw.resting) && !force)
 		return;
 	cresize(w, h);
 	xw.need = 1;
@@ -1049,12 +1097,14 @@ static const struct wl_callback_listener framelistener = { .done = framedone };
 int
 xstartdraw(void)
 {
-	if (!IS_SET(MODE_VISIBLE) || !xw.buf)
+	if (!IS_SET(MODE_VISIBLE) || (!xw.buf && !xw.resting))
 		return 0;
 	if (xw.framecb) {
 		xw.wantdraw = 1;
 		return 0;
 	}
+	if (xw.resting && !wlwake())
+		return 0;
 	if (xw.back->busy) {
 		/* the last frame went out in it: another to draw in */
 		WBuf *b, *pick = NULL;
@@ -2173,10 +2223,11 @@ run(void)
 					      : MIN(timeout,
 						    graphics_next_redraw_delay);
 
-		/* nothing to wait for: spare buffers go after a while */
-		trim = timeout < 0 && wlspare(0);
+		/* nothing to wait for: spare buffers go after a while, and
+		 * then the picture of a window without the keyboard */
+		trim = timeout >= 0 ? 0 : wlspare(0) ? 1 : wlrest(0) ? 2 : 0;
 		if (trim)
-			timeout = 2000;
+			timeout = trim == 1 ? 2000 : RESTMS;
 
 		seltv.tv_sec = timeout / 1E3;
 		seltv.tv_nsec = 1E6 * (timeout - 1E3 * seltv.tv_sec);
@@ -2199,7 +2250,10 @@ run(void)
 			timeout = -1;
 			if (n == 0 && !ttyin) {
 				wl_display_cancel_read(xw.dpy);
-				wlspare(1);
+				if (trim == 1)
+					wlspare(1);
+				else
+					wlrest(1);
 				continue;
 			}
 		}

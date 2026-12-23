@@ -4,6 +4,7 @@
  * by Wayland, xkbcommon, FreeType and pixman. What draws the cells is the
  * code of x.c unchanged, over the few Xft calls written out below.
  */
+#include <malloc.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
