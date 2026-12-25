@@ -12,7 +12,7 @@ flags='-O1 -w -I. -Itests -DVERSION=\"0\" -D_XOPEN_SOURCE=600'
 
 build() { # name, extra flags and libraries
 	name=$1; shift
-	eval "$cc $flags -o $out/$name tests/$name.c $* -lm -lutil"
+	eval "$cc $flags -o $out/$name tests/$name.c $* -lm -lutil -lz"
 }
 
 build model-stream

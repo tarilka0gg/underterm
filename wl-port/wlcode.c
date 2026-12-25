@@ -587,6 +587,8 @@ wbufrelease(void *data, struct wl_buffer *buf)
 
 static const struct wl_buffer_listener wbuflistener = { .release = wbufrelease };
 
+static int wlgive(int do_it);
+
 /*
  * The compositor copies what is in shared memory to its GPU, for a video as
  * large as the screen as much work as drawing it was here. An Intel GPU
@@ -606,6 +608,8 @@ dmacreated(void *data, struct zwp_linux_buffer_params_v1 *p, struct wl_buffer *b
 	b->dmareq = NULL;
 	b->dma = buf;
 	wl_buffer_add_listener(buf, &wbuflistener, NULL);
+	if (xw.giving)
+		wlgive(1);
 }
 
 static void
@@ -627,6 +631,10 @@ static void
 fbdone(void *data, struct zwp_linux_dmabuf_feedback_v1 *f)
 {
 	zwp_linux_dmabuf_feedback_v1_destroy(f);
+	if (xw.direct < 0)
+		xw.direct = 0;
+	if (xw.giving)
+		wlgive(1);
 }
 
 static void
@@ -701,11 +709,31 @@ wudmabuf(int memfd, size_t size)
 	return fd;
 }
 
+/* Ask for a buffer of the same memory that the compositor reads in place:
+ * dmacreated has it. */
+static int
+wdmaask(WBuf *b)
+{
+	struct zwp_linux_buffer_params_v1 *p;
+
+	if (b->dmareq || b->dmafd >= 0)
+		return 0;
+	if ((b->dmafd = wudmabuf(b->fd, b->size)) < 0) {
+		xw.direct = 0;
+		return 0;
+	}
+	p = b->dmareq = zwp_linux_dmabuf_v1_create_params(xw.dmabuf);
+	zwp_linux_buffer_params_v1_add_listener(p, &dmalistener, b);
+	zwp_linux_buffer_params_v1_add(p, b->dmafd, 0, 0, win.w * 4, 0, 0);
+	/* DRM_FORMAT_XRGB8888 */
+	zwp_linux_buffer_params_v1_create(p, win.w, win.h, 0x34325258, 0);
+	return 1;
+}
+
 /* Whether this frame, of `rows` changed pixel rows, goes out in place. */
 static int
 wdirect(WBuf *b, int rows)
 {
-	struct zwp_linux_buffer_params_v1 *p;
 	struct timespec ts;
 	double t;
 
@@ -719,17 +747,7 @@ wdirect(WBuf *b, int rows)
 		return 0;
 	if (b->dma)
 		return 1;
-	if (b->dmareq || b->dmafd >= 0)
-		return 0;
-	if ((b->dmafd = wudmabuf(b->fd, b->size)) < 0) {
-		xw.direct = 0;
-		return 0;
-	}
-	p = b->dmareq = zwp_linux_dmabuf_v1_create_params(xw.dmabuf);
-	zwp_linux_buffer_params_v1_add_listener(p, &dmalistener, b);
-	zwp_linux_buffer_params_v1_add(p, b->dmafd, 0, 0, win.w * 4, 0, 0);
-	/* DRM_FORMAT_XRGB8888 */
-	zwp_linux_buffer_params_v1_create(p, win.w, win.h, 0x34325258, 0);
+	wdmaask(b);
 	return 0;
 }
 
@@ -857,6 +875,20 @@ wunits(int *from, int *to, int *at, int *len)
 	*len = (*to - *from) / t * (120 / a);
 }
 
+/* A layer over the window, for pictures only: the pointer is the window's. */
+static void
+wlayer(struct wl_surface **s, struct wl_subsurface **sub, struct wp_viewport **port)
+{
+	struct wl_region *none;
+
+	*s = wl_compositor_create_surface(xw.compositor);
+	*sub = wl_subcompositor_get_subsurface(xw.subcompositor, *s, xw.surface);
+	*port = wp_viewporter_get_viewport(xw.viewporter, *s);
+	none = wl_compositor_create_region(xw.compositor);
+	wl_surface_set_input_region(*s, none);
+	wl_region_destroy(none);
+}
+
 /*
  * Have the compositor show this picture, its first cell at column x and row
  * y, from the next frame on; fresh: it is another than in the last one.
@@ -867,7 +899,6 @@ xlayer(uint32_t image_id, uint32_t placement_id, int x, int y, int cols,
 		int rows, int fresh)
 {
 	static uint32_t shown, shownplace;
-	struct wl_region *none;
 	struct timespec ts;
 	GrApart a;
 	LBuf *l;
@@ -910,14 +941,7 @@ xlayer(uint32_t image_id, uint32_t placement_id, int x, int y, int cols,
 	shownplace = placement_id;
 
 	if (!xw.laysurface) {
-		xw.laysurface = wl_compositor_create_surface(xw.compositor);
-		xw.laysub = wl_subcompositor_get_subsurface(xw.subcompositor,
-				xw.laysurface, xw.surface);
-		xw.layport = wp_viewporter_get_viewport(xw.viewporter, xw.laysurface);
-		/* the pointer is the window's */
-		none = wl_compositor_create_region(xw.compositor);
-		wl_surface_set_input_region(xw.laysurface, none);
-		wl_region_destroy(none);
+		wlayer(&xw.laysurface, &xw.laysub, &xw.layport);
 	}
 	/* (it may reach past the window by less than a unit) */
 	xdg_surface_set_window_geometry(xw.xsurface, 0, 0, xw.lw, xw.lh);
@@ -1029,8 +1053,8 @@ wlspare(int free_them)
 }
 
 /*
- * A window nobody types in and where nothing has changed for a while needs
- * no picture of itself: the compositor has its own once it gave the buffer
+ * A window where nothing has changed for a while needs no picture of
+ * itself: the compositor has its own once it gave the buffer
  * back, and what the window shows stays. The whole window is drawn again at
  * the next change (wlwake). Tells whether there is one to let go; with
  * free_it set, it goes.
@@ -1040,7 +1064,7 @@ wlrest(int free_it)
 {
 	WBuf *b = xw.back;
 
-	if (IS_SET(MODE_FOCUSED) || !xw.buf || b != xw.front || b->busy ||
+	if (!xw.buf || b != xw.front || b->busy ||
 	    b->nstale || xw.framecb || xw.dmgany || xw.lay || wreading(b))
 		return 0;
 	if (free_it) {
@@ -1052,13 +1076,99 @@ wlrest(int free_it)
 	return 1;
 }
 
+/*
+ * The same (wlrest) with a compositor that does not give the buffer back
+ * before the next one: it has the picture there and once more on its GPU
+ * (niri), and we have it too. If it can read our memory in place (wdirect),
+ * that one is enough: a layer over the window shows it from there, and the
+ * window itself, under it, gets a single pixel, or the compositor would
+ * keep its copy. Then the memory is the compositor's alone, until the next
+ * change. It is asked for some of that first: what it answers goes on here
+ * (dmacreated, fbdone), unless something is drawn before.
+ */
+static int
+wlgive(int do_it)
+{
+	WBuf *b = xw.back;
+	struct wl_shm_pool *pool;
+	uint32_t pixel;
+	int fd;
+
+	if (!xw.buf || xw.gave || b != xw.front || !b->busy || b->nstale ||
+	    xw.framecb || xw.dmgany || xw.lay || xw.covers || !xw.direct ||
+	    !xw.dmabuf || !xw.subcompositor || !xw.viewport)
+		return xw.giving = 0;
+	if (!do_it)
+		return !xw.giving;
+	xw.giving = 1;
+	if (!wdirectok())
+		return xw.giving = xw.direct < 0;
+	if (!b->dma)
+		return xw.giving = wdmaask(b);
+	xw.giving = 0;
+	if (!xw.dot) {
+		if ((fd = memfd_create("underterm-dot", MFD_CLOEXEC)) < 0)
+			return 0;
+		pixel = b->data[0];
+		if (write(fd, &pixel, sizeof(pixel)) != sizeof(pixel)) {
+			close(fd);
+			return 0;
+		}
+		pool = wl_shm_create_pool(xw.shm, fd, sizeof(pixel));
+		xw.dot = wl_shm_pool_create_buffer(pool, 0, 1, 1, 4,
+				WL_SHM_FORMAT_XRGB8888);
+		wl_shm_pool_destroy(pool);
+		close(fd);
+	}
+	if (!xw.givesurface)
+		wlayer(&xw.givesurface, &xw.givesub, &xw.giveport);
+	wp_viewport_set_destination(xw.giveport, xw.lw, xw.lh);
+	wl_surface_attach(xw.givesurface, b->dma, 0, 0);
+	wl_surface_damage_buffer(xw.givesurface, 0, 0, win.w, win.h);
+	wl_surface_commit(xw.givesurface);
+	wl_surface_attach(xw.surface, xw.dot, 0, 0);
+	wl_surface_damage_buffer(xw.surface, 0, 0, 1, 1);
+	wl_surface_commit(xw.surface);
+	xw.gave = b->dma;
+	b->dma = NULL;
+	wbuffree(b);
+	xw.buf = NULL;
+	xw.front = NULL;
+	xw.resting = 1;
+	return 1;
+}
+
+/* The window has a picture of its own again, from the next frame on. */
+static void
+wltake(void)
+{
+	if (!xw.gave)
+		return;
+	wl_surface_attach(xw.givesurface, NULL, 0, 0);
+	wl_surface_commit(xw.givesurface);
+}
+
 static int
 wlwake(void)
 {
 	WBuf *b = xw.back;
+	uchar *rows;
+	int y, r;
 
 	if (!wbufnew(b))
 		return 0;
+	/* the compositor still shows the rows that did not change, and has
+	 * no need to copy them again (nor the borders, if any row is so) */
+	rows = xmalloc(xw.rows);
+	if (!xw.gave && tchangedrows(rows) && memchr(rows, 0, xw.rows)) {
+		xw.same = xrealloc(xw.same, win.h);
+		for (y = 0; y < win.h; y++) {
+			r = (y - win.vborderpx) / win.ch;
+			LIMIT(r, 0, xw.rows - 1);
+			xw.same[y] = !rows[r];
+		}
+	}
+	free(rows);
 	memset(b->stale, 0, win.h);
 	b->nstale = 0;
 	xw.buf = b->img;
@@ -1174,6 +1284,7 @@ xstartdraw(void)
 {
 	if (!IS_SET(MODE_VISIBLE) || (!xw.buf && !xw.resting))
 		return 0;
+	xw.giving = 0;
 	if (xw.framecb) {
 		xw.wantdraw = 1;
 		return 0;
@@ -1250,6 +1361,10 @@ xfinishdraw(void)
 	int y, y0, rows = 0, direct;
 
 	wmaterial(0, win.h);
+	for (y = 0; xw.same && y < win.h; y++)
+		xw.dmg[y] &= !xw.same[y];
+	free(xw.same);
+	xw.same = NULL;
 	if ((!xw.dmgany && !xw.laychange) || !xw.configured || b->busy)
 		return;
 	if (xw.laychange)
@@ -1303,7 +1418,11 @@ xfinishdraw(void)
 	xw.front = b;
 	xw.framecb = wl_surface_frame(xw.surface);
 	wl_callback_add_listener(xw.framecb, &framelistener, NULL);
+	wltake();
 	wl_surface_commit(xw.surface);
+	if (xw.gave)
+		wl_buffer_destroy(xw.gave);
+	xw.gave = NULL;
 }
 
 void
@@ -2276,6 +2395,7 @@ run(void)
 	int wfd = wl_display_get_fd(xw.dpy), ttyfd, xev, maxfd, n, trim,
 	    infd, ttyin;
 	int quiet = 0;  /* steps of rest() made since the last drawing */
+	int packing = 0;  /* restpack() has more to do */
 	size_t got;
 	struct timespec seltv, *tv, now, after, lastblink, rested = {0};
 	double timeout;
@@ -2321,12 +2441,13 @@ run(void)
 						    graphics_next_redraw_delay);
 
 		/* nothing to wait for: spare buffers go after a while, and
-		 * then the picture of a window without the keyboard, and with
-		 * each what else is not needed (rest) */
-		trim = timeout >= 0 ? 0 : quiet < 1 || wlspare(0) ? 1 :
-		       quiet < 2 || wlrest(0) ? 2 : 0;
+		 * then the picture of the window, and with each what else is
+		 * not needed (rest) */
+		trim = timeout >= 0 ? 0 : packing ? 3 :
+		       quiet < 1 || wlspare(0) ? 1 :
+		       quiet < 2 || wlrest(0) || wlgive(0) ? 2 : 0;
 		if (trim)
-			timeout = trim == 1 ? QUIETMS : RESTMS;
+			timeout = trim == 3 ? 0 : trim == 1 ? QUIETMS : RESTMS;
 
 		seltv.tv_sec = timeout / 1E3;
 		seltv.tv_nsec = 1E6 * (timeout - 1E3 * seltv.tv_sec);
@@ -2349,10 +2470,15 @@ run(void)
 			timeout = -1;
 			if (n == 0 && !ttyin) {
 				wl_display_cancel_read(xw.dpy);
+				if (trim == 3) {
+					packing = restpack();
+					continue;
+				}
+				packing = 1;
 				if (trim == 1)
 					wlspare(1);
-				else
-					wlrest(1);
+				else if (!wlrest(1))
+					wlgive(1);
 				rest(trim);
 				fontssave();
 				kbcompose();
@@ -2439,7 +2565,7 @@ run(void)
 		else
 			draw();
 		settled();
-		quiet = 0;
+		quiet = packing = 0;
 		if (TIMEDIFF(now, rested) > 30000) {
 			rest(0);
 			rested = now;

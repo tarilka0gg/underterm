@@ -22,6 +22,7 @@ void xflushunder(void) {}
 void xfinishdraw(void) {}
 void xdrawtoast(void) {}
 int xtoasted(void) { return 0; }
+int xoverlaid(void) { return 0; }
 void xfinishimagedraw(void) {}
 void xstartimagedraw(int *a, int b) {}
 int xgetcolor(int a, unsigned char *b, unsigned char *c, unsigned char *d) { return 1; }
@@ -90,7 +91,7 @@ static unsigned long long state(void) {
 	int k, j;
 	dump(h);
 	for (k = 0; k < term.histn; k++) {
-		PRow *p = term.hist[(term.histi - k + HISTSIZE) % HISTSIZE];
+		const PRow *p = hrow(hslot(term.histi - k));
 		MIX(p->len); MIX(p->nbytes);
 		for (j = 0; j < p->nbytes; j++) MIX(p->d[j]);
 	}
@@ -117,12 +118,12 @@ int main(int argc, char **argv) {
 		len += sprintf(buf + len, "\033]0;the end\007");
 		null = open("/dev/null", O_RDWR);
 		cmdfd = null;
-		tnew(80 + r % 9, 24); term.histn = term.histi = 0; ended = 0;
+		tnew(80 + r % 9, 24); term.histn = 0; term.histold = 1; trest(); ended = 0;
 		for (n = 0; n < len;) { int c = MIN(len - n, 4096), w = twrite(buf + n, c, 0); n += w ? w : c; }
 		want = state();
 		close(null);
 
-		tnew(80 + r % 9, 24); term.histn = term.histi = 0; ended = 0;
+		tnew(80 + r % 9, 24); term.histn = 0; term.histold = 1; trest(); ended = 0;
 		{
 			struct termios t; int s;
 			if (openpty(&m, &s, NULL, NULL, NULL) < 0) { puts("no pty"); return 1; }

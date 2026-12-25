@@ -3028,10 +3028,12 @@ xdrawcursor(int cx, int cy, Glyph g, int ox, int oy, Glyph og)
 {
 	Color drawcol;
 
-	/* remove the old cursor */
-	if (selected(ox, oy))
-		og.mode ^= ATTR_REVERSE;
-	xdrawglyph(og, ox, oy);
+	/* remove the old cursor (ox < 0: it is not there any more) */
+	if (ox >= 0) {
+		if (selected(ox, oy))
+			og.mode ^= ATTR_REVERSE;
+		xdrawglyph(og, ox, oy);
+	}
 
 	if (IS_SET(MODE_HIDE))
 		return;
@@ -3876,8 +3878,14 @@ xuserfiles(void)
 static void
 rest(int step)
 {
+	struct timespec a, b;
+
 	if (step)
 		trest();
+	/* a window that is never quiet has its scrollback deflated bit by bit */
+	for (clock_gettime(CLOCK_MONOTONIC, &a), b = a;
+			!step && TIMEDIFF(b, a) < 3 && tpack(); )
+		clock_gettime(CLOCK_MONOTONIC, &b);
 	gr_rest(RESTMS, step == 1 ? LONG_MAX : 4 << 20);
 #ifdef __GLIBC__
 #if __GLIBC_PREREQ(2, 33)
@@ -3887,6 +3895,20 @@ rest(int step)
 #endif
 		malloc_trim(0);
 #endif
+}
+
+/* With nothing to do, the scrollback is deflated piece by piece: 1 while
+ * there is more. Then what that has freed goes back to the system. */
+static int
+restpack(void)
+{
+	static int some;
+
+	if (tpack())
+		return some = 1;
+	if (some)
+		rest(1);
+	return some = 0;
 }
 
 void
@@ -3901,6 +3923,7 @@ run(void)
 	double timeout;
 	unsigned long flushed = 0;
 	int n, trim, quiet = 0;  /* steps of rest() made since the last drawing */
+	int packing = 0;         /* restpack() has more to do */
 	struct timespec rested = {0};
 
 	/* Waiting for window mapping */
@@ -3954,9 +3977,9 @@ run(void)
 					      : MIN(timeout,
 						    graphics_next_redraw_delay);
 
-		trim = timeout < 0 && quiet < 2 ? quiet + 1 : 0;
+		trim = timeout >= 0 ? 0 : packing ? 3 : quiet < 2 ? quiet + 1 : 0;
 		if (trim)
-			timeout = trim == 1 ? QUIETMS : RESTMS;
+			timeout = trim == 3 ? 0 : trim == 1 ? QUIETMS : RESTMS;
 
 		seltv.tv_sec = timeout / 1E3;
 		seltv.tv_nsec = 1E6 * (timeout - 1E3 * seltv.tv_sec);
@@ -3971,8 +3994,13 @@ run(void)
 			die("select failed: %s\n", strerror(errno));
 		}
 		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (trim == 3 && n == 0) {
+			packing = restpack();
+			continue;
+		}
 		if (trim && n == 0) {
 			rest(quiet = trim);
+			packing = 1;
 			rested = now;
 			continue;
 		}
@@ -4037,7 +4065,7 @@ run(void)
 			draw();
 		XFlush(xw.dpy);
 		settled();
-		quiet = 0;
+		quiet = packing = 0;
 		if (TIMEDIFF(now, rested) > 30000) {
 			rest(0);
 			rested = now;

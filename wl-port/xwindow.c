@@ -127,7 +127,15 @@ typedef struct {
 	WBuf bufs[4];
 	WBuf *front;            /* the buffer the compositor has: the latest picture */
 	WBuf *back;             /* the buffer drawn in */
-	int resting;            /* the picture was let go (wlrest) */
+	int resting;            /* the picture was let go (wlrest, wlgive) */
+	/* the layer that shows it meanwhile, when the compositor has no copy */
+	struct wl_surface *givesurface;
+	struct wl_subsurface *givesub;
+	struct wp_viewport *giveport;
+	struct wl_buffer *gave; /* the picture; NULL: the layer is not there */
+	struct wl_buffer *dot;  /* what the window itself has under it */
+	int giving;             /* wlgive waits for the compositor's answer */
 	uchar *dmg;             /* pixel rows changed since the last frame */
+	uchar *same;            /* rows drawn, but as they were (wlwake) */
 	int dmgany;
 } XWindow;

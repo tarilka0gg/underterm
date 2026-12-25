@@ -31,6 +31,7 @@ static int extract(int *curoff) {
 	if (term.histn < 0 || term.histn > HISTSIZE || term.scr < 0 || term.scr > term.histn) FAIL("hist out");
 	return lines;
 }
+static int blocks(void) { int i, n = 0; for (i = 0; i < HBLOCKS; i++) n += term.hist[i].d != NULL; return n; }
 static void touchall(void) {
 	int y, x; volatile unsigned sum = 0;
 	for (y = 0; y < term.row; y++) for (x = term.used[y]; x < term.col; x++) { Glyph *g = &term.line[y][x];
@@ -51,14 +52,16 @@ int main(int argc, char **argv) {
 	setlocale(LC_CTYPE, "C.UTF-8"); selinit();
 	/* 0: a row kept in the scrollback comes back cell for cell */
 	for (r = 0; r < 20000; r++) {
-		static Glyph in[600], out[600]; static PRow *p; int len = rnd() % 600, same, cut;
+		static Glyph in[600], out[600]; static PRow *p; size_t size; int len = rnd() % 600, same, cut;
 		Glyph g = { .u = 'a' };
 		for (i = 0; i < len; i++) {
 			if (rnd() % (1 + rnd() % 40) == 0) { g.mode = rnd() & 0xffff; g.fg = rnd(); g.bg = rnd(); g.decor = rnd(); }
 			k = rnd() % 20; g.u = k < 14 ? 32 + rnd() % 95 : k < 16 ? rnd() % 256 : k < 19 ? rnd() % 0x110000 : rnd();
 			in[i] = g;
 		}
-		p = hpack(p, in, len);
+		if (!p) p = malloc(PROOM(600));
+		size = hpack(p, in, len);
+		if (size > PROOM(len) || size != PSIZE(p->nbytes) || size % 4) FAIL("pack: size");
 		cut = rnd() % 4 ? len : rnd() % (len + 1);
 		if (hunpack(p, out, cut) != cut || p->len != len) FAIL("pack: length");
 		for (i = 0, same = 1; i < cut; i++) same &= in[i].u == out[i].u && in[i].mode == out[i].mode && in[i].fg == out[i].fg && in[i].bg == out[i].bg && in[i].decor == out[i].decor;
@@ -76,15 +79,16 @@ int main(int argc, char **argv) {
 	feed("\033[3J", 4); if (term.histn) FAIL("3J");
 	/* a cleared one is let go, in the middle of the ring too, and fills again */
 	for (r = 0; r < 60; r++) {
-		int old = rnd() % 3000, more = 24 + rnd() % 3000, kept = 0;
+		int old = rnd() % 3000, more = 24 + rnd() % 3000, kept;
 		for (i = 0; i < old; i++) feed("old\r\n", 5);
 		feed("\033[3J", 4);
 		for (i = 0; i < more; i++) { n = sprintf(buf, "new %d\r\n", i); feed(buf, n); }
 		if (r % 2) trest();
-		for (i = 0; i < HISTSIZE; i++) kept += term.hist[i] != NULL;
-		if (r % 2 && kept != term.histn) FAIL("%d rows kept for %d", kept, term.histn);
+		if (r % 3) while (tpack()) ;
+		kept = blocks();
+		if (r % 2 && (kept - 2) * HROWS >= term.histn) FAIL("%d blocks kept for %d", kept, term.histn);
 		for (i = 0; i < term.histn && i < more - 24; i++) { sprintf(buf, "new %d", more - 24 - i); for (k = 0; buf[k]; k++) if (HLINE(-1 - i)[k].u != (Rune)buf[k]) FAIL("round %d: row %d is not %s", r, i, buf); }
-		if (r % 7 == 0) { feed("\033[3J", 4); trest(); for (i = 0; i < HISTSIZE; i++) if (term.hist[i]) FAIL("not empty"); }
+		if (r % 7 == 0) { feed("\033[3J", 4); trest(); if (blocks()) FAIL("not empty"); }
 	}
 	feed("\033[3J", 4); trest();
 	/* ring wraps */
@@ -114,6 +118,7 @@ int main(int argc, char **argv) {
 			int ncol = rnd() % 5 ? 4 + rnd() % 200 : term.col, nrow = 2 + rnd() % 60;
 			int ox = term.c.x, oy = term.c.y, os = term.c.state, oc = term.col, om = term.line[term.c.y][term.c.x].mode, om1 = term.c.x ? term.line[term.c.y][term.c.x-1].mode : 0;
 			if (rnd() % 4 == 0) kscroll(rnd() % 50);
+			if (rnd() % 2) while (tpack()) ;
 			tresize(ncol, nrow); touchall();
 			if (r % 3 == 0) feed("\033[?1049l", 8);
 			la = extract(&ca);
@@ -137,7 +142,7 @@ int main(int argc, char **argv) {
 			if (t < 45) { n = 1 + rnd() % 200; for (k = 0; k < n; k++) buf[m++] = 0x20 + rnd() % 95; feed(buf, m); }
 			else if (t < 80) { const char *p = pieces[rnd() % (sizeof(pieces) / sizeof(*pieces))]; feed(p, strlen(p)); }
 			else if (t < 84) tresize(1 + rnd() % 150, 1 + rnd() % 50);
-			else if (t < 86) trest();
+			else if (t < 86) { trest(); if (t < 85) while (tpack()) ; }
 			else if (t < 89) kscroll((int)(rnd() % 80) - 40);
 			else if (t < 93) selstart(rnd() % term.col, rnd() % term.row, rnd() % 3);
 			else if (t < 97) selextend(rnd() % term.col, rnd() % term.row, 1 + rnd() % 2, rnd() % 2);

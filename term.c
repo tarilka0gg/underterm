@@ -27,6 +27,7 @@
 #include <unistd.h>
 #include <wchar.h>
 #include <wctype.h>
+#include <zlib.h>
 
 #include "term.h"
 #include "win.h"
@@ -57,8 +58,11 @@
 #ifndef HISTSIZE
 #define HISTSIZE 10000
 #endif
-/* the ring they are in, and the slot i of it, counted on from either end */
-#define HSLOTS			MAX(histsize, 1)
+/* the ring they are in: blocks of so many slots, one more than the rows kept
+ * can fill, since the rows of a block go together when it is filled anew */
+#define HROWS			1024
+#define HBLOCKS			(histsize / HROWS + 2)
+#define HSLOTS			(HBLOCKS * HROWS)
 /* a synchronized update left open is drawn anyway after this many ms */
 #define SYNC_TIMEOUT 200
 
@@ -183,11 +187,31 @@ typedef struct {
  */
 typedef struct {
 	int len;       /* cells */
-	int nbytes;    /* of d in use */
-	int cap;       /* bytes there is room for */
+	int nbytes;    /* of d */
 	ushort mode0;  /* the flags of its first cell */
 	uchar d[];
 } PRow;
+
+/* the bytes a row takes in its block, and at most: a cell can be a run of its
+ * own, 25 bytes and six for the character */
+#define PSIZE(nbytes) ((offsetof(PRow, d) + (nbytes) + 3) & ~(size_t)3)
+#define PROOM(len) (sizeof(PRow) + (size_t)(len) * 31 + 32)
+
+/*
+ * HROWS rows of the scrollback, one after another in d. When nothing happens
+ * a block is deflated (tpack), to about a tenth, until its rows are needed.
+ * (Each row once was a piece of memory of its own: with what malloc and a
+ * table of all of them added, a short line took forty bytes more.)
+ */
+typedef struct {
+	uchar *d;
+	uint32_t *at;  /* where each row begins; NULL: deflated */
+	int n;         /* rows */
+	uint32_t used; /* bytes of d */
+	uint32_t cap;  /* there is room for; of a deflated one: used before */
+	unsigned id;   /* of a deflated one: no other has had it */
+	int solid;     /* it does not get smaller */
+} HBlock;
 
 /* Internal representation of the screen */
 typedef struct {
@@ -227,10 +251,10 @@ typedef struct {
 	int icharset; /* selected charset for sequence */
 	int *tabs;
 	Rune lastc;   /* last printed char outside of sequence, 0 if control */
-	PRow **hist;  /* rows scrolled off the top of the main screen: a ring */
+	HBlock *hist; /* rows scrolled off the top of the main screen: a ring */
 	int histold;  /* it still holds rows of a cleared scrollback (trest) */
 	unsigned histgen; /* changes with every change to it */
-	int histi;    /* the newest row's slot */
+	int histi;    /* the newest row's slot (-1 before the first) */
 	int histn;    /* rows kept */
 	int scr;      /* rows the view is scrolled back by */
 	int sync;     /* synchronized output (mode 2026) is on */
@@ -326,6 +350,9 @@ static void tstrsequence(uchar);
 
 static void drawregion(int, int, int, int);
 static Line hline(int);
+static const PRow *hrow(int);
+static const HBlock *hinflated(int);
+static void hfree(HBlock *);
 static inline int hslot(int i) { i %= HSLOTS; return i < 0 ? i + HSLOTS : i; }
 int rowlen(Line, int);
 static int rowlenfrom(Line, int, int);
@@ -346,6 +373,15 @@ static ssize_t xwrite(int, const char *, size_t);
 
 /* Globals */
 static Term term;
+static unsigned packed;  /* blocks of the scrollback deflated so far */
+static HBlock hspare;    /* memory to fill the next block in (hput1) */
+/* the search in the scrollback (tfind) */
+static struct {
+	int on, n;
+	int miss;       /* 1: found nowhere, 2: no more that way */
+	int cased;
+	Rune r[64];
+} find;
 int histsize = HISTSIZE;
 static Selection sel;
 static CSIEscape csiescseq;
@@ -389,6 +425,17 @@ xmalloc(size_t len)
 
 	if (!(p = malloc(len)))
 		die("malloc: %s\n", strerror(errno));
+
+	return p;
+}
+
+static void *
+xcalloc(size_t n, size_t len)
+{
+	void *p;
+
+	if (!(p = calloc(n, len)))
+		die("calloc: %s\n", strerror(errno));
 
 	return p;
 }
@@ -1497,36 +1544,49 @@ ttyuse(int fd)
 }
 
 /*
+ * The blocks with the newest `keep` rows of those that end in slot `last` of
+ * the ring h (of `blocks` blocks) go to the start of a ring of their own, the
+ * others are let go.
+ */
+static void
+hmove(HBlock *h, int blocks, int last, int keep)
+{
+	HBlock *to = xcalloc(HBLOCKS, sizeof(HBlock));
+	int i, b, n = 0;
+
+	if (keep > 0) {
+		n = last % HROWS + 1;
+		n = n >= keep ? 1 : 1 + (keep - n + HROWS - 1) / HROWS;
+		for (i = 0, b = last / HROWS; i < n; i++, b = b ? b - 1 : blocks - 1) {
+			to[n-1-i] = h[b];
+			h[b] = (HBlock){0};
+		}
+	}
+	for (b = 0; b < blocks; b++)
+		hfree(&h[b]);
+	free(h);
+	term.hist = to;
+	term.histn = keep;
+	term.histi = n ? (n - 1) * HROWS + last % HROWS : -1;
+	term.histold = 0;
+	term.histgen++;
+}
+
+/*
  * The scrollback is n rows at most from now on; of more than that the newest
- * stay. They are put in order at the start of the new ring.
+ * stay.
  */
 void
 thistsize(int n)
 {
-	PRow **h;
-	int i, k, had = term.histn, keep = MIN(term.histn, n), old = HSLOTS;
+	int had = term.histn, keep = MIN(term.histn, n), blocks = HBLOCKS;
 
 	if (n == histsize)
 		return;
-	if (!term.hist) {
-		histsize = n;
-		return;
-	}
-	if (!(h = calloc(MAX(n, 1), sizeof(PRow *))))
-		return;
-	for (i = 0; i < keep; i++) {
-		k = hslot(term.histi - i);
-		h[keep - 1 - i] = term.hist[k];
-		term.hist[k] = NULL;
-	}
-	for (k = 0; k < old; k++)
-		free(term.hist[k]);
-	free(term.hist);
-	term.hist = h;
 	histsize = n;
-	term.histn = keep;
-	term.histi = keep ? keep - 1 : 0;
-	term.histgen++;
+	if (!term.hist)
+		return;
+	hmove(term.hist, blocks, term.histi, keep);
 	if (sel.ob.x != -1 && !sel.alt && sel.nb.y < -keep)
 		selclear();
 	if (term.scr > keep)
@@ -1559,16 +1619,69 @@ tclearhist(void)
 void
 trest(void)
 {
-	int i, k;
+	int i, b, n;
 
+	hinflated(-1);
+	hfree(&hspare);
+	/* the room the newest block has to grow, if that is much */
+	b = MAX(term.histi, 0) / HROWS;
+	if (term.hist && term.hist[b].at &&
+	    term.hist[b].cap - term.hist[b].used > 16384) {
+		term.hist[b].cap = MAX(term.hist[b].used, 1);
+		term.hist[b].d = xrealloc(term.hist[b].d, term.hist[b].cap);
+	}
 	if (!term.histold)
 		return;
-	for (i = term.histn; i < histsize; i++) {
-		k = hslot(term.histi - i);
-		free(term.hist[k]);
-		term.hist[k] = NULL;
+	/* the blocks the rows kept are in, the newest's first */
+	n = term.histn ? (term.histn + HROWS - 2 - term.histi % HROWS) / HROWS + 1 : 0;
+	for (i = 0, b = MAX(term.histi, 0) / HROWS; i < HBLOCKS;
+			i++, b = b ? b - 1 : HBLOCKS - 1) {
+		if (i >= n)
+			hfree(&term.hist[b]);
 	}
+	if (!n)
+		term.histi = -1;
 	term.histold = 0;
+}
+
+/*
+ * A block of the scrollback is deflated: 1, or 0 when there is none left to
+ * do. (Each takes a fraction of a millisecond, all of a long scrollback too
+ * long for a key to wait.) The newest block stays as it is, and all of them
+ * while the scrollback is searched.
+ */
+int
+tpack(void)
+{
+	HBlock *b;
+	uLongf len;
+	uchar *z, *d;
+	int i;
+
+	if (!term.hist || term.histold || find.on)
+		return 0;
+	for (i = 0; i < HBLOCKS; i++) {
+		b = &term.hist[i];
+		if (!b->at || b->n < HROWS || b->solid || i == term.histi / HROWS)
+			continue;
+		len = compressBound(b->used);
+		if (!(z = malloc(len)))
+			return 0;
+		if (compress2(z, &len, b->d, b->used, 3) != Z_OK ||
+		    len > b->used - b->used / 4 || !(d = malloc(len))) {
+			free(z);
+			b->solid = 1;
+			return 1;
+		}
+		memcpy(d, z, len);
+		free(z);
+		i = b->used;
+		hfree(b);
+		*b = (HBlock){ .d = d, .n = HROWS, .used = len, .cap = i,
+				.id = ++packed };
+		return 1;
+	}
+	return 0;
 }
 
 /* All the text of the scrollback and the screen, as a selection of it. */
@@ -1977,7 +2090,6 @@ typedef char glyph_looks_follow_u[offsetof(Glyph, mode) == 4 &&
 		offsetof(Glyph, bg) == 12 && offsetof(Glyph, decor) == 16 &&
 		sizeof(Glyph) == 20 ? 1 : -1];
 
-/* A row's first len cells as a scrollback row, in p's memory when it fits. */
 /* u, seven bits to a byte */
 static inline uchar *
 hput(uchar *o, uint64_t u)
@@ -2076,23 +2188,18 @@ hsixteen(uchar *o, const Glyph *g, const __m128i k[5])
 }
 #endif
 
-static PRow *
+/* A row's first len cells as a scrollback row, at p, where there is room for
+ * PROOM(len) bytes: how many it takes. */
+static size_t
 hpack(PRow *p, const Glyph *l, int len)
 {
-	static uchar *buf;
-	static int bufcap;
 	const Glyph *g, *b;
 	uchar *o, *f, *e;
 	ushort m0;
 	uint64_t u, k0, k1, w0, w1, pk0, pk1;
-	int i, n, need, pair, fl, c;
+	int i, n, pair, fl, c;
 
-	/* at most a run of 25 bytes and six bytes a cell */
-	if (bufcap < len * 31 + 32) {
-		bufcap = len * 31 + 32;
-		buf = xrealloc(buf, bufcap);
-	}
-	o = buf;
+	o = p->d;
 	pk0 = HBASE0;
 	pk1 = HBASE1;
 	/*
@@ -2218,19 +2325,10 @@ counted:
 		pk0 = k0;
 		pk1 = k1;
 	}
-	need = o - buf;
-	/* a slot of the ring is used again and again: its memory is kept
-	 * unless it is too small, or far larger than the row */
-	if (!p || p->cap < need || p->cap > 2 * need + 64) {
-		free(p);
-		p = xmalloc(sizeof(PRow) + need);
-		p->cap = need;
-	}
 	p->len = len;
-	p->nbytes = need;
+	p->nbytes = o - p->d;
 	p->mode0 = len ? l[0].mode : 0;
-	memcpy(p->d, buf, need);
-	return p;
+	return PSIZE(p->nbytes);
 }
 
 /* The first cells of a scrollback row, max of them at most: how many. */
@@ -2290,6 +2388,167 @@ hunpack(const PRow *p, Glyph *out, int max)
 	return x;
 }
 
+static void
+hfree(HBlock *b)
+{
+	free(b->d);
+	free(b->at);
+	*b = (HBlock){0};
+}
+
+/* The rows of a deflated block, in o. */
+static void
+hinflate(const HBlock *b, HBlock *o)
+{
+	uLongf len = b->cap;
+	uint32_t at;
+	int i;
+
+	if (o->cap < len) {
+		o->d = xrealloc(o->d, len);
+		o->cap = len;
+	}
+	if (!o->at)
+		o->at = xmalloc(HROWS * sizeof(*o->at));
+	if (uncompress(o->d, &len, b->d, b->used) != Z_OK || len != b->cap)
+		die("the scrollback can't be read: out of memory?\n");
+	for (i = 0, at = 0; i < b->n; i++) {
+		o->at[i] = at;
+		at += PSIZE(((PRow *)(o->d + at))->nbytes);
+	}
+	o->n = b->n;
+	o->used = len;
+}
+
+/* ... and those rows in its place. */
+static void
+hopen(HBlock *b)
+{
+	HBlock o = {0};
+
+	hinflate(b, &o);
+	hfree(b);
+	*b = o;
+}
+
+/* The last blocks read are kept inflated: that one, or with -1 they go. */
+static const HBlock *
+hinflated(int i)
+{
+	static HBlock c[2];
+	static int last;
+
+	if (i < 0) {
+		hfree(&c[0]);
+		hfree(&c[1]);
+		return NULL;
+	}
+	if (c[last].id != term.hist[i].id) {
+		last = !last;
+		if (c[last].id != term.hist[i].id) {
+			hinflate(&term.hist[i], &c[last]);
+			c[last].id = term.hist[i].id;
+		}
+	}
+	return &c[last];
+}
+
+/* The row in a slot of the ring, until another is asked for. */
+static const PRow *
+hrow(int slot)
+{
+	const HBlock *b = &term.hist[slot / HROWS];
+
+	slot %= HROWS;
+	if (slot >= b->n)
+		return NULL;
+	if (!b->at) {
+		/* (a search goes through all of them, for every letter typed) */
+		if (find.on)
+			hopen((HBlock *)b);
+		else
+			b = hinflated(b - term.hist);
+	}
+	return (const PRow *)(b->d + b->at[slot]);
+}
+
+/* A row more in a block that is not full. It is filled where there is room
+ * to spare, the same memory for one after the other, and has its own of just
+ * its size when it is full. */
+static void
+hput1(HBlock *b, const Glyph *l, int len)
+{
+	size_t need = b->used + PROOM(len);
+	uchar *d;
+
+	if (!b->at)
+		b->at = xmalloc(HROWS * sizeof(*b->at));
+	if (!b->d) {
+		b->d = hspare.d;
+		b->cap = hspare.cap;
+		hspare = (HBlock){0};
+	}
+	if (need > b->cap) {
+		b->cap = MAX(need, MIN(2 * (size_t)b->cap, UINT32_MAX));
+		b->d = xrealloc(b->d, b->cap);
+	}
+	b->at[b->n++] = b->used;
+	b->used += hpack((PRow *)(b->d + b->used), l, len);
+	if (b->n == HROWS) {
+		d = xmalloc(b->used);
+		memcpy(d, b->d, b->used);
+		free(hspare.d);
+		hspare.d = b->d;
+		hspare.cap = b->cap;
+		b->d = d;
+		b->cap = b->used;
+	}
+}
+
+/* The newest n rows are taken off the scrollback. */
+static void
+hdrop(int n)
+{
+	HBlock *b;
+	int k;
+
+	for (term.histn -= n; n > 0; n -= k) {
+		b = &term.hist[term.histi / HROWS];
+		k = MIN(n, term.histi % HROWS + 1);
+		if (k == b->n) {
+			hfree(b);
+		} else {
+			if (!b->at)
+				hopen(b);
+			b->n -= k;
+			b->used = b->at[b->n];
+			b->solid = 0;
+		}
+		if ((term.histi -= k) < 0 && term.histn)
+			term.histi = HSLOTS - 1;
+	}
+	term.histgen++;
+}
+
+/* A row more: the oldest goes when the scrollback is full. */
+static inline void
+hadd(const Glyph *l, int len)
+{
+	HBlock *b;
+
+	if (++term.histi >= HSLOTS)
+		term.histi = 0;
+	b = &term.hist[term.histi / HROWS];
+	if (term.histi % HROWS == 0) {
+		/* the block of the oldest rows, all gone by now: filled anew */
+		hfree(b);
+	} else if (!b->at) {
+		hopen(b);
+	}
+	hput1(b, l, len);
+	term.histn += term.histn < histsize;
+}
+
 /*
  * The scrollback row in a slot of the ring at the screen's width, to read.
  * The last few asked for stay as they are (one row asked for again is the
@@ -2300,7 +2559,7 @@ hline(int slot)
 {
 	static struct { int slot, col; unsigned gen; Line l; } c[8];
 	static int next;
-	PRow *h = term.hist[slot];
+	const PRow *h;
 	int i, x;
 
 	for (i = 0; i < 8; i++) {
@@ -2314,6 +2573,7 @@ hline(int slot)
 	c[i].slot = slot;
 	c[i].col = term.col;
 	c[i].gen = term.histgen;
+	h = hrow(slot);
 	x = h ? hunpack(h, c[i].l, MIN(h->len, term.col)) : 0;
 	for (; x < term.col; x++) {
 		c[i].l[x] = (Glyph){ .u = ' ', .fg = defaultfg, .bg = defaultbg,
@@ -2334,20 +2594,8 @@ tscrollup(int orig, int n)
 	/* rows leaving the top of the main screen go to the scrollback */
 	if (orig == 0 && !IS_SET(MODE_ALTSCREEN) && histsize > 0) {
 		for (i = 0; i < n; i++) {
-			if (++term.histi >= histsize)
-				term.histi = 0;
-			/* a full scrollback: the row this one replaces has long
-			 * left the cache, so those to come are asked for ahead */
-			if (term.histn == histsize && term.histi + 6 < histsize) {
-				const char *old = (const char *)term.hist[term.histi + 6];
-
-				__builtin_prefetch(old, 1);
-				__builtin_prefetch(old + 64, 1);
-			}
-			term.hist[term.histi] = hpack(term.hist[term.histi],
-					term.line[i], rowlenfrom(term.line[i], term.col, term.used[i]));
-			if (term.histn < histsize)
-				term.histn++;
+			hadd(term.line[i], rowlenfrom(term.line[i], term.col,
+						term.used[i]));
 		}
 		term.histgen++;
 		if (term.scr > 0) {
@@ -2449,14 +2697,14 @@ tscrollup(int orig, int n)
 int
 tpromptjump(int dir)
 {
-	PRow *h;
+	const PRow *h;
 	int s;
 
 	if (IS_SET(MODE_ALTSCREEN))
 		return 0;
 	for (s = term.scr + (dir > 0 ? 1 : -1); s > 0 && s <= term.histn;
 			s += dir > 0 ? 1 : -1) {
-		h = term.hist[hslot(term.histi - s + 1)];
+		h = hrow(hslot(term.histi - s + 1));
 		if (h && h->len > 0 && (h->mode0 & ATTR_PROMPT))
 			break;
 	}
@@ -2494,13 +2742,6 @@ kscroll(int n)
  * so it is shown, copied and moved with its text as one. Upper and lower
  * case are one unless the text searched for has an upper case letter.
  */
-static struct {
-	int on, n;
-	int miss;       /* 1: found nowhere, 2: no more that way */
-	int cased;
-	Rune r[64];
-} find;
-
 static int
 findeq(Rune u, Rune r)
 {
@@ -5196,11 +5437,13 @@ static Line *
 treflow(Line *scr, int col, int row, TCursor *c)
 {
 	int ocol = term.col, orow = term.row, hn = term.histn;
-	int nsrc, used, n = 0, cap, k, i, x, len, top, nh, wrapped, joined;
+	int nsrc, used, n = 0, cap, k, i, x, len, top, wrapped, joined;
 	int ocy = c->y, cy, cx = c->x, ncy = -1, ncx = 0, pending = 0;
 	int open = 0, hcap;
-	PRow **dst, *p;
+	HBlock *dst, *b;
+	const PRow *p;
 	HRow *h, *d;
+	Line *new;
 	const Glyph *l;
 	Glyph blank = { .u = ' ', .fg = c->attr.fg, .bg = c->attr.bg,
 			.decor = c->attr.decor };
@@ -5213,20 +5456,53 @@ treflow(Line *scr, int col, int row, TCursor *c)
 		;
 	nsrc = hn + used;
 	cy = ocy + hn;
-	cap = nsrc + 16;
-	dst = xmalloc(cap * sizeof(PRow *));
+
+	new = xmalloc(row * sizeof(Line));
+	for (i = 0; i < row; i++)
+		new[i] = newrow(col, &blank);
+	if (col == ocol) {
+		/* the same width: only what goes from the screen to the
+		 * scrollback, or comes back from it */
+		top = MIN(MAX(nsrc - row, 0), cy);
+		for (k = MIN(top, hn); k < MIN(top + row, nsrc); k++) {
+			if (k < hn) {
+				if ((p = hrow(hslot(term.histi - hn + 1 + k))))
+					hunpack(p, new[k-top], MIN(p->len, col));
+				continue;
+			}
+			l = scr[k-hn];
+			len = rowlen(scr[k-hn], ocol);
+			if (k == cy)
+				len = MAX(len, cx+1);
+			if (k < top)
+				histsize > 0 ? hadd(l, len) : (void)0;
+			else
+				memcpy(new[k-top], l, len * sizeof(Glyph));
+		}
+		if (top < hn)
+			hdrop(hn - top);
+		ncy = cy;
+		ncx = cx;
+		pending = c->state & CURSOR_WRAPNEXT;
+		goto done;
+	}
+
+	cap = nsrc / HROWS + 2;
+	dst = xcalloc(cap, sizeof(HBlock));
 	hcap = ocol;
 	h = hnew(hcap);
 	d = hnew(col);
 
 /* the row being made is complete: packed */
-#define HCLOSE() do { if (open) { dst[n-1] = hpack(NULL, d->g, d->len); open = 0; } } while (0)
+#define HCLOSE() do { if (open) { hput1(&dst[(n-1) / HROWS], d->g, d->len); open = 0; } } while (0)
 /* a new row to make, in d */
 #define HOPEN() do { \
 		HCLOSE(); \
-		if (n == cap) \
-			dst = xrealloc(dst, (cap *= 2) * sizeof(PRow *)); \
-		dst[n++] = NULL; \
+		if (n++ == cap * HROWS) { \
+			dst = xrealloc(dst, 2 * cap * sizeof(HBlock)); \
+			memset(dst + cap, 0, cap * sizeof(HBlock)); \
+			cap *= 2; \
+		} \
 		d->len = 0; \
 		open = 1; \
 	} while (0)
@@ -5235,27 +5511,19 @@ treflow(Line *scr, int col, int row, TCursor *c)
 		/* the old row k: from the scrollback (taken out of it) or the screen */
 		if (k < hn) {
 			i = hslot(term.histi - hn + 1 + k);
-			p = term.hist[i];
-			term.hist[i] = NULL;
-			if (col == ocol) {
-				/* the same width: the row as it is */
-				dst[n++] = p;
-				continue;
-			}
-			if (p->len > hcap) {
+			p = hrow(i);
+			if (p && p->len > hcap) {
 				hcap = p->len;
 				h = xrealloc(h, sizeof(HRow) + hcap * sizeof(Glyph));
 			}
-			h->len = hunpack(p, h->g, p->len);
-			free(p);
+			h->len = p ? hunpack(p, h->g, p->len) : 0;
+			/* the last one of its block */
+			if (i % HROWS == HROWS - 1)
+				hfree(&term.hist[i / HROWS]);
 		} else {
 			len = rowlen(scr[k-hn], ocol);
 			if (k == cy)
 				len = MAX(len, cx+1);
-			if (col == ocol) {
-				dst[n++] = hpack(NULL, scr[k-hn], len);
-				continue;
-			}
 			memcpy(h->g, scr[k-hn], len * sizeof(Glyph));
 			h->len = len;
 		}
@@ -5333,49 +5601,36 @@ treflow(Line *scr, int col, int row, TCursor *c)
 #undef HCLOSE
 	free(h);
 	free(d);
-	for (i = 0; i < orow; i++)
-		free(scr[i]);
-	if (col == ocol) {
-		ncy = cy;
-		ncx = cx;
-		pending = c->state & CURSOR_WRAPNEXT;
-	} else if (ncy < 0) {
+	if (ncy < 0) {
 		ncy = MAX(n-1, 0);
 		ncx = 0;
 	}
 
 	/* the last rows are the screen, but the cursor's row is always on it */
-	top = MAX(n - row, 0);
-	if (ncy < top)
-		top = ncy;
-	for (k = top + row; k < n; k++)
-		free(dst[k]);
-	nh = MIN(top, histsize);
-	for (k = 0; k < top - nh; k++)
-		free(dst[k]);
-	/* slots kept for reuse after the scrollback was cleared */
-	for (k = 0; k < HSLOTS; k++) {
-		if (term.hist[k]) {
-			free(term.hist[k]);
-			term.hist[k] = NULL;
-		}
+	top = MIN(MAX(n - row, 0), ncy);
+	for (k = top; k < MIN(top + row, n); k++) {
+		b = &dst[k / HROWS];
+		p = (const PRow *)(b->d + b->at[k % HROWS]);
+		hunpack(p, new[k-top], MIN(p->len, col));
 	}
-	for (k = 0; k < nh; k++)
-		term.hist[k] = dst[top - nh + k];
-	term.histn = nh;
-	term.histi = nh ? nh-1 : 0;
+	/* those above it are the scrollback, as many as it holds */
+	for (k = 0; k < HBLOCKS; k++)
+		hfree(&term.hist[k]);
+	free(term.hist);
+	term.hist = dst;
+	term.histn = n;
+	term.histi = n - 1;
+	hdrop(n - top);
+	hmove(dst, cap, term.histi, MIN(top, histsize));
+
+done:
+	for (i = 0; i < orow; i++)
+		free(scr[i]);
+	free(scr);
+	scr = new;
+	hinflated(-1);
 	term.histgen++;
 	term.scr = 0;
-
-	scr = xrealloc(scr, row * sizeof(Line));
-	for (i = 0; i < row; i++) {
-		scr[i] = newrow(col, &blank);
-		if (top + i < n) {
-			hunpack(dst[top+i], scr[i], MIN(dst[top+i]->len, col));
-			free(dst[top+i]);
-		}
-	}
-	free(dst);
 
 	c->y = ncy - top;
 	c->x = MIN(ncx, col-1);
@@ -5384,7 +5639,7 @@ treflow(Line *scr, int col, int row, TCursor *c)
 		c->state |= CURSOR_WRAPNEXT;
 #ifdef __GLIBC__
 	/* many rows were freed and made again: the memory given back */
-	if (nh > 1000)
+	if (col != ocol && top > 1000)
 		malloc_trim(0);
 #endif
 	return scr;
@@ -5407,9 +5662,8 @@ tresize(int col, int row)
 		return;
 	}
 	if (!term.hist) {
-		/* (not written to: only what is used of it takes memory) */
-		if (!(term.hist = calloc(HSLOTS, sizeof(PRow *))))
-			die("calloc: %s\n", strerror(errno));
+		term.hist = xcalloc(HBLOCKS, sizeof(HBlock));
+		term.histi = -1;
 	}
 	if (term.row > 0)
 		selclear();
@@ -5732,10 +5986,39 @@ tshownmove(int top, int bot, int n)
 	free(ok);
 }
 
+/*
+ * For a picture of the window made anew that is to look as the last one
+ * did: rows[y] says whether row y is not to. 0 when more than the cells of
+ * the rows decides that, and any of it may be different.
+ */
+int
+tchangedrows(uchar *rows)
+{
+	int y, x;
+	Line l;
+
+	if (term.scr || pend.n || laid.on || sel.ob.x != -1 ||
+	    gr_image_count() || xoverlaid())
+		return 0;
+	for (y = 0; y < term.row; y++) {
+		rows[y] = term.dirty[y] != 0;
+		if (term.dirty[y] != 1 || !term.shownok[y] || term.shownext[y])
+			continue;
+		l = TLINE(y);
+		for (x = 0; x < term.col && SHOWNSAME(l, term.shown[y], x); x++)
+			;
+		rows[y] = x < term.col;
+	}
+	/* the cursor where it was and where it is */
+	rows[MIN(term.ocy, term.row-1)] = rows[term.c.y] = 1;
+	return 1;
+}
+
 void
 draw(void)
 {
-	int cx = term.c.x, ocx = term.ocx, ocy = term.ocy, i;
+	int cx = term.c.x, ocx = term.ocx, ocy = term.ocy, i, gone;
+	Line l;
 
 	if (!xstartdraw())
 		return;
@@ -5754,6 +6037,25 @@ draw(void)
 		term.shownok[term.ocy] = 0;
 		term.dirty[term.ocy] |= 1;
 		term.curdrawn = 0;
+	}
+	/*
+	 * What the cursor was drawn over may be part of a glyph wider than a
+	 * cell (a ligature): then it is drawn again with the cells around it,
+	 * as one that changed. The cell on its own (xdrawcursor) would leave
+	 * a piece of another glyph there.
+	 */
+	gone = !term.curdrawn;
+	if (term.curdrawn && term.shownok[term.ocy] && !term.shownext[term.ocy]) {
+		l = term.line[term.ocy];
+		if ((term.ocx > 0 && l[term.ocx-1].u != ' ') ||
+		    (term.ocx < term.col-1 && l[term.ocx+1].u != ' ')) {
+			term.shown[term.ocy][term.ocx].u = ~(Rune)0;
+			term.dirty[term.ocy] |= 1;
+			gone = 1;
+		}
+	} else if (term.curdrawn && term.dirty[term.ocy]) {
+		/* (all of the row is drawn) */
+		gone = !term.shownok[term.ocy] || term.shownext[term.ocy] == 1;
 	}
 	if (pend.n) {
 		tshownmove(pend.top, pend.bot, pend.n);
@@ -5780,7 +6082,8 @@ draw(void)
 	}
 	drawregion(0, 0, term.col, term.row);
 	xdrawcursor(cx, term.c.y, term.line[term.c.y][cx],
-			term.ocx, term.ocy, term.line[term.ocy][term.ocx]);
+			gone ? -1 : term.ocx, term.ocy,
+			term.line[term.ocy][term.ocx]);
 	term.ocx = cx;
 	term.ocy = term.c.y;
 	term.curdrawn = 1;
