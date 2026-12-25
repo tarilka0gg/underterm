@@ -541,8 +541,13 @@ makeroom(size_t need, const Image *not)
 			}
 		}
 	}
+	if (!fits(left + need, ni, np)) { /* then nobody has to go */
+		for (i = 0; i < n; i++)
+			all[i]->doomed = 0;
+		return 0;
+	}
 	deleteimages();
-	return fits(bytes + need, nimages, nplacements);
+	return 1;
 }
 
 /* The number of a part of an image in so many cells. One that nothing shows

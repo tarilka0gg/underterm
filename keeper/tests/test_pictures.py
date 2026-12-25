@@ -461,14 +461,15 @@ class Limit(unittest.TestCase):
         """The text under a picture counts, too. When both are too much the program is told, and nothing has changed."""
         with Session(None, "--picture-bytes", "20000", size="80x24") as s:
             c = s.client(80, 24)
+            self.assertIn("OK", s.program.said(kitty("a=T,f=24,s=10,v=20,i=2,c=3,r=1", bytes(600))).decode())
             self.assertIn("OK", s.program.said(kitty("a=t,f=24,s=50,v=100,i=1", bytes(15000))).decode())
-            answer = s.program.said("\033_Ga=p,i=1,c=40,r=15\033\\").decode()
+            answer = s.program.said("\033[5H\033_Ga=p,i=1,c=40,r=15\033\\").decode()
             self.assertRegex(answer, r"^\033_Gi=1;ENOSPC:[^\033]*\033\\$")
             c.quiet()
-            self.assertEqual(seen(c), {})
+            self.assertEqual(len(seen(c)), 3)  # nobody had to go for one that has no room anyway
             self.assertIn("OK", s.program.said("\033_Ga=p,i=1,c=4,r=2\033\\").decode())
             c.quiet()
-            self.assertEqual(len(seen(c)), 8)
+            self.assertEqual(len(seen(c)), 11)
 
     def test_many_go_at_once(self):
         """A large picture pushes thousands of small ones out. They go together: the keeper does nothing else meanwhile."""
