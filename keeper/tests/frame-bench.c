@@ -10,6 +10,11 @@
  *
  * -o: the frames of the first round go to DIR/NAME.frames, each as its time
  * (f64, ms), its length (u32) and its bytes.
+ *
+ *   frame-bench -s [-r ROUNDS] FILE...
+ *
+ * All recordings one after the other in one terminal, then searches through
+ * all that is there, and rows as a client asks for them.
  */
 #define _GNU_SOURCE
 #include <locale.h>
@@ -59,12 +64,85 @@ squeezed(z_stream *z, const void *p, size_t n)
 	return sum;
 }
 
+/* Opens a recording; the terminal it was made with. */
+static FILE *
+recording(const char *name, int *cols, int *rows)
+{
+	FILE *f = fopen(name, "rb");
+
+	if (!f || fscanf(f, "utrec 1 %d %d", cols, rows) != 2 || fgetc(f) != '\n') {
+		fprintf(stderr, "%s: no recording\n", name);
+		exit(1);
+	}
+	return f;
+}
+
+static void
+spread(const char *what, double *took, int n, const char *more)
+{
+	qsort(took, n, sizeof(*took), less);
+	printf("%-44s %8.2f ms (%.2f to %.2f)   %s\n", what, took[n/2] / 1e3, took[0] / 1e3, took[n-1] / 1e3, more);
+}
+
+/* How long searches and rows take with a long scrollback. */
+static void
+searches(int rounds, char **file)
+{
+	static const char *text[] = { "the ", "e", "struct", "is not there" };
+	static char p[1 << 20];
+	double *took = xmalloc(rounds * sizeof(*took)), t;
+	int cols, rows, i, k, w, kind, pieces;
+	const Hit *hits;
+	char what[99], more[99];
+	uint32_t n, total;
+	uint64_t us;
+	Buf b = { 0 };
+	Find *find;
+	FILE *f;
+
+	for (i = 0; file[i]; i++) {
+		f = recording(file[i], &cols, &rows);
+		if (!i)
+			tnew(cols, rows), frontreset();
+		while ((kind = fgetc(f)) != EOF && fread(&us, 8, 1, f) && fread(&n, 4, 1, f) && n <= sizeof(p) &&
+		       fread(p, 1, n, f) == n) {
+			for (k = 0; kind == 'o' && k < (int)n; k += w ? w : (int)n)
+				w = twrite(p + k, n - k, 0);
+		}
+		fclose(f);
+	}
+	printf("%d rows of scrollback, %.1f MB packed\n", term.histn, term.histbytes / 1e6);
+	for (i = 0; i < (int)LEN(text); i++) {
+		for (k = 0; k < rounds; k++) {
+			t = now();
+			find = find_new(text[i], strlen(text[i]), 0, 1000);
+			for (pieces = 1; !find_go(find, 100000); pieces++)
+				;
+			took[k] = now() - t;
+			n = find_hits(find, &hits, &total);
+			find_free(find);
+		}
+		snprintf(what, sizeof(what), "all places of \"%s\"", text[i]);
+		snprintf(more, sizeof(more), "%u, of them %u told, in %d pieces", total, n, pieces);
+		spread(what, took, rounds, more);
+	}
+	for (k = 0; k < rounds; k++) {
+		b.n = 0;
+		t = now();
+		frame_rows(term.epoch, term.gone - term.histn + (term.histn - 2000) / rounds * k, 2000, &b);
+		took[k] = now() - t;
+	}
+	snprintf(more, sizeof(more), "%zu bytes, the last of them", b.n);
+	spread("2000 rows, another part each time", took, rounds, more);
+	free(took);
+}
+
 int
 main(int argc, char **argv)
 {
 	static double took[1 << 20], size[1 << 20];
 	double pace = 8, last, t, t0, parse;
-	int push = 0, rounds = 5, c, cols, rows, kind, i, k, w, nchunk, frames, full, round;
+	int push = 0, rounds = 5, c, cols, rows, kind, i, k, w, nchunk, frames, full, round, search = 0;
 	size_t raw, bytes, zraw, zbytes;
 	uint64_t us;
 	uint32_t n;
@@ -77,7 +155,7 @@ main(int argc, char **argv)
 	char name[4096];
 
 	setlocale(LC_CTYPE, "C.UTF-8");
-	while ((c = getopt(argc, argv, "p:n:r:o:")) != -1) {
+	while ((c = getopt(argc, argv, "p:n:r:o:s")) != -1) {
 		if (c == 'p')
 			pace = atof(optarg);
 		else if (c == 'n')
@@ -86,16 +164,20 @@ main(int argc, char **argv)
 			rounds = atoi(optarg);
 		else if (c == 'o')
 			dir = optarg;
+		else if (c == 's')
+			search = 1;
 		else
 			return 2;
 	}
 	cmdfd = open("/dev/null", O_RDWR);
+	iofd = -1; /* what is for a printer goes nowhere */
 	selinit();
+	if (search)
+		return searches(rounds, argv + optind), 0;
 	printf("%-14s %9s %9s %6s %9s %8s %7s %7s %7s %7s %8s %8s\n", "", "output", "deflated", "frames", "bytes",
 	       "deflated", "median", "p95", "largest", "us med", "us p95", "us max");
 	for (; optind < argc; optind++) {
-		if (!(f = fopen(argv[optind], "rb")) || fscanf(f, "utrec 1 %d %d", &cols, &rows) != 2 || fgetc(f) != '\n')
-			return fprintf(stderr, "%s: no recording\n", argv[optind]), 1;
+		f = recording(argv[optind], &cols, &rows);
 		chunk = NULL;
 		nchunk = 0;
 		raw = zraw = 0;
