@@ -64,7 +64,9 @@
 
 # ---- drawing ----
 
-# wait at least and at most this many ms for a program to finish its output
+# how long a program that is still sending is waited for before what it sent is
+# drawn, in ms: at most min-latency when it pauses (a shorter wait is learned
+# from the program), at most max-latency when it does not
 #min-latency = 2
 #max-latency = 33
 # pictures kept in memory, and their files, in MB

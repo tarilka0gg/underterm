@@ -168,7 +168,8 @@ typedef struct {
 	short rbearing;
 	XftFont *match;
 	FcFontSet *set;
-	FcPattern *pattern;
+	FcPattern *asked;   /* what it was asked for by */
+	FcPattern *pattern; /* the same with what the configuration adds */
 } Font;
 
 /* Drawing Context */
@@ -350,6 +351,7 @@ static int linkclick; /* the press opened a link: its release does nothing */
 static uint heldkey; /* the key last pressed, while it is held (X11) */
 
 #include "settings.h"
+#include "settle.h"
 
 void
 clipcopy(const Arg *dummy)
@@ -1476,6 +1478,27 @@ xgeommasktogravity(int mask)
 	return SouthEastGravity;
 }
 
+#ifndef FONTCACHE
+/* (wl-port/fonts.c keeps what fontconfig answered) */
+#define fontsask()
+#define fontknown(pattern, rune, want) NULL
+#define fonttell(pattern, rune, want, answer)
+#endif
+
+/* The pattern with what the configuration of fontconfig adds to it. */
+static FcPattern *
+xconfigured(FcPattern *pattern)
+{
+	FcPattern *configured;
+
+	fontsask();
+	if ((configured = FcPatternDuplicate(pattern))) {
+		FcConfigSubstitute(NULL, configured, FcMatchPattern);
+		XftDefaultSubstitute(xw.dpy, xw.scr, configured);
+	}
+	return configured;
+}
+
 int
 xloadfont(Font *f, FcPattern *pattern)
 {
@@ -1490,23 +1513,22 @@ xloadfont(Font *f, FcPattern *pattern)
 	 * so that we can use the configured pattern for
 	 * "missing glyph" lookups.
 	 */
-	configured = FcPatternDuplicate(pattern);
-	if (!configured)
-		return 1;
-
-	FcConfigSubstitute(NULL, configured, FcMatchPattern);
-	XftDefaultSubstitute(xw.dpy, xw.scr, configured);
-
-	match = FcFontMatch(NULL, configured, &result);
-	if (!match) {
-		FcPatternDestroy(configured);
-		return 1;
-	}
-
-	if (!(f->match = XftFontOpenPattern(xw.dpy, match))) {
-		FcPatternDestroy(configured);
-		FcPatternDestroy(match);
-		return 1;
+	if ((f->match = fontknown(pattern, 0, 0))) {
+		configured = NULL; /* made when one is needed (xfallbackfont) */
+	} else {
+		if (!(configured = xconfigured(pattern)))
+			return 1;
+		match = FcFontMatch(NULL, configured, &result);
+		if (!match) {
+			FcPatternDestroy(configured);
+			return 1;
+		}
+		fonttell(pattern, 0, 0, match);
+		if (!(f->match = XftFontOpenPattern(xw.dpy, match))) {
+			FcPatternDestroy(configured);
+			FcPatternDestroy(match);
+			return 1;
+		}
 	}
 
 	if ((XftPatternGetInteger(pattern, "slant", 0, &wantattr) ==
@@ -1536,6 +1558,7 @@ xloadfont(Font *f, FcPattern *pattern)
 		strlen(ascii_printable), &extents);
 
 	f->set = NULL;
+	f->asked = FcPatternDuplicate(pattern);
 	f->pattern = configured;
 
 	f->ascent = f->match->ascent;
@@ -1672,7 +1695,9 @@ xunloadfont(Font *f)
 	if (!f->match)
 		return;
 	XftFontClose(xw.dpy, f->match);
-	FcPatternDestroy(f->pattern);
+	FcPatternDestroy(f->asked);
+	if (f->pattern)
+		FcPatternDestroy(f->pattern);
 	if (f->set)
 		FcFontSetDestroy(f->set);
 	memset(f, 0, sizeof(*f));
@@ -2457,6 +2482,59 @@ hbligatures(XftGlyphFontSpec *specs, const Rune *runes, const Glyph **cells,
 	}
 }
 
+/* Fontconfig's font for a character that the terminal's own (one of its
+ * styles) lacks. */
+static XftFont *
+xfallbackfont(Font *font, Rune rune, int want)
+{
+	FcResult fcres;
+	FcPattern *fcpattern, *fontpattern;
+	FcFontSet *fcsets[] = { NULL };
+	FcCharSet *fccharset;
+	XftFont *found;
+	int emoji = want & FRC_COLOR;
+
+	if ((found = fontknown(font->asked, rune, want)))
+		return found;
+	if (!font->pattern && !(font->pattern = xconfigured(font->asked)))
+		die("out of memory for a font\n");
+	if (!font->set)
+		font->set = FcFontSort(0, font->pattern, 1, 0, &fcres);
+	fcsets[0] = font->set;
+
+	/*
+	 * Nothing was found in the cache. Now use some dozen of Fontconfig
+	 * calls to get the font for one single character.
+	 *
+	 * Xft and fontconfig are design failures.
+	 */
+	fcpattern = FcPatternDuplicate(font->pattern);
+	fccharset = FcCharSetCreate();
+
+	FcCharSetAddChar(fccharset, rune);
+	FcPatternAddCharSet(fcpattern, FC_CHARSET, fccharset);
+	FcPatternAddBool(fcpattern, FC_SCALABLE, 1);
+	if (emoji)
+		FcPatternAddBool(fcpattern, FC_COLOR, FcTrue);
+
+	FcConfigSubstitute(0, fcpattern, FcMatchPattern);
+	FcDefaultSubstitute(fcpattern);
+
+	/* The sorted set is trimmed: a colour font covering the same
+	 * characters as an earlier one is not in it. */
+	fontpattern = emoji ? FcFontMatch(0, fcpattern, &fcres)
+	                    : FcFontSetMatch(0, fcsets, 1, fcpattern, &fcres);
+	fonttell(font->asked, rune, want, fontpattern);
+	if (!(found = XftFontOpenPattern(xw.dpy, fontpattern)))
+		die("XftFontOpenPattern failed seeking fallback font: %s\n",
+			strerror(errno));
+
+	FcPatternDestroy(fcpattern);
+	FcCharSetDestroy(fccharset);
+	return found;
+}
+
+
 int
 xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x, int y)
 {
@@ -2467,10 +2545,6 @@ xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x
 	float runewidth = win.cw;
 	Rune rune;
 	FT_UInt glyphidx;
-	FcResult fcres;
-	FcPattern *fcpattern, *fontpattern;
-	FcFontSet *fcsets[] = { NULL };
-	FcCharSet *fccharset;
 	int i, f, numspecs = 0;
 	static Rune *runes;
 	static const Glyph **cells;
@@ -2575,49 +2649,12 @@ xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x
 
 		/* Nothing was found. Use fontconfig to find matching font. */
 		if (f >= frclen) {
-			if (!font->set)
-				font->set = FcFontSort(0, font->pattern,
-				                       1, 0, &fcres);
-			fcsets[0] = font->set;
-
-			/*
-			 * Nothing was found in the cache. Now use
-			 * some dozen of Fontconfig calls to get the
-			 * font for one single character.
-			 *
-			 * Xft and fontconfig are design failures.
-			 */
-			fcpattern = FcPatternDuplicate(font->pattern);
-			fccharset = FcCharSetCreate();
-
-			FcCharSetAddChar(fccharset, rune);
-			FcPatternAddCharSet(fcpattern, FC_CHARSET,
-					fccharset);
-			FcPatternAddBool(fcpattern, FC_SCALABLE, 1);
-			if (emoji)
-				FcPatternAddBool(fcpattern, FC_COLOR, FcTrue);
-
-			FcConfigSubstitute(0, fcpattern,
-					FcMatchPattern);
-			FcDefaultSubstitute(fcpattern);
-
-			/* The sorted set is trimmed: a colour font covering
-			 * the same characters as an earlier one is not in it. */
-			fontpattern = emoji ? FcFontMatch(0, fcpattern, &fcres)
-			                    : FcFontSetMatch(0, fcsets, 1,
-			                                     fcpattern, &fcres);
-
 			/* Allocate memory for the new cache entry. */
 			if (frclen >= frccap) {
 				frccap += 16;
 				frc = xrealloc(frc, frccap * sizeof(Fontcache));
 			}
-
-			frc[frclen].font = XftFontOpenPattern(xw.dpy,
-					fontpattern);
-			if (!frc[frclen].font)
-				die("XftFontOpenPattern failed seeking fallback font: %s\n",
-					strerror(errno));
+			frc[frclen].font = xfallbackfont(font, rune, want);
 			frc[frclen].flags = want;
 			frc[frclen].unicodep = rune;
 
@@ -2625,9 +2662,6 @@ xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x
 
 			f = frclen;
 			frclen++;
-
-			FcPatternDestroy(fcpattern);
-			FcCharSetDestroy(fccharset);
 		}
 
 		specs[numspecs].font = frc[f].font;
@@ -3861,9 +3895,9 @@ run(void)
 	XEvent ev;
 	int w = win.w, h = win.h;
 	fd_set rfd, wset;
-	int xfd = XConnectionNumber(xw.dpy), ttyfd, xev, drawing, echo;
-	size_t got = 0;  /* read since the last drawing */
-	struct timespec seltv, *tv, now, lastblink, trigger;
+	int xfd = XConnectionNumber(xw.dpy), ttyfd, xev;
+	size_t got;
+	struct timespec seltv, *tv, now, after, lastblink;
 	double timeout;
 	unsigned long flushed = 0;
 	int n, trim, quiet = 0;  /* steps of rest() made since the last drawing */
@@ -3888,7 +3922,7 @@ run(void)
 	ttyfd = ttynew(opt_line, shell, opt_io, opt_cmd);
 	cresize(w, h);
 
-	for (timeout = -1, drawing = 0, lastblink = (struct timespec){0};;) {
+	for (timeout = -1, lastblink = (struct timespec){0};;) {
 		FD_ZERO(&rfd);
 		FD_SET(ttyfd, &rfd);
 		FD_SET(xfd, &rfd);
@@ -3945,8 +3979,9 @@ run(void)
 
 		if (FD_ISSET(ttyfd, &wset))
 			ttyflush();
+		got = 0;
 		if (FD_ISSET(ttyfd, &rfd))
-			got += ttyread();
+			got = ttyread();
 		if (userwatch >= 0 && FD_ISSET(userwatch, &rfd))
 			xuserfiles();
 
@@ -3955,7 +3990,7 @@ run(void)
 		                           : XEventsQueued(xw.dpy, QueuedAlready)) {
 			XNextEvent(xw.dpy, &ev);
 			/* a key let go changes nothing that is drawn */
-			xev |= ev.type != KeyRelease;
+			xev = ev.type == ConfigureNotify ? 2 : MAX(xev, ev.type != KeyRelease);
 			if (XFilterEvent(&ev, None))
 				continue;
 			if (handler[ev.type])
@@ -3965,29 +4000,15 @@ run(void)
 		/*
 		 * To reduce flicker and tearing, when new content or event
 		 * triggers drawing, we first wait a bit to ensure we got
-		 * everything, and if nothing new arrives - we draw.
-		 * We start with trying to wait minlatency ms. If more content
-		 * arrives sooner, we retry with shorter and shorter periods,
-		 * and eventually draw even without idle after maxlatency ms.
-		 * Typically this results in low latency while interacting,
-		 * maximum latency intervals during `cat huge.txt`, and perfect
-		 * sync with periodic updates from animations/key-repeats/etc.
+		 * everything, and if nothing new arrives - we draw: see
+		 * settle. Output without a pause is drawn every maxlatency
+		 * ms. Something else that woke us up does not end the wait.
 		 */
-		if (FD_ISSET(ttyfd, &rfd) || xev) {
-			if (!drawing) {
-				trigger = now;
-				drawing = 1;
-			}
-			/*
-			 * The answer to a key is a few bytes: an echo is all
-			 * there is, a line coloured anew is written in one go
-			 * or close to it. No long wait for more then. (The
-			 * key itself, got 0, waits for its answer.)
-			 */
-			echo = got && TIMEDIFF(now, keyat) < 50;
-			timeout = (maxlatency - TIMEDIFF(now, trigger)) \
-			          / maxlatency * (!echo || got > 256 ? minlatency :
-			          got > 32 ? MIN(minlatency, 0.3) : 0);
+		if (FD_ISSET(ttyfd, &rfd) || xev || (n > 0 && upd.drawing)) {
+			clock_gettime(CLOCK_MONOTONIC, &after);
+			timeout = settle(TIMEMS(now), TIMEMS(after), got,
+					got ? tsyncstate() : 0, xev,
+					TIMEDIFF(now, keyat) < 50);
 			if (timeout > 0)
 				continue;  /* we have time, try to find idle */
 		}
@@ -4015,8 +4036,7 @@ run(void)
 		else
 			draw();
 		XFlush(xw.dpy);
-		drawing = 0;
-		got = 0;
+		settled();
 		quiet = 0;
 		if (TIMEDIFF(now, rested) > 30000) {
 			rest(0);

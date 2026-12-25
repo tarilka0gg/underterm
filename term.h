@@ -115,6 +115,7 @@ void tfindgo(int);
 void tfindtext(const char *, size_t);
 int tfindbar(char *, size_t);
 int tpagerows(void);
+int tsyncstate(void);
 int tsyncwait(const struct timespec *, double *);
 void tnew(int, int);
 void tresize(int, int);

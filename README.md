@@ -163,6 +163,8 @@ cursor-color = #f2ecff
 
 `$UNDERTERM_CONFIG` and `$UNDERTERM_COLORS` name other files. Both programs read them; `braille-dot` applies to the Wayland one.
 
+The Wayland program keeps which fonts it was given in `~/.cache/underterm/fonts`, so that a window does not have to read the whole configuration of fontconfig to open. The file is made anew when that, a directory of fonts or the language changes, and can be deleted at any time.
+
 ## Keys
 
 | Key | Does |

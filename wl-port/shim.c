@@ -488,8 +488,11 @@ XftTextExtentsUtf8(Display *d, XftFont *f, const FcChar8 *s, int len,
 {
 	int i, w = 0;
 
+	/* (all as wide: not drawn only to learn that) */
+	if (f->fixed)
+		w = len * f->max_advance_width;
 	/* only asked for ASCII */
-	for (i = 0; i < len; i++)
+	for (i = 0; !f->fixed && i < len; i++)
 		w += wglyph(f, XftCharIndex(d, f, s[i]))->adv;
 	ext->xOff = w;
 }

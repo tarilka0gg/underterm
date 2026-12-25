@@ -661,37 +661,34 @@ ut_redraw(void)
 
 /*
  * What run() does on each turn of its loop, for the host's loop: the tty is
- * read, and the window drawn once things have settled (see run in x.c for
- * minlatency and maxlatency) and the program is not in the middle of an
- * update. Returns how long to wait before the next turn, -1 for no limit,
- * -2 when the tty has ended (it is not to be waited on any more).
+ * read, and the window drawn once things have settled (see settle.h) and the
+ * program is not in the middle of an update. Returns how long to wait before
+ * the next turn, -1 for no limit, -2 when the tty has ended (it is not to be
+ * waited on any more).
  */
 int
 ut_service(int ready)
 {
-	static int drawing;
-	static struct timespec trigger, lastblink;
-	struct timespec now;
+	static struct timespec lastblink;
+	struct timespec now, after;
 	double timeout;
+	size_t got = 0;
 	int xev;
 
+	clock_gettime(CLOCK_MONOTONIC, &now);
 	if (ready && !ttygone)
-		ttyread();
+		got = ttyread();
 	if (!ttygone)
 		ttyflush();
 	if (ttygone && !xw.need)
 		return -2;
 	xev = xw.need;
 	xw.need = 0;
-	clock_gettime(CLOCK_MONOTONIC, &now);
 
 	if (ready || xev) {
-		if (!drawing) {
-			trigger = now;
-			drawing = 1;
-		}
-		timeout = (maxlatency - TIMEDIFF(now, trigger))
-		          / maxlatency * minlatency;
+		clock_gettime(CLOCK_MONOTONIC, &after);
+		timeout = settle(TIMEMS(now), TIMEMS(after), got,
+				got ? tsyncstate() : 0, xev, 0);
 		if (timeout > 0)
 			return (int)ceil(timeout);
 	}
@@ -717,7 +714,7 @@ ut_service(int ready)
 		redraw();
 	else
 		draw();
-	drawing = 0;
+	settled();
 
 	if (graphics_next_redraw_delay != INT_MAX && xw.shown)
 		timeout = timeout < 0 ? graphics_next_redraw_delay

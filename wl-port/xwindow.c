@@ -12,6 +12,11 @@ typedef struct {
 	pixman_image_t *img; /* the same memory, to draw in */
 	uchar *stale;  /* its pixel rows that are not the latest picture */
 	int nstale;
+	/* its pixel rows are of the one colour plainc from plainx on (unknown
+	 * is the row's end): that much needs no copying to a row that ends
+	 * the same way */
+	int *plainx;
+	uint32_t *plainc;
 } WBuf;
 
 /* a program's picture as the compositor shows it (see xlayer) */

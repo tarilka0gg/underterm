@@ -398,32 +398,69 @@ xsetsel(char *str)
  * The window is drawn in the buffers the compositor shows it from, in turn:
  * the one it has (front) holds the latest picture, the next frame is drawn
  * in another (back). A row of back that is older than front's is brought
- * over when something is about to be drawn in it (wsync), unless all of it
- * is drawn anew (wfresh) or it comes from a scroll (xscroll): a whole
- * screen drawn again or scrolled is not copied first.
+ * over when something is about to be drawn in it (wsync), without the part
+ * of it that is drawn anew (wfresh), and not at all when it comes from a
+ * scroll (xscroll): what is drawn again or scrolled is not copied first. Nor
+ * are the blank ends of rows that end the same way there (plainx).
  */
+static int plainkeep; /* what is drawn now is told to plainx after */
+
+/* Pixel row yd of b becomes what row ys of f is, but for the part from x0 to
+ * x1, which is about to be drawn all over. */
 static void
-wsync(int y0, int y1)
+wcopyrow(WBuf *b, int yd, const WBuf *f, int ys, int x0, int x1)
+{
+	uint32_t *d = b->data + (size_t)yd * win.w;
+	const uint32_t *s = f->data + (size_t)ys * win.w;
+	int n = b->plainc[yd] != f->plainc[ys] ? win.w :
+	        MAX(b->plainx[yd], f->plainx[ys]);
+
+	b->plainx[yd] = f->plainx[ys];
+	b->plainc[yd] = f->plainc[ys];
+	if (x0 < x1) {
+		memcpy(d, s, (size_t)MIN(x0, n) * 4);
+		d += x1;
+		s += x1;
+		n -= x1;
+	}
+	if (n > 0)
+		memcpy(d, s, (size_t)n * 4);
+}
+
+/* Pixel rows y0 to y1 of back show the latest picture. */
+static void
+wupdate(int y0, int y1)
 {
 	WBuf *b = xw.back, *f = xw.front;
-	int y, s;
+	int y;
 
-	if (pendany && !pendkeep)
-		wmaterial(y0, y1);
 	if (!b || !b->nstale)
 		return;
-	y0 = MAX(y0, 0);
-	y1 = MIN(y1, win.h);
 	for (y = y0; y < y1; y++) {
 		if (!b->stale[y])
 			continue;
-		for (s = y; y < y1 && b->stale[y]; y++)
-			b->stale[y] = 0;
-		b->nstale -= y - s;
+		b->stale[y] = 0;
+		b->nstale--;
 		if (f && f != b)
-			memcpy(b->data + (size_t)s * win.w, f->data + (size_t)s * win.w,
-					(size_t)(y - s) * win.w * 4);
+			wcopyrow(b, y, f, y, 0, 0);
 	}
+}
+
+/* Something is about to be drawn in them. */
+static void
+wsync(int y0, int y1)
+{
+	int y;
+
+	if (pendany && !pendkeep)
+		wmaterial(y0, y1);
+	y0 = MAX(y0, 0);
+	y1 = MIN(y1, win.h);
+	wupdate(y0, y1);
+	if (!xw.back || !xw.back->plainx || plainkeep)
+		return;
+	for (y = y0; y < y1; y++)
+		xw.back->plainx[y] = win.w;
 }
 
 /* For the pictures (grwl.h): rows they draw in, wherever the text is. */
@@ -447,36 +484,67 @@ grwl_touch_keep(int y0, int y1)
 	pendkeep = 0;
 }
 
-/* Pixel rows y0 to y1 of back are about to be drawn all over. */
+/* This part of back is about to be drawn all over: of its pixel rows only
+ * what is beside it is brought up to date. */
 static void
-wfresh(int y0, int y1)
+wfresh(int x0, int y0, int x1, int y1)
 {
-	WBuf *b = xw.back;
+	WBuf *b = xw.back, *f = xw.front;
 	int y;
 
-	if (!b || !b->nstale)
+	if (!b->nstale)
 		return;
-	y0 = MAX(y0, 0);
-	y1 = MIN(y1, win.h);
 	for (y = y0; y < y1; y++) {
-		b->nstale -= b->stale[y];
+		if (!b->stale[y])
+			continue;
 		b->stale[y] = 0;
+		b->nstale--;
+		if (f && f != b)
+			wcopyrow(b, y, f, y, x0, x1);
 	}
 }
 
 /*
- * A whole row of the terminal is drawn with its part of the borders (see
- * xdrawglyphfontspecs): nothing of what its pixels held is kept.
+ * The cells x1 to x2 of a row of the terminal are drawn, with their part of
+ * the borders (see xdrawglyphfontspecs): nothing of what their pixels held
+ * is kept.
  */
 void
 xdrawline_back(Line line, int x1, int y1, int x2)
 {
-	int y = win.vborderpx + y1 * win.ch;
+	WBuf *b = xw.back;
+	int y = win.vborderpx + y1 * win.ch, end = y + win.ch, x, px, plain;
+	int px1 = x1 == 0 ? 0 : MIN(win.hborderpx + x1 * win.cw, win.w);
+	int px2 = x2 == xw.cols ? win.w : MIN(win.hborderpx + x2 * win.cw, win.w);
+	uint32_t bg = dc.col[IS_SET(MODE_REVERSE) ? defaultfg : defaultbg].pixel
+			| 0xff000000;
 
-	if (x1 == 0 && x2 == xw.cols)
-		wfresh(y1 == 0 ? 0 : y,
-				y + win.ch >= win.vborderpx + win.th ? win.h : y + win.ch);
+	end = end >= win.vborderpx + win.th ? win.h : end;
+	y = y1 == 0 ? 0 : MIN(y, end);
+	wfresh(px1, y, px2, end);
+
+	plain = !selectedrow(y1) && !hasunder(tunderline(y1), 0, xw.cols);
+	plainkeep = plain;
 	xdrawline_back_(line, x1, y1, x2);
+	plainkeep = 0;
+	if (!plain)
+		return;
+	/* the last cell that is not blank, and the one a glyph may reach in */
+	for (x = x2; x > x1 && line[x-1].u == ' ' && !line[x-1].mode &&
+	     line[x-1].bg == defaultbg; x--)
+		;
+	px = MIN(win.hborderpx + (x + 1) * win.cw, win.w);
+	for (; y < end; y++) {
+		if (x2 == xw.cols) {
+			b->plainx[y] = px;
+			b->plainc[y] = bg;
+		} else if (b->plainx[y] < win.w && b->plainc[y] == bg) {
+			/* what is beside them is as it was */
+			b->plainx[y] = MAX(b->plainx[y], px);
+		} else {
+			b->plainx[y] = win.w;
+		}
+	}
 }
 
 static void
@@ -497,6 +565,8 @@ wbuffree(WBuf *b)
 			close(b->dmafd);
 	}
 	free(b->stale);
+	free(b->plainx);
+	free(b->plainc);
 	memset(b, 0, sizeof(*b));
 }
 
@@ -891,7 +961,7 @@ static int
 wbufnew(WBuf *b)
 {
 	struct wl_shm_pool *pool;
-	int fd;
+	int fd, y;
 
 	/* (whole pages, and never made shorter: asked of a dma-buf) */
 	b->size = ((size_t)win.w * win.h * 4 + sysconf(_SC_PAGESIZE) - 1)
@@ -905,6 +975,10 @@ wbufnew(WBuf *b)
 		b->data = NULL;
 		return 0;
 	}
+#ifdef MADV_POPULATE_WRITE
+	/* all of it is about to be drawn in: at once, not page by page */
+	madvise(b->data, b->size, MADV_POPULATE_WRITE);
+#endif
 	pool = wl_shm_create_pool(xw.shm, fd, b->size);
 	b->buf = wl_shm_pool_create_buffer(pool, 0, win.w, win.h, win.w * 4,
 			WL_SHM_FORMAT_XRGB8888);
@@ -917,6 +991,12 @@ wbufnew(WBuf *b)
 	b->stale = xmalloc(win.h);
 	memset(b->stale, 1, win.h);
 	b->nstale = win.h;
+	b->plainx = xmalloc(win.h * sizeof(*b->plainx));
+	b->plainc = xmalloc(win.h * sizeof(*b->plainc));
+	for (y = 0; y < win.h; y++) {
+		b->plainx[y] = win.w;
+		b->plainc[y] = 0;
+	}
 	return 1;
 }
 
@@ -1068,7 +1148,7 @@ wlsize(int lw, int lh, int force)
 	if (w == win.w && h == win.h && (xw.buf || xw.resting) && !force)
 		return;
 	cresize(w, h);
-	xw.need = 1;
+	xw.need = 2;
 }
 
 static void
@@ -1140,7 +1220,6 @@ xscroll(int top, int bot, int n)
 	int h = (bot - top + 1 - abs(n)) * win.ch;
 	int y = win.vborderpx + top * win.ch, d = n * win.ch;
 	int yd, ys, i;
-	size_t row = (size_t)win.w * 4;
 
 	if (h <= 0)
 		return;
@@ -1153,8 +1232,7 @@ xscroll(int top, int bot, int n)
 	for (i = 0; i < h; i++) {
 		yd = n > 0 ? y + i : y - d + h - 1 - i;
 		ys = yd + d;
-		memcpy(b->data + (size_t)yd * win.w, (b->stale[ys] && f && f != b
-				? f->data : b->data) + (size_t)ys * win.w, row);
+		wcopyrow(b, yd, b->stale[ys] && f && f != b ? f : b, ys, 0, 0);
 		b->nstale -= b->stale[yd];
 		b->stale[yd] = 0;
 	}
@@ -1184,7 +1262,7 @@ xfinishdraw(void)
 		return;
 	}
 	/* all of it is shown: what was not drawn is brought up to date */
-	wsync(0, win.h);
+	wupdate(0, win.h);
 	for (o = xw.bufs; o < xw.bufs + LEN(xw.bufs); o++) {
 		if (!o->buf || o == b)
 			continue;
@@ -1452,6 +1530,41 @@ kpress(KeySym ksym, uint state, char *buf, int len)
 	ttywrite(buf, len, 1);
 }
 
+/*
+ * The keymap the compositor gave and the table of the Compose key take a few
+ * ms to make out. That is put off until a key or a modifier comes, or there
+ * is nothing else to do, so that the program in a new window starts at once.
+ */
+static struct { char *map; size_t size; int composed; } kbnew;
+
+static void
+kbready(void)
+{
+	if (!kbnew.map)
+		return;
+	xkb_state_unref(xw.xstate);
+	xkb_keymap_unref(xw.keymap);
+	xw.keymap = xkb_keymap_new_from_string(xw.xkb, kbnew.map,
+			XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+	munmap(kbnew.map, kbnew.size);
+	kbnew.map = NULL;
+	xw.xstate = xw.keymap ? xkb_state_new(xw.keymap) : NULL;
+}
+
+static void
+kbcompose(void)
+{
+	const char *locale = setlocale(LC_CTYPE, NULL);
+
+	if (kbnew.composed)
+		return;
+	kbnew.composed = 1;
+	xw.ctable = xkb_compose_table_new_from_locale(xw.xkb, locale ? locale : "C",
+			XKB_COMPOSE_COMPILE_NO_FLAGS);
+	if (xw.ctable)
+		xw.cstate = xkb_compose_state_new(xw.ctable, XKB_COMPOSE_STATE_NO_FLAGS);
+}
+
 /* The key in its layout without Shift, in the first layout, and in the first
  * one that has a Latin character on it. */
 static void
@@ -1501,6 +1614,7 @@ wlkey(xkb_keycode_t code)
 	int len = -1;
 	xkb_keysym_t sym = xkb_state_key_get_one_sym(xw.xstate, code);
 
+	kbcompose();
 	wlkeybase(code);
 	clock_gettime(CLOCK_MONOTONIC, &xw.keyat);
 
@@ -1568,12 +1682,10 @@ kbkeymap(void *data, struct wl_keyboard *k, uint32_t format, int32_t fd,
 	close(fd);
 	if (map == MAP_FAILED)
 		return;
-	xkb_state_unref(xw.xstate);
-	xkb_keymap_unref(xw.keymap);
-	xw.keymap = xkb_keymap_new_from_string(xw.xkb, map,
-			XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
-	munmap(map, size);
-	xw.xstate = xw.keymap ? xkb_state_new(xw.keymap) : NULL;
+	if (kbnew.map)
+		munmap(kbnew.map, kbnew.size);
+	kbnew.map = map;
+	kbnew.size = size;
 }
 
 static void
@@ -1608,6 +1720,7 @@ kbkey(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t time,
 {
 	xkb_keycode_t code = key + 8;
 
+	kbready();
 	if (!xw.xstate)
 		return;
 	if (state != WL_KEYBOARD_KEY_STATE_PRESSED) {
@@ -1634,6 +1747,7 @@ kbmods(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t depressed,
 	};
 	int i;
 
+	kbready();
 	if (!xw.xstate)
 		return;
 	xkb_state_update_mask(xw.xstate, depressed, latched, locked, 0, 0, group);
@@ -2063,8 +2177,6 @@ wluserfiles(void)
 void
 xinit(int cols, int rows)
 {
-	const char *locale;
-
 	xw.scale = 120;
 	/* UNDERTERM_DIRECT=0: always by copy (see wdirect) */
 	xw.direct = getenv("UNDERTERM_DIRECT") && !strcmp(getenv("UNDERTERM_DIRECT"), "0") ? 0 : -1;
@@ -2085,9 +2197,6 @@ xinit(int cols, int rows)
 	xdg_wm_base_add_listener(xw.wmbase, &wmlistener, NULL);
 
 	/* font */
-	if (!FcInit())
-		die("could not init fontconfig.\n");
-
 	usedfont = (opt_font == NULL)? font : opt_font;
 	xloadfonts(usedfont, 0);
 
@@ -2101,11 +2210,6 @@ xinit(int cols, int rows)
 
 	/* the keyboard */
 	xw.xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-	locale = setlocale(LC_CTYPE, NULL);
-	xw.ctable = xkb_compose_table_new_from_locale(xw.xkb, locale ? locale : "C",
-			XKB_COMPOSE_COMPILE_NO_FLAGS);
-	if (xw.ctable)
-		xw.cstate = xkb_compose_state_new(xw.ctable, XKB_COMPOSE_STATE_NO_FLAGS);
 	xw.ktype = 1;
 	xw.repfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
 	xw.rate = 25;
@@ -2169,11 +2273,11 @@ void
 run(void)
 {
 	fd_set rfd, wset;
-	int wfd = wl_display_get_fd(xw.dpy), ttyfd, xev, drawing, maxfd, n, trim,
+	int wfd = wl_display_get_fd(xw.dpy), ttyfd, xev, maxfd, n, trim,
 	    infd, ttyin;
-	int echo = 0, quiet = 0;  /* steps of rest() made since the last drawing */
-	size_t got = 0;
-	struct timespec seltv, *tv, now, lastblink, trigger, rested = {0};
+	int quiet = 0;  /* steps of rest() made since the last drawing */
+	size_t got;
+	struct timespec seltv, *tv, now, after, lastblink, rested = {0};
 	double timeout;
 	uint64_t expired;
 
@@ -2185,7 +2289,7 @@ run(void)
 	xw.need = 1;
 	maxfd = MAX(MAX(MAX(wfd, ttyfd), xw.repfd), userwatch);
 
-	for (timeout = -1, drawing = 0, lastblink = (struct timespec){0};;) {
+	for (timeout = -1, lastblink = (struct timespec){0};;) {
 		/* what is already read is handled before sleeping */
 		while (wl_display_prepare_read(xw.dpy) != 0)
 			wl_display_dispatch_pending(xw.dpy);
@@ -2250,6 +2354,8 @@ run(void)
 				else
 					wlrest(1);
 				rest(trim);
+				fontssave();
+				kbcompose();
 				quiet = MAX(quiet, trim);
 				rested = now;
 				continue;
@@ -2266,15 +2372,18 @@ run(void)
 			die("the connection to the compositor was lost\n");
 		if (FD_ISSET(xw.repfd, &rfd) &&
 		    read(xw.repfd, &expired, sizeof(expired)) > 0 && xw.repkey) {
+			kbready();
 			xw.ktype = 2;
-			wlkey(xw.repkey);
+			if (xw.xstate)
+				wlkey(xw.repkey);
 			xw.ktype = 1;
 		}
 
 		if (FD_ISSET(ttyfd, &wset))
 			ttyflush();
+		got = 0;
 		if (ttyin)
-			got += ttyread();
+			got = ttyread();
 		if (userwatch >= 0 && FD_ISSET(userwatch, &rfd)) {
 			wluserfiles();
 			maxfd = MAX(maxfd, userwatch);
@@ -2288,34 +2397,21 @@ run(void)
 		 * frame was shown, a buffer is free again): drawing on each
 		 * of those would bring the next one, for ever.
 		 */
-		if (n > 0 && !xev && !drawing && !ttyin)
+		if (n > 0 && !xev && !upd.drawing && !ttyin)
 			continue;
 
 		/*
 		 * To reduce flicker and tearing, when new content or event
 		 * triggers drawing, we first wait a bit to ensure we got
-		 * everything, and if nothing new arrives - we draw.
-		 * We start with trying to wait minlatency ms. If more content
-		 * arrives sooner, we retry with shorter and shorter periods,
-		 * and eventually draw even without idle after maxlatency ms.
-		 * Typically this results in low latency while interacting,
-		 * maximum latency intervals during `cat huge.txt`, and perfect
-		 * sync with periodic updates from animations/key-repeats/etc.
+		 * everything, and if nothing new arrives - we draw: see
+		 * settle. Output without a pause is drawn every maxlatency
+		 * ms. Something else that woke us up does not end the wait.
 		 */
-		if (ttyin || xev) {
-			if (!drawing) {
-				trigger = now;
-				drawing = 1;
-				echo = TIMEDIFF(now, xw.keyat) < 50;
-			}
-			/*
-			 * The answer to a key is a few bytes: an echo is all
-			 * there is, a line coloured anew is written in one go
-			 * or close to it. No long wait for more then.
-			 */
-			timeout = (maxlatency - TIMEDIFF(now, trigger)) \
-			          / maxlatency * (!echo || got > 256 ? minlatency :
-			          got > 32 ? MIN(minlatency, 0.3) : 0);
+		if (ttyin || xev || (n > 0 && upd.drawing)) {
+			clock_gettime(CLOCK_MONOTONIC, &after);
+			timeout = settle(TIMEMS(now), TIMEMS(after), got,
+					got ? tsyncstate() : 0, xev,
+					TIMEDIFF(now, xw.keyat) < 50);
 			if (timeout > 0)
 				continue;  /* we have time, try to find idle */
 		}
@@ -2342,8 +2438,7 @@ run(void)
 			redraw();
 		else
 			draw();
-		drawing = 0;
-		got = 0;
+		settled();
 		quiet = 0;
 		if (TIMEDIFF(now, rested) > 30000) {
 			rest(0);

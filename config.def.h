@@ -62,10 +62,12 @@ int allowaltscreen = 1;
 int allowwindowops = 0;
 
 /*
- * draw latency range in ms - from new content/keypress/etc until drawing.
- * within this range, st draws when content stops arriving (idle). mostly it's
- * near minlatency, but it waits longer for slow updates to avoid partial draw.
- * low minlatency will tear/flicker more, as it can "detect" idle too early.
+ * draw latency range in ms - from new content until drawing.
+ * what arrives is drawn when nothing more follows it for a moment: for as long
+ * as the pauses in the program's updates are, which is learned from them
+ * (settle.h), and minlatency at most. what never pauses is drawn every
+ * maxlatency. low minlatency will tear/flicker more, as the pauses within an
+ * update that are longer are taken for its end.
  */
 static double minlatency = 2;
 static double maxlatency = 33;

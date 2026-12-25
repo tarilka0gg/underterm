@@ -234,6 +234,7 @@ typedef struct {
 	int histn;    /* rows kept */
 	int scr;      /* rows the view is scrolled back by */
 	int sync;     /* synchronized output (mode 2026) is on */
+	int syncend;  /* it was turned off, and tsyncstate has not told yet */
 	struct timespec synct; /* when it was turned on */
 	/* the kitty keyboard protocol: the flags of each screen, and those
 	 * pushed before them (the oldest go when there are too many) */
@@ -2653,6 +2654,19 @@ tpagerows(void)
 }
 
 /*
+ * What the output read since the last call says of its update: 1: it goes
+ * on until its end is marked (mode 2026), 2: that was the end, 0: neither.
+ */
+int
+tsyncstate(void)
+{
+	int end = term.syncend;
+
+	term.syncend = 0;
+	return term.sync ? 1 : end ? 2 : 0;
+}
+
+/*
  * Whether drawing waits for the application to finish an update (mode
  * 2026). One left open is given up on after SYNC_TIMEOUT. *wait gets the
  * ms left until then.
@@ -3553,6 +3567,7 @@ tsetmode(int priv, int set, const int *args, int narg)
 				xsetmode(set, MODE_BRCKTPASTE);
 				break;
 			case 2026: /* synchronized output: draw when it ends */
+				term.syncend = !set && (term.sync || term.syncend);
 				term.sync = set;
 				if (set)
 					clock_gettime(CLOCK_MONOTONIC, &term.synct);
