@@ -38,9 +38,9 @@ static void touchall(void) {
 		if (g->u != ' ' || g->mode || g->bg != defaultbg) FAIL("used %d but cell %d,%d is u %x mode %x", term.used[y], x, y, g->u, g->mode); }
 	for (y = 0; y < term.row; y++) for (x = 0; x < term.col; x++) { sum += TLINE(y)[x].u + tunderline(y)[x].u + selected(x, y); }
 	for (y = HTOP; y < term.row; y++) sum += HLINE(y)[term.col-1].u;
-	for (y = HTOP; y < term.row && term.col > 1; y++) { Line l = HLINE(y); for (x = 0; x < term.col; x++) /* no half of a wide character stands alone */
+	for (y = HTOP; y < term.row; y++) { Line l = HLINE(y); for (x = 0; x < term.col; x++) /* no half of a wide character stands alone */
 		if (!(l[x].mode & ATTR_WIDE) != !(x + 1 < term.col && (l[x+1].mode & ATTR_WDUMMY)) || (!x && (l[0].mode & ATTR_WDUMMY))) FAIL("half a wide character at %d,%d of %d", x, y, term.col); }
-	if (term.alt && term.col > 1) for (y = 0; y < term.row; y++) for (x = 0; x < term.col; x++)
+	if (term.alt) for (y = 0; y < term.row; y++) for (x = 0; x < term.col; x++)
 		if (!(term.alt[y][x].mode & ATTR_WIDE) != !(x + 1 < term.col && (term.alt[y][x+1].mode & ATTR_WDUMMY))) FAIL("half a wide character at %d,%d of the other screen", x, y);
 }
 static const char *pieces[] = {

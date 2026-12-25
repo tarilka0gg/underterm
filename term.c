@@ -4889,6 +4889,11 @@ check_control_code:
 		USED(term.c.y, term.col);
 	}
 
+	if (width > term.col) {
+		/* one column has no room for it: a space, as when resized */
+		u = ' ';
+		width = 1;
+	}
 	if (term.c.x+width > term.col) {
 #ifndef NO_WPAD_MARK
 		/*
