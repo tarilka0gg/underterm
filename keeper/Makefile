@@ -42,7 +42,8 @@ $(O)/sandbox.o: keeper.h sandbox.h
 $(O)/proto.o: proto.h frame.h
 $(O)/where.o: where.h
 $(O)/ut-keeper.o: frame.h keeper.h proto.h sandbox.h where.h
-$(O)/attach.o: frame.h proto.h where.h
+$(O)/view.o: frame.h proto.h view.h gen/width.h
+$(O)/attach.o: frame.h proto.h view.h where.h
 $(O)/%.o: %.c Makefile ../config.mk | $(O)
 	$(CC) $(FLAGS) -c $< -o $@
 
@@ -58,8 +59,9 @@ keeper-libs:
 
 ut-keeper$(B): $(O)/ut-keeper.o $(O)/where.o $(LIBOBJ)
 	$(CC) $(CFLAGS) -pie -Wl,-z,relro,-z,now -o $@ $(O)/ut-keeper.o $(O)/where.o $(LIBOBJ) $(LIBS) $(LDFLAGS)
-ut-attach$(B): $(O)/attach.o $(O)/where.o $(O)/proto.o
-	$(CC) $(CFLAGS) -pie -Wl,-z,relro,-z,now -o $@ $(O)/attach.o $(O)/where.o $(O)/proto.o $(LDFLAGS)
+ATTACHOBJ = $(O)/attach.o $(O)/view.o $(O)/where.o $(O)/proto.o $(O)/diacritics.o
+ut-attach$(B): $(ATTACHOBJ)
+	$(CC) $(CFLAGS) -pie -Wl,-z,relro,-z,now -o $@ $(ATTACHOBJ) $(LDFLAGS)
 
 sanitized:
 	$(MAKE) B=-san CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all" ut-keeper-san ut-attach-san

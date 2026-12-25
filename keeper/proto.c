@@ -64,14 +64,24 @@ msg_end(Buf *b, size_t at)
 	put32(b->p + at, b->n - at - 4);
 }
 
-/* ---- JSON ---- */
+/* ---- UTF-8 ---- */
 
-/* The length of the character at s, 0 when it is no UTF-8 (nor one that is cut off, too long, or half a pair). */
-static size_t
-runelen(const unsigned char *s, size_t n, uint32_t *u)
+size_t
+utf8_put(uint32_t u, unsigned char *s)
+{
+	int len = u < 0x80 ? 1 : u < 0x800 ? 2 : u < 0x10000 ? 3 : 4, i;
+
+	for (i = len - 1; i > 0; i--, u >>= 6)
+		s[i] = 0x80 | (u & 0x3f);
+	s[0] = len == 1 ? u : (0xf00 >> len & 0xff) | u;
+	return len;
+}
+
+size_t
+utf8_rune(const unsigned char *s, size_t n, uint32_t *u)
 {
 	static const uint32_t least[] = { 0, 0, 0x80, 0x800, 0x10000 };
-	size_t i, len = *s < 0x80 ? 1 : (*s & 0xe0) == 0xc0 ? 2 : (*s & 0xf0) == 0xe0 ? 3 :
+	size_t i, len = !n ? 0 : *s < 0x80 ? 1 : (*s & 0xe0) == 0xc0 ? 2 : (*s & 0xf0) == 0xe0 ? 3 :
 		(*s & 0xf8) == 0xf0 ? 4 : 0;
 
 	if (!len || len > n)
@@ -85,6 +95,8 @@ runelen(const unsigned char *s, size_t n, uint32_t *u)
 	return *u < least[len] || *u > 0x10ffff || (*u >= 0xd800 && *u < 0xe000) ? 0 : len;
 }
 
+/* ---- JSON ---- */
+
 void
 json_text(Buf *b, const char *str, size_t n)
 {
@@ -94,7 +106,7 @@ json_text(Buf *b, const char *str, size_t n)
 
 	add(b, "\"", 1);
 	for (; n > 0; s += len, n -= len) {
-		if (!(len = runelen(s, n, &u))) {
+		if (!(len = utf8_rune(s, n, &u))) {
 			len = 1;
 			add(b, "\xef\xbf\xbd", 3);
 		} else if (u == '\n' || u == '\t') {
@@ -160,7 +172,7 @@ text(Json *j, char *out)
 		if (*j->s < ' ')
 			return -1;
 		if (*j->s != '\\') {
-			if (!(len = runelen(j->s, j->end - j->s, &u)))
+			if (!(len = utf8_rune(j->s, j->end - j->s, &u)))
 				return -1;
 			memcpy(out, j->s, len);
 			out += len;

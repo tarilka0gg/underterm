@@ -73,6 +73,11 @@ get32(const unsigned char *p)
 unsigned char *buf_more(Buf *b, size_t n);
 __attribute__((format(printf, 2, 3))) void buf_printf(Buf *b, const char *fmt, ...);
 
+/* The length of the character at s, 0 when it is no UTF-8 (nor one that is cut off, too long, or half a pair). */
+size_t utf8_rune(const unsigned char *s, size_t n, uint32_t *u);
+/* Writes one, 4 bytes at most. Its length. */
+size_t utf8_put(uint32_t u, unsigned char *s);
+
 /* A message begins at the end of b: where, for msg_end to fill in its length. */
 size_t msg_begin(Buf *b, int kind);
 void msg_end(Buf *b, size_t at);

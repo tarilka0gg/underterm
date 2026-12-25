@@ -7,7 +7,7 @@
  * hostile text.
  *
  *   ut-keeper new [options] -- COMMAND ...
- *   ut-keeper list
+ *   ut-keeper list [--json]
  *   ut-keeper end ID
  *   ut-keeper selftest
  */
@@ -43,7 +43,7 @@
 static struct {
 	char id[17];
 	char name[128];
-	char command[256];
+	char **command;          /* what was asked for, up to a NULL */
 	time_t created;
 	pid_t program, keeper;
 	int master;              /* kept, so that a keeper may die and the program not notice */
@@ -103,6 +103,7 @@ program(int slave, char **args, const char *term)
 		close(slave);
 	setenv("TERM", term, 1);
 	setenv("COLORTERM", "truecolor", 1);
+	setenv("UT_SESSION", s.id, 1); /* so that ut-attach does not show a session in itself */
 	unsetenv("COLUMNS");
 	unsetenv("LINES");
 	execvp(args[0], args);
@@ -236,6 +237,19 @@ hearkeeper(void)
 
 /* ---- whoever comes ---- */
 
+/* The command as one text, for people. */
+static void
+commandline(Buf *b)
+{
+	char line[256] = "";
+	size_t n = 0;
+	int i;
+
+	for (i = 0; s.command[i] && n < sizeof(line); i++)
+		n += snprintf(line + n, sizeof(line) - n, "%s%s", i ? " " : "", s.command[i]);
+	json_text(b, line, strlen(line));
+}
+
 static void
 arrive(int listener)
 {
@@ -276,8 +290,13 @@ arrive(int listener)
 	}
 	buf_printf(&b, "{\"id\":\"%s\",\"name\":", s.id);
 	json_text(&b, s.name, strlen(s.name));
-	buf_printf(&b, ",\"command\":");
-	json_text(&b, s.command, strlen(s.command));
+	buf_printf(&b, ",\"command\":[");
+	for (i = 0; s.command[i] && b.n < 4096; i++) {
+		buf_printf(&b, i ? "," : "");
+		json_text(&b, s.command[i], strnlen(s.command[i], 1024));
+	}
+	buf_printf(&b, "],\"line\":");
+	commandline(&b);
 	buf_printf(&b, ",\"title\":");
 	json_text(&b, s.title, strlen(s.title));
 	buf_printf(&b, ",\"pid\":%d,\"keeper\":%d,\"created\":%lld,\"clients\":%d,\"columns\":%d,\"rows\":%d%s%s}",
@@ -410,7 +429,7 @@ usage(void)
 	        "         --term NAME        TERM for the program (xterm-256color)\n"
 	        "         --sandbox full|weak|off\n"
 	        "         --foreground       stay, and end as the program did\n"
-	        "       ut-keeper list\n"
+	        "       ut-keeper list [--json]\n"
 	        "       ut-keeper end ID\n"
 	        "       ut-keeper selftest                          try to break out of the sandbox\n");
 	exit(2);
@@ -482,7 +501,7 @@ new(int argc, char **argv)
 	static const char digits[] = "0123456789abcdef";
 	const char *term = "xterm-256color", *dir;
 	unsigned char random[4];
-	char line[1200];
+	char line[32];
 	int i, foreground = 0, sigfd, out = 1, fd;
 	size_t n;
 
@@ -535,6 +554,8 @@ new(int argc, char **argv)
 	argc -= i + 1;
 	if (argc < 1)
 		usage();
+	/* nothing of whoever starts this goes on into the session */
+	close_range(3, ~0U, 0);
 	if (!(dir = where_dir()))
 		return 1;
 	if (getrandom(random, sizeof(random), 0) != sizeof(random))
@@ -545,8 +566,7 @@ new(int argc, char **argv)
 	}
 	opt.id = s.id;
 	opt.name = s.name;
-	for (i = 0, n = 0; i < argc && n < sizeof(s.command); i++)
-		n += snprintf(s.command + n, sizeof(s.command) - n, "%s%s", i ? " " : "", argv[i]);
+	s.command = argv;
 	s.created = time(NULL);
 	s.cols = opt.cols;
 	s.rows = opt.rows;
@@ -577,7 +597,7 @@ new(int argc, char **argv)
 		kill(-s.program, SIGKILL);
 		return 1;
 	}
-	n = snprintf(line, sizeof(line), "%s %s\n", s.id, paths[0]);
+	n = snprintf(line, sizeof(line), "%s\n", s.id);
 	if (write(out, line, n) != (ssize_t)n)
 		quit("write");
 	if (!foreground) {
@@ -625,7 +645,7 @@ listedmember(void *arg, const char *name, int kind, const char *text, double num
 
 	if (kind == 's' && !strcmp(name, "name"))
 		copytext(l->name, sizeof(l->name), text);
-	else if (kind == 's' && !strcmp(name, "command"))
+	else if (kind == 's' && !strcmp(name, "line"))
 		copytext(l->command, sizeof(l->command), text);
 	else if (kind == 's' && !strcmp(name, "title"))
 		copytext(l->title, sizeof(l->title), text);
@@ -656,6 +676,23 @@ listone(void *arg, const char *id, const char *json)
 	snprintf(size, sizeof(size), "%dx%d", l.cols, l.rows);
 	printf("%-10s %-16s %-12s %-9s %d client%s  %s%s%s%s\n", id, l.name[0] ? l.name : "-", t, size, l.clients,
 	       l.clients == 1 ? " " : "s", l.ended, l.command, l.title[0] ? "  | " : "", l.title);
+}
+
+/* As one JSON array, for programs. */
+static void
+nomember(void *arg, const char *name, int kind, const char *text, double num)
+{
+	(void)arg, (void)name, (void)kind, (void)text, (void)num;
+}
+
+static void
+listjson(void *arg, const char *id, const char *json)
+{
+	int *n = arg;
+
+	(void)id;
+	if (!json_read(json, strlen(json), nomember, NULL))
+		printf("%s%s", (*n)++ ? "," : "[", json);
 }
 
 static int
@@ -756,6 +793,13 @@ main(int argc, char **argv)
 		return new(argc - 2, argv + 2);
 	if (argc == 2 && !strcmp(argv[1], "list")) {
 		where_each(listone, NULL);
+		return 0;
+	}
+	if (argc == 3 && !strcmp(argv[1], "list") && !strcmp(argv[2], "--json")) {
+		int n = 0;
+
+		where_each(listjson, &n);
+		printf(n ? "]\n" : "[]\n");
 		return 0;
 	}
 	if (argc == 3 && !strcmp(argv[1], "end"))
