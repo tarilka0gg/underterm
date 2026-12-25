@@ -160,12 +160,12 @@ showrow(const char *who, const Glyph *l, int cols)
 	fprintf(stderr, "\n");
 }
 
-/* Row a of the session and b of the client look the same. */
+/* The first cols cells of row a of the session and b of the client look the same. */
 static void
-rowsame(const char *when, const char *what, int y, const Glyph *a, const Glyph *b)
+cellssame(const char *when, const char *what, int y, const Glyph *a, const Glyph *b, int cols)
 {
 	static Seen sa, sb;
-	int x, cols = term.col;
+	int x;
 
 	for (x = 0; x < cols; x++) {
 		if (a[x].u < 0x7f && a[x].u == b[x].u && !memcmp(&a[x], &b[x], sizeof(*a)) && !a[x].link)
@@ -184,6 +184,12 @@ rowsame(const char *when, const char *what, int y, const Glyph *a, const Glyph *
 			fail("%s: %s %d, cell %d of %d differs", when, what, y, x, cols);
 		}
 	}
+}
+
+static void
+rowsame(const char *when, const char *what, int y, const Glyph *a, const Glyph *b)
+{
+	cellssame(when, what, y, a, b, term.col);
 }
 
 static void
@@ -217,6 +223,199 @@ hold(const FrameInfo *fi, int push)
 		held[nheld].row = r, held[nheld++].left = 0;
 	pushed = term.gone;
 	nothingheld = 0;
+}
+
+/*
+ * Frames consist of what design.md, section 4, lists and of nothing else.
+ */
+static const uchar *
+number(const uchar *p, int *n)
+{
+	*n = -1;
+	if (*p == '0' && isdigit(p[1]))
+		return p;
+	for (; isdigit(*p) && *n < 100000; p++)
+		*n = MAX(*n, 0) * 10 + *p - '0';
+	return p;
+}
+
+static const uchar *
+onecolour(const uchar *p, int *ok)
+{
+	int i, n;
+
+	/* p is behind 38, 48, 58 */
+	*ok = 0;
+	if (!strncmp((char *)p, ";5;", 3)) {
+		p = number(p + 3, &n);
+		*ok = BETWEEN(n, 0, 255);
+	} else if (!strncmp((char *)p, ";2", 2)) {
+		for (p += 2, i = 0; i < 3; i++) {
+			if (*p != ';')
+				return p;
+			p = number(p + 1, &n);
+			if (!BETWEEN(n, 0, 255))
+				return p;
+		}
+		*ok = 1;
+	}
+	return p;
+}
+
+/* p is behind CSI 0. In the order of the list, each at most once. */
+static int
+looksok(const uchar *p)
+{
+	int n, ok, last = 0, at;
+
+	while (*p == ';') {
+		p = number(p + 1, &n);
+		if (n == 38 || n == 48 || n == 58) {
+			p = onecolour(p, &ok);
+			if (!ok)
+				return 0;
+			at = n;
+		} else if (BETWEEN(n, 30, 37) || BETWEEN(n, 90, 97)) {
+			at = 38;
+		} else if (BETWEEN(n, 40, 47) || BETWEEN(n, 100, 107)) {
+			at = 48;
+		} else if (BETWEEN(n, 1, 9) && n != 6) {
+			at = n;
+			if (n == 4 && *p == ':') {
+				if (!BETWEEN(p[1], '2', '5'))
+					return 0;
+				p += 2;
+			}
+		} else {
+			return 0;
+		}
+		if (at <= last)
+			return 0;
+		last = at;
+	}
+	return *p == 'm';
+}
+
+/* Returns NULL or what is wrong at *at. (There is a 0 behind the last byte.) */
+static const char *
+notallowed(const uchar *p, size_t n, size_t *at)
+{
+	static const int modes[] = { 1, 9, 1000, 1002, 1003, 1006, 1004, 25, 1049, 2004 };
+	const uchar *begin = p, *end = p + n, *q;
+	int a, b, i, region = 0; /* 1: set, 2: and used */
+	Rune u;
+
+	for (; p < end; *at = p - begin) {
+		*at = p - begin;
+		if (*p != '\033') {
+			if (region)
+				return "something else while there is a scroll region";
+			if (*p == '\n') {
+				p++;
+				continue;
+			}
+			i = utf8decode((char *)p, &u, end - p);
+			if (!i || (u == UTF_INVALID && memcmp(p, "\xef\xbf\xbd", 3)))
+				return "not UTF-8";
+			if (u < ' ' || BETWEEN(u, 0x7f, 0x9f) || u == 0x2028 || u == 0x2029)
+				return "a control character";
+			p += i;
+			continue;
+		}
+		p++;
+		if (*p == '=' || *p == '>') {
+			p++;
+			continue;
+		}
+		if (*p == ']') {
+			for (q = ++p; q < end && *q != '\033'; q++) {
+				if (!BETWEEN(*q, 0x20, 0x7e))
+					return "a string with something else in it";
+			}
+			if (q + 1 >= end || q[1] != '\\')
+				return "a string without an end";
+			if (!strncmp((char *)p, "8;;", 3)) {
+				;
+			} else if (*p == '4' && p[1] == ';') {
+				p = number(p + 2, &a);
+				if (!BETWEEN(a, 0, 255) || *p++ != ';')
+					return "OSC 4";
+				goto rgb;
+			} else if (!strncmp((char *)p, "10;", 3) || !strncmp((char *)p, "11;", 3) ||
+			           !strncmp((char *)p, "12;", 3)) {
+				p += 3;
+rgb:
+				for (i = 1; i < 7 && isxdigit(p[i]); i++)
+					;
+				if (*p != '#' || p + 7 != q)
+					return "a colour";
+			} else {
+				p = number(p, &a);
+				if (p != q || (a != 104 && !BETWEEN(a, 110, 112)))
+					return "an OSC";
+			}
+			p = q + 2;
+			continue;
+		}
+		if (*p++ != '[')
+			return "an escape sequence";
+		if (*p == '?') {
+			p = number(p + 1, &a);
+			for (i = 0; i < (int)LEN(modes) && modes[i] != a; i++)
+				;
+			if (i == (int)LEN(modes) || (*p != 'h' && *p != 'l'))
+				return "a mode";
+			p++;
+			continue;
+		}
+		if (*p == '=') {
+			p = number(p + 1, &a);
+			if (a < 0 || strncmp((char *)p, ";1u", 3))
+				return "the keyboard's flags";
+			p += 3;
+			continue;
+		}
+		if (*p == '0' && (p[1] == ';' || p[1] == 'm')) {
+			if (!looksok(p + 1))
+				return "looks";
+			while (*p++ != 'm')
+				;
+			continue;
+		}
+		if (*p == 'K') {
+			p++;
+			continue;
+		}
+		if (*p == 'r') {
+			if (region != 2)
+				return "a scroll region taken off that was not used";
+			region = 0;
+			p++;
+			continue;
+		}
+		p = number(p, &a);
+		if (*p == ';') {
+			p = number(p + 1, &b);
+			if (*p == 'H' && a > 0 && a <= term.row && b > 0 && b <= term.col && !region) {
+				p++;
+			} else if (*p == 'r' && a > 0 && a < b && b <= term.row && !region) {
+				region = 1;
+				p++;
+			} else {
+				return "a CSI with two numbers";
+			}
+		} else if (*p == 'X' && a > 0 && a <= term.col && !region) {
+			p++;
+		} else if ((*p == 'S' || *p == 'T') && a > 0 && a < term.row && region != 2) {
+			region *= 2;
+			p++;
+		} else if (*p == ' ' && p[1] == 'q' && a >= 0) {
+			p += 2;
+		} else {
+			return "a CSI";
+		}
+	}
+	return region ? "a scroll region is left" : NULL;
 }
 
 static void
@@ -283,7 +482,135 @@ compare(int seed, int nframe, int push, const FrameInfo *fi, int all)
 	}
 }
 
+/* ---- rows and searches ---- */
+
+/* Row number y (a second way to say it: from the top of all there is). */
+static const Glyph *
+therow(uint32_t y)
+{
+	int i = (int)(y - (term.gone - term.histn));
+
+	return i < term.histn ? HLINE(i - term.histn) :
+		(IS_SET(MODE_ALTSCREEN) ? term.alt : term.line)[i - term.histn];
+}
+
+/* The rows as text, shown on another terminal, are the rows. */
+static void
+rowscheck(int seed)
+{
+	static Buf b;
+	uint32_t oldest = term.gone - term.histn, end = term.gone + term.row, first, count, y, last;
+	const uchar *p, *q;
+	const char *bad;
+	char when[64];
+	size_t at;
+
+	snprintf(when, sizeof(when), "seed %d, rows of %d columns", seed, term.col);
+	b.n = 0;
+	if (frame_rows(term.epoch + 1, oldest, 1, &b) != -1 || b.n)
+		fail("%s: rows of another epoch", when);
+	first = oldest + pick(term.histn + term.row);
+	count = 1 + pick(300);
+	if (!pick(4))
+		first -= pick(20); /* some that are not there */
+	if (frame_rows(term.epoch, first, count, &b))
+		fail("%s: none", when);
+	buf_add(&b, "", 1);
+	cl_new(term.col, 2);
+	last = MIN((int)(end - first), (int)count) + first;
+	for (y = (int)(first - oldest) < 0 ? oldest : first, p = b.p; (int)(last - y) > 0; y++, p = q + 1) {
+		const Glyph *l = therow(y);
+
+		q = p + strcspn((char *)p, "\n\v");
+		if (!*q)
+			fail("%s: row %u is not there", when, y);
+		if (*q != (l[term.col-1].mode & ATTR_WRAP ? '\v' : '\n'))
+			fail("%s: row %u goes on: %d", when, y, *q);
+		if ((bad = notallowed(p, q - p, &at)))
+			fail("%s: row %u at %zu: %s", when, y, at, bad);
+		cl_write("\033[H\033[2J", 7);
+		cl_write((char *)p, q - p);
+		if ((bad = cl_unclean()))
+			fail("%s: row %u: %s", when, y, bad);
+		/* (a last cell that a wide character did not fit in is not sent) */
+		cellssame(when, "scrollback", y, l, cl_row(0), term.col -
+		          ((l[term.col-1].mode & (ATTR_WRAP | ATTR_WPAD)) == (ATTR_WRAP | ATTR_WPAD)));
+	}
+	if (p != b.p + b.n - 1)
+		fail("%s: %zu bytes too much", when, b.p + b.n - 1 - p);
+}
+
+/* A search done the simple way: every line as one text, from its end on. */
+static void
+findcheck(int seed)
+{
+	static struct { Rune u; uint32_t row; int col, wide; } *t;
+	static Hit hits[500], want[500];
+	static int cap;
+	int n = 0, i, k, x, len, a, matchcase = pick(2), found, nwant = 0;
+	uint32_t y, end = term.gone + term.row, total, all = 0;
+	Rune w[16], u;
+	char text[16 * 4 + 1], *o = text;
+	const Glyph *l;
+
+	/* all there is, 0 where a line ends */
+	for (y = term.gone - term.histn; y != end; y++) {
+		if (n + term.col + 1 > cap)
+			t = xrealloc(t, (cap = 2 * (n + term.col + 1)) * sizeof(*t));
+		l = therow(y);
+		for (x = 0; x < term.col; x++) {
+			if (l[x].mode & (ATTR_WDUMMY | ATTR_WPAD))
+				continue;
+			u = l[x].mode & ATTR_IMAGE ? ' ' : cellbase(l[x].u);
+			t[n].u = u;
+			t[n].row = y;
+			t[n].col = x;
+			t[n++].wide = (l[x].mode & ATTR_WIDE) != 0;
+		}
+		if (!(l[term.col-1].mode & ATTR_WRAP)) {
+			while (n > 0 && t[n-1].u == ' ')
+				n--;
+			t[n++].u = 0;
+		}
+	}
+	/* something of it, large or small */
+	len = 1 + pick(pick(2) ? 3 : 15);
+	for (a = pick(n), i = 0; i < len && a + i < n && t[a+i].u; i++) {
+		w[i] = t[a+i].u;
+		if (!matchcase && pick(2))
+			w[i] = pick(2) ? towupper(w[i]) : towlower(w[i]);
+		o += utf8encode(w[i], o);
+	}
+	if (!(len = i))
+		return;
+	for (a = n - len; a >= 0; a--) {
+		for (i = 0; i < len && (matchcase ? t[a+i].u == w[i] : towlower(t[a+i].u) == towlower(w[i])) && t[a+i].u; i++)
+			;
+		if (i < len)
+			continue;
+		if (nwant < (int)LEN(want)) {
+			k = a + len - 1;
+			want[nwant++] = (Hit){ .row = t[a].row, .col = t[a].col,
+				.cells = (t[k].row - t[a].row) * term.col + t[k].col + 1 + t[k].wide - t[a].col };
+		}
+		all++;
+		a -= len - 1;
+	}
+	i = 1 + pick(LEN(hits));
+	found = frame_find(text, o - text, matchcase, hits, i, &total);
+	if (total != all || found != MIN(nwant, i))
+		fail("seed %d: \"%.*s\" found %d of %u times, not %u", seed, (int)(o - text), text, found, total, all);
+	for (i = 0; i < found; i++) {
+		if (hits[i].row != want[i].row || hits[i].col != want[i].col || hits[i].cells != want[i].cells)
+			fail("seed %d: \"%.*s\" number %d: row %u col %d cells %d, not row %u col %d cells %d", seed,
+			     (int)(o - text), text, i, hits[i].row, hits[i].col, hits[i].cells,
+			     want[i].row, want[i].col, want[i].cells);
+	}
+}
+
 /* ---- for frame-xterm.mjs ---- */
+
+#define YES(flag) (front.mode & (flag) ? "true" : "false")
 
 static void
 putjson(const char *s)
@@ -304,7 +631,9 @@ dumprow(const Glyph *l)
 	static Seen s;
 	int x;
 
-	printf("[%d,[", (l[term.col-1].mode & ATTR_WRAP) != 0);
+	/* 1: goes on in the next row; 2: with its last cell left empty */
+	x = l[term.col-1].mode;
+	printf("[%d,[", !(x & ATTR_WRAP) ? 0 : x & ATTR_WPAD ? 2 : 1);
 	for (x = 0; x < term.col; x++) {
 		see(&s, l, x, term.col, l[x].link ? linkurl[l[x].link] : NULL, celltext);
 		if (x)
@@ -327,11 +656,22 @@ dumpframe(int seed, int nframe, int push, const FrameInfo *fi)
 	int y, k;
 
 	printf("{\"seed\":%d,\"frame\":%d,\"push\":%d,\"full\":%d,\"alt\":%d,\"cols\":%d,\"rows\":%d,"
-	       "\"x\":%d,\"y\":%d,\"mode\":%u,\"kbd\":%d,\"shape\":%d,\"hex\":\"",
+	       "\"x\":%d,\"y\":%d,\"kbd\":%d,\"shape\":%d,\"modes\":{\"appcursor\":%s,\"appkeypad\":%s,"
+	       "\"paste\":%s,\"focus\":%s,\"mouse\":\"%s\",\"sgr\":%s,\"hidden\":%s},\"hex\":\"",
 	       seed, nframe, push, fi->full, fi->alt, fi->cols, fi->rows, term.c.x, term.c.y,
-	       front.mode, tkbdflags(), front.cursorshape);
+	       tkbdflags(), front.cursorshape, YES(MODE_APPCURSOR), YES(MODE_APPKEYPAD), YES(MODE_BRCKTPASTE),
+	       YES(MODE_FOCUS), front.mode & MODE_MOUSEX10 ? "x10" : front.mode & MODE_MOUSEBTN ? "vt200" :
+	       front.mode & MODE_MOUSEMOTION ? "drag" : front.mode & MODE_MOUSEMANY ? "any" : "none",
+	       YES(MODE_MOUSESGR), YES(MODE_HIDE));
 	for (i = 0; i < out.n; i++)
 		printf("%02x", out.p[i]);
+	printf("\",\"colours\":\"");
+	for (y = 0; y < 260; y++) {
+		if (front.mode & MODE_REVERSE && y >= 258)
+			printf("%d=%06x ", y, front.palette[517 - y]);
+		else if (front.changed[y] && y != 257)
+			printf("%d=%06x ", y, front.palette[y]);
+	}
 	printf("\",\"screen\":[");
 	for (y = 0; y < term.row; y++) {
 		if (y)
@@ -367,6 +707,8 @@ main(int argc, char **argv)
 {
 	int streams = argc > 1 ? atoi(argv[1]) : 1000, first = argc > 2 ? atoi(argv[2]) : 1;
 	int seed, i, k, n, len, steps, push, nframe, ended;
+	const char *bad;
+	size_t at;
 	unsigned long long frames = 0, bytes = 0, fed = 0;
 	static char buf[1 << 16];
 	const char *p;
@@ -420,6 +762,10 @@ main(int argc, char **argv)
 				fail("seed %d frame %d: its header", seed, nframe);
 			if (!k && out.n)
 				fail("seed %d frame %d: text, but nothing differs", seed, nframe);
+			buf_add(&out, "", 1);
+			out.n--;
+			if ((bad = notallowed(out.p, out.n, &at)))
+				fail("seed %d frame %d: at %zu of %zu: %s", seed, nframe, at, out.n, bad);
 			if (fi.epoch != term.epoch || fi.top != term.gone)
 				fail("seed %d frame %d: numbers in its header", seed, nframe);
 			hold(&fi, push);
@@ -437,6 +783,10 @@ main(int argc, char **argv)
 				fprintf(stderr, "frame %d: %dx%d gone %u histn %d epoch %u alt %d full %d, held %d, client %d\n", nframe,
 				        term.col, term.row, term.gone, term.histn, term.epoch, fi.alt, fi.full, nheld, cl_histn());
 			compare(seed, nframe, push, &fi, ended);
+		}
+		for (i = 0; i < 5 && !dump; i++) {
+			rowscheck(seed);
+			findcheck(seed);
 		}
 		shadow_free(s);
 	}

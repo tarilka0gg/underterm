@@ -533,6 +533,8 @@ puttext(Buf *b, const Cell *c)
 		doubt = 1;
 	} else {
 		n = celltext(c->u, s);
+		/* (one letter of a flag alone: two cells wide in kitty) */
+		doubt = ISFLAGLETTER(c->u);
 		if ((c->look & ATTR_WIDE) && (widthbits(cellbase(c->u)) & 3) != 2) {
 			/* wide because it was asked for as an emoji: U+FE0F says so */
 			doubt = 1;
@@ -582,6 +584,13 @@ putcell(Pen *p, const Cell *c)
 	return doubt;
 }
 
+/* Whether some terminals may take a wide character for a narrow one. */
+static inline int
+maybenarrow(const Cell *c)
+{
+	return (c->look & ATTR_WIDE) && (c->u >= CLUSTER || widthbits(c->u) != 2);
+}
+
 /* The bytes to write a cell with the pen as it is; many if it is not made for it. */
 static int
 textcost(const Pen *p, const Cell *c)
@@ -616,8 +625,10 @@ reach(Pen *p, const Cell *n, int y, int x)
  * Row y of the client, r, becomes w.
  *
  * carry: the row above goes on here, and the cursor waits at its end: the
- * first character is written there and brings it here. 2: or it did not, the
- * width of the last one was in doubt.
+ * first character is written there and brings it here. 2: the width of the
+ * last one was in doubt, there may be a cell left; 3: there is one, too small
+ * for a wide character. If then the first one is not sure to come here, a
+ * wide blank goes before it: it does not fit there for anybody.
  * on: it goes on in the next row (goeson). That one is reached so if the way
  * is new, or the last cell is written here and the mark on it gone.
  * lowok: the row above does go on here, if the client has a mark that says so.
@@ -628,29 +639,33 @@ putrow(Pen *p, Row *r, Row *w, int y, int carry, int on, int new, int lowok)
 {
 	const Cell *n = w->c;
 	Cell *o = r->c;
-	int cols = p->cols, last = lastof(n, cols), end, x = 0, i, k;
+	int cols = p->cols, last = lastof(n, cols), end, x = 0, known = 0, i, k;
 	int doubt = 0, waits = 0; /* the last thing written is the last cell */
 	Row t;
 
 	if (carry) {
 		p->x = 0;
 		p->y = y;
-		doubt = putcell(p, &n[0]);
-		if (carry == 2) {
+		r->low = known = 1;
+		if (carry == 2 || (carry == 3 && maybenarrow(&n[0]))) {
+			eraser(p, p->bg);
+			putstr(p->b, cols > 1 ? "\343\200\200" : " "); /* U+3000 */
 			p->x = -1;
-			moveto(p, y, 0);
+			known = MIN(cols, 2);
+			for (i = 0; i < known; i++)
+				o[i].u = ~0;
+		} else {
 			doubt = putcell(p, &n[0]);
+			x = known = n[0].look & ATTR_WIDE ? 2 : 1;
+			waits = last == 0;
 		}
-		x = n[0].look & ATTR_WIDE ? 2 : 1;
-		waits = last == 0;
-		r->low = 1;
 	}
-	if ((!r->hash || (r->low && !carry && !lowok)) && x < cols) {
+	if ((!r->hash || (r->low && !carry && !lowok)) && known < cols) {
 		/* unknown what is there, or a mark that only this clears */
-		moveto(p, y, x);
+		moveto(p, y, known);
 		eraser(p, empty(&n[cols-1]) ? n[cols-1].bg : defaultbg);
 		putstr(p->b, "\033[K");
-		for (i = x; i < cols; i++)
+		for (i = known; i < cols; i++)
 			setempty(&o[i], p->bg);
 		r->low = carry != 0;
 		r->up = 0;
@@ -658,8 +673,9 @@ putrow(Pen *p, Row *r, Row *w, int y, int carry, int on, int new, int lowok)
 		/* a mark that goes when the last cell is written */
 		o[last].u = o[cols-1].u = ~0;
 	}
-	/* from end on it is empty, and can be erased in one go */
-	for (end = cols; end > x && empty(&n[end-1]) && n[end-1].bg == n[cols-1].bg; end--)
+	/* from end on it is empty, and can be erased in one go (but from the
+	 * second cell on, if the mark that it goes on from above is to stay) */
+	for (end = cols; end > MAX(x, r->low) && empty(&n[end-1]) && n[end-1].bg == n[cols-1].bg; end--)
 		;
 	while (x < end) {
 		if (same(&o[x], &n[x])) {
@@ -682,9 +698,8 @@ putrow(Pen *p, Row *r, Row *w, int y, int carry, int on, int new, int lowok)
 			if ((p->bg != n[x].bg || p->look & LINES) && i < end && n[i].bg == n[x].bg &&
 			    !(n[i].look & (LINES | ATTR_IMAGE)))
 				setlooks(p, n[i].look, n[i].fg, n[i].bg, n[i].decor);
-		} else if ((n[x].look & ATTR_WIDE) && !(empty(&o[x+1]) && o[x+1].bg == n[x].bg) &&
-		           (n[x].u >= CLUSTER || widthbits(n[x].u) != 2)) {
-			/* some take it for narrow, and leave the second cell as it was */
+		} else if (maybenarrow(&n[x]) && !(empty(&o[x+1]) && o[x+1].bg == n[x].bg)) {
+			/* then the second cell would stay as it was */
 			setlooks(p, n[x].look, n[x].fg, n[x].bg, n[x].decor);
 			putstr(p->b, "\033[2X");
 		}
@@ -707,6 +722,7 @@ putrow(Pen *p, Row *r, Row *w, int y, int carry, int on, int new, int lowok)
 	carry = on && (new || !r->up);
 	if (carry && on == 2) {
 		moveto(p, y, cols - 1);
+		carry = 3;
 	} else if (carry) {
 		if (!waits) {
 			moveto(p, y, last);
@@ -715,7 +731,7 @@ putrow(Pen *p, Row *r, Row *w, int y, int carry, int on, int new, int lowok)
 		carry += doubt;
 	}
 	/* w is what the client has now */
-	w->up = r->up || carry;
+	w->up = r->up || carry != 0;
 	w->low = r->low;
 	t = *r;
 	*r = *w;
@@ -1066,7 +1082,7 @@ putrows(Pen *p, Shadow *s, const Way *q, int notop)
 		*r = t;
 		blankrow(r, cols);
 		/* (what colour the new row has when a character moved the screen up is not the same everywhere) */
-		if (carry && w->c[0].bg != defaultbg)
+		if (carry && (w->c[0].bg != defaultbg || p->bg != defaultbg))
 			r->hash = 0;
 		carry = putrow(p, r, w, rows - 1, carry, next ? goeson(w, next->c) : 0, 1, 1);
 	}
@@ -1201,10 +1217,79 @@ frame_rows(uint32_t epoch, uint32_t first, uint32_t count, Buf *out)
 	return 0;
 }
 
+/* What is compared of a character: without its marks, and small if the case
+ * does not count. */
+static inline Rune
+bare(Rune u, int matchcase)
+{
+	if (u < 0x80)
+		return !matchcase && BETWEEN(u, 'A', 'Z') ? u + 'a' - 'A' : u;
+	u = cellbase(u);
+	return matchcase ? u : towlower(u);
+}
+
+/*
+ * Newest first: backwards through all rows, looking for the text from its
+ * end on. As Knuth, Morris and Pratt did it: no cell is looked at twice, and
+ * a line that goes on in many rows needs no copy.
+ */
 int
 frame_find(const char *text, size_t n, int matchcase, Hit *hits, int max, uint32_t *total)
 {
-	(void)text, (void)n, (void)matchcase, (void)hits, (void)max;
+	Rune u, *want = xmalloc((n + 1) * sizeof(*want));
+	int *back = xmalloc((n + 1) * sizeof(*back));  /* so much of it still fits when the next does not */
+	struct { uint32_t row; int end; } *seen = xmalloc((n + 1) * sizeof(*seen)); /* the last cells, a ring */
+	int len = 0, found = 0, have = 0, at = 0, i, k, x, cols = term.col;
+	int blanks = 0; /* at the end of a line there are none */
+	uint32_t y = term.gone + term.row, oldest = term.gone - term.histn;
+	const Glyph *l;
+
 	*total = 0;
-	return 0;
+	for (; n > 0 && (i = utf8decode(text, &u, n)); text += i, n -= i) {
+		if (widthbits(u) & 3)
+			want[len++] = bare(u, matchcase);
+	}
+	for (i = 0, k = len - 1; i < k; i++, k--)
+		u = want[i], want[i] = want[k], want[k] = u;
+	for (back[0] = 0, i = 1, k = 0; i < len; i++) {
+		while (k > 0 && want[i] != want[k])
+			k = back[k-1];
+		k += want[i] == want[k];
+		back[i] = k;
+	}
+	while (len > 0 && y != oldest) {
+		l = numbered(--y);
+		if (!(l[cols-1].mode & ATTR_WRAP))
+			have = 0, blanks = 1;
+		for (x = cols - 1; x >= 0; x--) {
+			if (l[x].mode & (ATTR_WDUMMY | ATTR_WPAD))
+				continue;
+			u = l[x].mode & ATTR_IMAGE ? ' ' : bare(l[x].u, matchcase);
+			if (blanks && u == ' ')
+				continue;
+			blanks = 0;
+			while (have > 0 && u != want[have])
+				have = back[have-1];
+			if (u != want[have])
+				continue;
+			at = at + 1 < len ? at + 1 : 0;
+			seen[at].row = y;
+			seen[at].end = x + 1 + ((l[x].mode & ATTR_WIDE) != 0);
+			if (++have < len)
+				continue;
+			/* all of it: the cell seen first is the one after this in the ring */
+			i = at + 1 < len ? at + 1 : 0;
+			if (found < max) {
+				hits[found].row = y;
+				hits[found].col = x;
+				hits[found++].cells = MIN((uint64_t)(seen[i].row - y) * cols + seen[i].end - x, 65535);
+			}
+			++*total;
+			have = 0;
+		}
+	}
+	free(want);
+	free(back);
+	free(seen);
+	return found;
 }

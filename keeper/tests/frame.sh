@@ -1,6 +1,9 @@
 #!/bin/sh
 # Tests of the frame maker and of what it needs in term.c.
 # From anywhere: sh keeper/tests/frame.sh [streams] [first seed]
+# With XTERM=folder of npm packages (@xterm/headless, addon-unicode11, unpacked
+# as frame-xterm.mjs has them) also with xterm.js as the terminal, for a tenth
+# of the streams.
 set -e
 cd "$(dirname "$0")/../.."
 [ -f config.h ] || cp config.def.h config.h
@@ -20,3 +23,9 @@ $cc $flags -c -o "$out/client.o" keeper/tests/frame-client.c
 objcopy --wildcard --keep-global-symbol='cl_*' "$out/client.o" "$out/client-only.o"
 $cc $flags -o "$out/frame-oracle" keeper/tests/frame-oracle.c "$out/client-only.o" -lm -lutil
 "$out/frame-oracle" "${1:-1000}" ${2:+"$2"}
+
+[ -n "$XTERM" ] || exit 0
+some=$(( (${1:-1000} + 9) / 10 ))
+for table in own 6 11; do
+	"$out/frame-oracle" "$some" "${2:-1}" dump | node keeper/tests/frame-xterm.mjs "$XTERM" $table
+done
