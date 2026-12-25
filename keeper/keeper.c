@@ -1,0 +1,1363 @@
+/*
+ * The keeper's loop (keeper.h says what a keeper is; the messages are in
+ * notes/design.md, section 3). One process, one thread, one poll: it never
+ * waits for anything else. What it cannot write now stays where it is until
+ * poll says it can, and of every such place it is known how much it holds:
+ *
+ *   what a client sent       one message (1 MiB) and what came with it (64 KiB)
+ *   what is for a client     256 KiB of answers and one message (16 MiB); of
+ *                            the screen never more than the next frame
+ *   what is for the program  1 MiB, then no client's input is taken until the
+ *                            program reads; and 1 MiB of answers
+ *
+ * So a client that does not read, or never stops sending, costs that and
+ * holds up nobody else.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <termios.h>
+#include <unistd.h>
+
+#include "core.h"
+#include "keeper.h"
+#include "proto.h"
+#include "sandbox.h"
+
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define MAX(a, b) ((a) < (b) ? (b) : (a))
+#define LEN(a) (int)(sizeof(a) / sizeof(a)[0])
+
+enum {
+	MOSTCLIENTS = 32,
+	MOSTPEERS = 2 * MOSTCLIENTS,
+	MOSTMARKS = 256,
+	MOSTAHEAD = 16,
+	READSIZE = 64 << 10,     /* of a client at a time */
+	OUTFULL = 256 << 10,     /* so much not sent yet: nothing more is answered */
+	INPUTFULL = 1 << 20,     /* so much not read by the program: no more is taken */
+	ROWSFULL = 4 << 20,      /* a ROWS message ends here */
+	MOSTROWS = 2000,
+	MOSTHITS = 1000,
+	MOSTCOLS = 1000,
+	MOSTLINES = 500,
+	MOSTCELLS = 250000,
+	BURST = 3                /* frames that may go at once, before the pace holds them */
+};
+/* ms */
+#define HELLOTIME 5000          /* for a client to say HELLO */
+#define LEAVETIME 5000          /* for one that is sent away to read why */
+#define READTIME 4              /* for the program's output, before the clients' turn */
+#define DRAINTIME 500           /* for what an ended program left in the terminal */
+#define EVENTTIME 50            /* between two events for a client */
+#define SIZETIME 5000           /* the size of one that left stays: it may be back at once */
+#define NOBODYTIME 2000         /* at most, between looks if somebody opened the terminal again */
+
+/* Who types: kept when the connection is lost, so that it can go on. */
+typedef struct {
+	unsigned char cid[16];
+	int known;               /* the place is taken */
+	unsigned long used;      /* when; the one not used for longest goes first */
+	unsigned long acted;     /* as Client.acted */
+	uint32_t got;            /* the last input serial taken from it, */
+	uint32_t given;          /* given to the program, */
+	uint32_t read;           /* ... before the last look for output, */
+	uint32_t settled;        /* ... and since long enough for an answer */
+} Peer;
+
+typedef struct {
+	int fd;                  /* -1: the place is free */
+	int number;              /* the parent's for it */
+	int write;               /* it may type: the parent says so and it wants to */
+	int ready;               /* it said HELLO */
+	int leaving;             /* nothing more is read from it, it goes when all is sent */
+	int held;                /* its next message has to wait */
+	int eof;
+	double since;            /* when it came, or began to leave */
+	char name[128];
+	int push;
+	Peer *peer;              /* NULL: it does not type */
+	int cols, rows, cw, ch;  /* its window; cols 0: it takes the size there is */
+	unsigned long acted;     /* when it typed, resized or got the focus last (a count) */
+	int focused;
+	Buf in, out;
+	size_t off;              /* out.p[0..off) went out */
+	/* what it shows */
+	Shadow *shadow;
+	int dirty;               /* there may be something new since its last frame */
+	uint32_t sent, acked;    /* frames */
+	double sentat[MOSTAHEAD];
+	double last;             /* when the last one went */
+	double credit, creditat; /* how many may go at once, and since when that is so */
+	double roundtrip;        /* smoothed; 0: not known yet */
+	uint32_t written, settled; /* as told in the last frame */
+	/* what it knows besides */
+	int telltitle, tellclients;
+	unsigned bells;
+	double lastevent;
+} Client;
+
+/* An input message on its way through the terminal's queue, then waiting for
+ * the program to answer it. */
+typedef struct {
+	Peer *peer;
+	uint32_t serial;
+	uint64_t end;            /* given when core_given() is there */
+	double at;               /* when it was given; 0: not yet */
+} Mark;
+
+static struct keeper_options opt;
+static Client clients[MOSTCLIENTS];
+static Peer peers[MOSTPEERS];
+static Mark marks[MOSTMARKS];
+static int nmarks;
+static unsigned long actions;    /* counts what clients do, to know who was last */
+
+/* the size's owner left: it stays until then, unless somebody else acts */
+static double sizeuntil;
+static unsigned long sizeacted;
+
+static struct {
+	Buf in, out;
+	size_t off;
+	int fds[8], nfds;        /* handed over, their message not read yet */
+	int gone;
+	double last;             /* when it was told something */
+	char told[1024];
+} parent;
+
+static char title[sizeof(front.title)];
+static int over;                 /* the program ended (or the session is ended) */
+static char status[64];          /* ... END's JSON */
+static double overat, overuntil;
+static int seen;                 /* a client was there to see the end */
+
+static double
+least(double a, double b)
+{
+	return a < b ? a : b;
+}
+
+static void
+limit(int *v, int low, int high)
+{
+	*v = MIN(MAX(*v, low), high);
+}
+
+/* ---- sending ---- */
+
+static void
+sendaway(Client *c, double t)
+{
+	if (c->leaving)
+		return;
+	c->leaving = 1;
+	c->since = t;
+}
+
+/* The client did something it may not, or cannot stay. */
+static void
+complain(Client *c, const char *why, const char *code, double t)
+{
+	size_t at = msg_begin(&c->out, K_ERROR);
+
+	buf_printf(&c->out, "{\"error\":\"%s\"%s%s%s}", why, code ? ",\"code\":\"" : "",
+	           code ? code : "", code ? "\"" : "");
+	msg_end(&c->out, at);
+	sendaway(c, t);
+}
+
+static size_t
+pending(const Client *c)
+{
+	return c->out.n - c->off;
+}
+
+/* As much as the socket takes. */
+static void
+sendout(int fd, Buf *b, size_t *off, int *broken)
+{
+	struct iovec v;
+	struct msghdr m = { .msg_iov = &v, .msg_iovlen = 1 };
+	ssize_t r;
+
+	while (*off < b->n) {
+		v.iov_base = b->p + *off;
+		v.iov_len = b->n - *off;
+		r = sendmsg(fd, &m, MSG_DONTWAIT | MSG_NOSIGNAL);
+		if (r < 0 && errno == EINTR)
+			continue;
+		if (r < 0 && (errno == EAGAIN || errno == ENOBUFS))
+			return;
+		if (r <= 0) {
+			*broken = 1;
+			break;
+		}
+		*off += r;
+	}
+	*off = b->n = 0;
+	if (b->cap > READSIZE) {
+		free(b->p);
+		memset(b, 0, sizeof(*b));
+	}
+}
+
+/* ---- who is there ---- */
+
+static int
+present(const Client *c)
+{
+	return c->fd >= 0 && c->ready && !c->leaving;
+}
+
+static void
+everybody(int events)
+{
+	int i;
+
+	for (i = 0; i < LEN(clients); i++) {
+		clients[i].dirty = 1;
+		clients[i].tellclients |= events;
+	}
+}
+
+static Peer *
+findpeer(const unsigned char *cid, int *back)
+{
+	Peer *p, *old = NULL;
+	int i, k;
+
+	for (i = 0; i < LEN(peers); i++) {
+		p = &peers[i];
+		if (p->known && !memcmp(p->cid, cid, sizeof(p->cid))) {
+			*back = 1;
+			return p;
+		}
+		for (k = 0; k < LEN(clients) && !(clients[k].fd >= 0 && clients[k].peer == p); k++)
+			;
+		if (k == LEN(clients) && (!old || (old->known && (!p->known || p->used < old->used))))
+			old = p;
+	}
+	*back = 0;
+	for (i = k = 0; i < nmarks; i++) {
+		if (marks[i].peer != old)
+			marks[k++] = marks[i];
+	}
+	nmarks = k;
+	memset(old, 0, sizeof(*old));
+	memcpy(old->cid, cid, sizeof(old->cid));
+	old->known = 1;
+	return old;
+}
+
+/* This client is the one whose size counts now. */
+static void
+act(Client *c)
+{
+	c->acted = ++actions;
+	if (c->peer)
+		c->peer->acted = c->acted;
+}
+
+static void
+setfocus(Client *c, int in)
+{
+	int i, before = 0, now = 0;
+
+	for (i = 0; i < LEN(clients); i++)
+		before |= clients[i].fd >= 0 && clients[i].focused;
+	c->focused = in;
+	for (i = 0; i < LEN(clients); i++)
+		now |= clients[i].fd >= 0 && clients[i].focused;
+	if (now != before)
+		core_focus(now);
+}
+
+/* The client whose window the session fits: the last that did something. */
+static Client *
+sizeowner(void)
+{
+	Client *c, *o = NULL;
+
+	for (c = clients; c < clients + LEN(clients); c++) {
+		if (present(c) && c->write && c->cols && (!o || c->acted > o->acted))
+			o = c;
+	}
+	return o;
+}
+
+static void
+newclient(int fd, int write, int number, double t)
+{
+	Client *c;
+	int broken = 0;
+
+	for (c = clients; c < clients + MIN(opt.clients, LEN(clients)) && c->fd >= 0; c++)
+		;
+	if (c == clients + MIN(opt.clients, LEN(clients))) {
+		Client none = { .fd = fd };
+
+		complain(&none, "this session has as many clients as it can have", "limit", t);
+		sendout(fd, &none.out, &none.off, &broken);
+		free(none.out.p);
+		close(fd);
+		return;
+	}
+	memset(c, 0, sizeof(*c));
+	c->fd = fd;
+	c->write = write;
+	c->number = number;
+	c->since = t;
+}
+
+static void
+dropclient(Client *c, double t)
+{
+	int was = c->ready;
+
+	if (c == sizeowner()) {
+		sizeuntil = t + SIZETIME;
+		sizeacted = c->acted;
+	}
+	if (c->focused)
+		setfocus(c, 0);
+	close(c->fd);
+	shadow_free(c->shadow);
+	free(c->in.p);
+	free(c->out.p);
+	memset(c, 0, sizeof(*c));
+	c->fd = -1;
+	if (was) {
+		for (c = clients; c < clients + LEN(clients); c++)
+			c->tellclients = 1;
+	}
+}
+
+/* ---- what clients say ---- */
+
+typedef struct {
+	int v, cols, rows, cw, ch, write, push, cid, theme;
+	unsigned char id[16];
+	char name[128];
+	uint32_t colour[3];      /* fg, bg, cursor */
+} Hello;
+
+static int
+hexbyte(const char *s)
+{
+	static const char digits[] = "0123456789abcdef";
+	const char *a = memchr(digits, s[0] | 32, 16), *b = memchr(digits, s[1] | 32, 16);
+
+	return a && b ? (a - digits) << 4 | (b - digits) : -1;
+}
+
+static void
+hellomember(void *arg, const char *name, int kind, const char *text, double num)
+{
+	static const char *const colours[] = { "theme.fg", "theme.bg", "theme.cursor" };
+	Hello *h = arg;
+	int n = num >= 0 && num < 1e9 ? num : 0, i, b;
+
+	if (kind == 'n' && !strcmp(name, "v")) {
+		h->v = n;
+	} else if (kind == 'n' && !strcmp(name, "cols")) {
+		h->cols = n;
+	} else if (kind == 'n' && !strcmp(name, "rows")) {
+		h->rows = n;
+	} else if (kind == 'n' && !strcmp(name, "cw")) {
+		h->cw = n;
+	} else if (kind == 'n' && !strcmp(name, "ch")) {
+		h->ch = n;
+	} else if (kind == 'n' && !strcmp(name, "push")) {
+		h->push = n;
+	} else if (kind == 'b' && !strcmp(name, "write")) {
+		h->write = n;
+	} else if (kind == 's' && !strcmp(name, "name")) {
+		snprintf(h->name, sizeof(h->name), "%s", text);
+	} else if (kind == 's' && !strcmp(name, "cid") && strlen(text) == 32) {
+		h->cid = 1;
+		for (i = 0; i < 16; i++) {
+			if ((b = hexbyte(text + 2 * i)) < 0)
+				h->cid = 0;
+			h->id[i] = b;
+		}
+	} else if (kind == 's') {
+		for (i = 0; i < 3; i++) {
+			if (!strcmp(name, colours[i]) && !core_colour(text, &h->colour[i]))
+				h->theme |= 1 << i;
+		}
+	}
+}
+
+/* A window's size as it may be. */
+static void
+setwindow(Client *c, int cols, int rows, int cw, int ch)
+{
+	c->cols = cols;
+	c->rows = rows;
+	if (cols && rows) {
+		limit(&c->cols, 1, MOSTCOLS);
+		limit(&c->rows, 1, MIN(MOSTLINES, MOSTCELLS / c->cols));
+	} else {
+		c->cols = c->rows = 0;
+	}
+	c->cw = MIN(cw, 255);
+	c->ch = MIN(ch, 255);
+}
+
+static const char *
+hello(Client *c, const unsigned char *p, size_t n, double t)
+{
+	Hello h = { .write = 1, .colour = { 0xe5e5e5, 0x000000, 0xcccccc } };
+	int i, back = 0;
+	size_t at;
+
+	if (json_read(p, n, hellomember, &h))
+		return "HELLO is no JSON";
+	if (h.v != 1)
+		return "HELLO of another version";
+	c->write = c->write && h.write;
+	if (c->write && !h.cid)
+		return "HELLO without a cid";
+	snprintf(c->name, sizeof(c->name), "%s", h.name);
+	c->push = h.push;
+	setwindow(c, h.cols, h.rows, h.cw, h.ch);
+	if (c->write) {
+		c->peer = findpeer(h.id, &back);
+		c->peer->used = ++actions;
+		/* the same one again: what it had before is lost */
+		for (i = 0; i < LEN(clients); i++) {
+			if (&clients[i] != c && clients[i].fd >= 0 && clients[i].peer == c->peer) {
+				clients[i].peer = NULL;
+				clients[i].write = 0;
+				complain(&clients[i], "this client connected again", "again", t);
+			}
+		}
+		if (back)
+			c->acted = c->peer->acted;
+		else
+			act(c);
+		if (h.theme)
+			core_theme(h.colour[0], h.colour[1], h.colour[2]);
+	}
+	c->ready = c->dirty = c->telltitle = 1;
+	c->bells = front.bells;
+	c->shadow = shadow_new();
+	c->credit = BURST;
+	c->creditat = c->last = t;
+	everybody(1);
+
+	at = msg_begin(&c->out, K_WELCOME);
+	buf_printf(&c->out, "{\"v\":1,\"id\":");
+	json_text(&c->out, opt.id, strlen(opt.id));
+	buf_printf(&c->out, ",\"name\":");
+	json_text(&c->out, opt.name, strlen(opt.name));
+	buf_printf(&c->out, ",\"write\":%s,\"client\":%d,\"got\":%u,\"unicode\":\"17.0\"}",
+	           c->write ? "true" : "false", c->number, c->peer ? c->peer->got : 0);
+	msg_end(&c->out, at);
+	return NULL;
+}
+
+/* Input was put into the terminal's queue. When there are too many to
+ * remember one by one, the last one stands for those before it. */
+static void
+mark(Peer *p, uint32_t serial, uint64_t end)
+{
+	if (nmarks == MOSTMARKS && marks[nmarks-1].peer != p) {
+		if (marks[0].serial > marks[0].peer->settled)
+			marks[0].peer->settled = marks[0].serial;
+		memmove(marks, marks + 1, --nmarks * sizeof(*marks));
+	}
+	if (nmarks < MOSTMARKS)
+		nmarks++;
+	marks[nmarks-1] = (Mark){ p, serial, end, 0 };
+}
+
+/* What of it the program has, and has had long enough. */
+static void
+settle(double t, double *wait)
+{
+	uint64_t given = core_given();
+	int i, k;
+
+	for (i = k = 0; i < nmarks; i++) {
+		Mark *m = &marks[i];
+
+		if (!m->at && given >= m->end) {
+			m->at = t;
+			m->peer->given = m->serial;
+		}
+		if (m->at && t - m->at >= opt.settle) {
+			m->peer->settled = m->serial;
+			continue;
+		}
+		if (m->at)
+			*wait = least(*wait, m->at + opt.settle - t);
+		marks[k++] = *m;
+	}
+	nmarks = k;
+}
+
+static const char *
+input(Client *c, int kind, unsigned char *p, size_t n)
+{
+	uint32_t serial;
+	uint64_t end;
+
+	if (n < 4 || !(serial = get32(p)))
+		return "input without a serial";
+	/* from one that may only watch: as if it had not come */
+	if (!c->peer)
+		return NULL;
+	if (c->peer->got && serial <= c->peer->got)
+		return NULL; /* it did not know that this one had arrived */
+	if (c->peer->got && serial != c->peer->got + 1)
+		return "input is missing";
+	c->peer->got = serial;
+	if (kind == M_PASTE)
+		end = core_paste((char *)p + 4, n - 4);
+	else
+		end = core_type((char *)p + 4, n - 4);
+	mark(c->peer, serial, end);
+	act(c);
+	return NULL;
+}
+
+static void
+answerrows(Client *c, uint32_t epoch, uint32_t first, uint32_t count)
+{
+	uint32_t now, oldest, end, n, done = 0;
+	size_t at = msg_begin(&c->out, K_ROWS), head = c->out.n;
+
+	buf_more(&c->out, 12);
+	core_rows(&now, &oldest, &end);
+	if (epoch == now) {
+		count = MIN(count, MOSTROWS);
+		if (first - oldest > end - oldest) { /* (it may have counted past 2^32) */
+			n = MIN(oldest - first, count);
+			first = oldest;
+			count -= n;
+		}
+		count = MIN(count, end - first);
+		for (; done < count && c->out.n - head < ROWSFULL; done += n) {
+			n = MIN(count - done, 64);
+			if (frame_rows(epoch, first + done, n, &c->out) < 0)
+				break;
+		}
+	}
+	put32(c->out.p + head, now);
+	put32(c->out.p + head + 4, first);
+	put32(c->out.p + head + 8, done);
+	msg_end(&c->out, at);
+}
+
+static void
+answerfind(Client *c, uint32_t number, int flags, const char *text, size_t n)
+{
+	static Hit hits[MOSTHITS];
+	uint32_t total = 0;
+	size_t at = msg_begin(&c->out, K_FOUND);
+	unsigned char *p;
+	int i, found = n ? frame_find(text, n, flags & 1, hits, MOSTHITS, &total) : 0;
+
+	p = buf_more(&c->out, 8 + 8 * (size_t)found);
+	put32(p, number);
+	put32(p + 4, total);
+	for (i = 0, p += 8; i < found; i++, p += 8) {
+		put32(p, hits[i].row);
+		put16(p + 4, hits[i].col);
+		put16(p + 6, hits[i].cells);
+	}
+	msg_end(&c->out, at);
+}
+
+static const char *
+ack(Client *c, uint32_t number, double t)
+{
+	double took;
+
+	if (number > c->sent)
+		return "ACK of a frame that was not sent";
+	if (number <= c->acked)
+		return NULL;
+	/* a page that was hidden answers late: that says nothing about the way */
+	took = t - c->sentat[number % MOSTAHEAD];
+	if (took < 2000)
+		c->roundtrip = c->roundtrip ? c->roundtrip * 7 / 8 + took / 8 : took;
+	c->acked = number;
+	return NULL;
+}
+
+/* One message. What is wrong with it, or NULL. */
+static const char *
+message(Client *c, int kind, unsigned char *p, size_t n, double t)
+{
+	size_t at;
+
+	if (!c->ready)
+		return kind == M_HELLO ? hello(c, p, n, t) : "HELLO comes first";
+	switch (kind) {
+	case M_INPUT:
+	case M_PASTE:
+		return input(c, kind, p, n);
+	case M_RESIZE:
+		if (n != 8)
+			break;
+		if (c->write) {
+			setwindow(c, get16(p), get16(p + 2), get16(p + 4), get16(p + 6));
+			act(c);
+		}
+		return NULL;
+	case M_ACK:
+		if (n != 4)
+			break;
+		return ack(c, get32(p), t);
+	case M_ROWS:
+		if (n != 12)
+			break;
+		answerrows(c, get32(p), get32(p + 4), get32(p + 8));
+		return NULL;
+	case M_PING:
+		if (n != 4)
+			break;
+		at = msg_begin(&c->out, K_PONG);
+		memcpy(buf_more(&c->out, 4), p, 4);
+		msg_end(&c->out, at);
+		return NULL;
+	case M_FOCUS:
+		if (n != 1 || p[0] > 1)
+			break;
+		if (c->write) {
+			setfocus(c, p[0]);
+			if (p[0])
+				act(c);
+		}
+		return NULL;
+	case M_PICTURE:
+		if (n != 4)
+			break;
+		at = msg_begin(&c->out, K_PICTURE);
+		memcpy(buf_more(&c->out, 4), p, 4);
+		gr_picture(get32(p), &c->out);
+		msg_end(&c->out, at);
+		return NULL;
+	case M_FIND:
+		if (n < 5)
+			break;
+		answerfind(c, get32(p), p[4], (char *)p + 5, n - 5);
+		return NULL;
+	default:
+		return "a message of no known kind";
+	}
+	return "a message that is too long or too short";
+}
+
+/* Whether a message has to wait until there is room for what it brings. */
+static int
+mustwait(const Client *c, int kind)
+{
+	if (kind == M_INPUT || kind == M_PASTE)
+		return c->peer && core_waiting() > INPUTFULL;
+	return kind != M_ACK && pending(c) > OUTFULL;
+}
+
+/* The whole messages in p, in their order. How many bytes that were. */
+static size_t
+messages(Client *c, unsigned char *p, size_t n, double t)
+{
+	const char *wrong;
+	size_t done = 0;
+	uint32_t len;
+
+	c->held = 0;
+	while (!c->leaving && n - done >= 4) {
+		len = get32(p + done);
+		if (len < 1 || len > CLIENTMSG) {
+			complain(c, "a message that is too long or too short", NULL, t);
+			break;
+		}
+		if (n - done - 4 < len)
+			break;
+		if (mustwait(c, p[done + 4])) {
+			c->held = 1;
+			break;
+		}
+		if ((wrong = message(c, p[done + 4], p + done + 5, len - 1, t)))
+			complain(c, wrong, NULL, t);
+		done += 4 + len;
+	}
+	return done;
+}
+
+static void
+listen_(Client *c, double t)
+{
+	static unsigned char buf[READSIZE];
+	struct iovec v = { buf, sizeof(buf) };
+	/* (descriptors a client sends along are never taken) */
+	struct msghdr m = { .msg_iov = &v, .msg_iovlen = 1 };
+	ssize_t r = recvmsg(c->fd, &m, MSG_DONTWAIT);
+	size_t done;
+
+	if (r < 0 && (errno == EAGAIN || errno == EINTR))
+		return;
+	if (r <= 0) {
+		c->eof = 1;
+		return;
+	}
+	if (!c->in.n) {
+		done = messages(c, buf, r, t);
+		if (done < (size_t)r && !c->leaving)
+			memcpy(buf_more(&c->in, r - done), buf + done, r - done);
+		return;
+	}
+	memcpy(buf_more(&c->in, r), buf, r);
+}
+
+/* What is there already of a client's messages, when more came or there is
+ * room again for what waited. */
+static void
+goon(Client *c, double t)
+{
+	size_t done;
+
+	if (!c->in.n || c->leaving)
+		return;
+	done = messages(c, c->in.p, c->in.n, t);
+	c->in.n -= done;
+	memmove(c->in.p, c->in.p + done, c->in.n);
+	if (!c->in.n) {
+		free(c->in.p);
+		memset(&c->in, 0, sizeof(c->in));
+	}
+}
+
+/* ---- what clients are told ---- */
+
+/* An event's JSON is put together by who calls: from here to msg_end. */
+static size_t
+event(Client *c, double t)
+{
+	c->lastevent = t;
+	return msg_begin(&c->out, K_EVENT);
+}
+
+static void
+tellclients(Client *c, double t)
+{
+	size_t at = event(c, t);
+	const char *comma = "";
+	int i;
+
+	buf_printf(&c->out, "{\"clients\":[");
+	for (i = 0; i < LEN(clients); i++) {
+		if (!present(&clients[i]))
+			continue;
+		buf_printf(&c->out, "%s{\"n\":%d,\"name\":", comma, clients[i].number);
+		json_text(&c->out, clients[i].name, strlen(clients[i].name));
+		buf_printf(&c->out, ",\"write\":%s}", clients[i].write ? "true" : "false");
+		comma = ",";
+	}
+	buf_printf(&c->out, "]}");
+	msg_end(&c->out, at);
+}
+
+/* Title, bell and who is there: what they are now, not every one that was. */
+static void
+events(Client *c, double t, double *wait)
+{
+	size_t at;
+
+	if (!c->telltitle && !c->tellclients && c->bells == front.bells)
+		return;
+	if (t - c->lastevent < EVENTTIME) {
+		*wait = least(*wait, c->lastevent + EVENTTIME - t);
+		return;
+	}
+	if (c->telltitle && (title[0] || c->telltitle > 1)) {
+		at = event(c, t);
+		buf_printf(&c->out, "{\"title\":");
+		json_text(&c->out, title, strlen(title));
+		buf_printf(&c->out, "}");
+		msg_end(&c->out, at);
+	}
+	if (c->tellclients)
+		tellclients(c, t);
+	if (c->bells != front.bells) {
+		at = event(c, t);
+		buf_printf(&c->out, "{\"bell\":1}");
+		msg_end(&c->out, at);
+	}
+	c->telltitle = c->tellclients = 0;
+	c->bells = front.bells;
+}
+
+/* A program set the clipboard: for the client that did something last, as it
+ * is what somebody did there that made it. */
+static void
+tellclip(double t)
+{
+	char *text = core_clip();
+	Client *c, *to = NULL;
+	size_t at;
+
+	for (c = clients; text && c < clients + LEN(clients); c++) {
+		if (present(c) && c->write && (!to || c->acted > to->acted))
+			to = c;
+	}
+	if (to && pending(to) <= OUTFULL) {
+		at = event(to, t);
+		buf_printf(&to->out, "{\"clip\":");
+		json_text(&to->out, text, strlen(text));
+		buf_printf(&to->out, "}");
+		msg_end(&to->out, at);
+	}
+	free(text);
+}
+
+/* ms between two frames while output keeps coming */
+static double
+interval(const Client *c)
+{
+	return MAX(MAX(opt.interval, 0), c->roundtrip * MAX(opt.roundtrip, 0) / 100);
+}
+
+/*
+ * Whether a frame may go to this client now; if only later, *wait is brought
+ * down to when.
+ *
+ * When the program has nothing more to say, a frame goes at once, so that a
+ * key's answer has no delay. But programs that print a lot do it in pieces,
+ * and are often not done when all is read: only a few frames may go at once,
+ * then one every interval.
+ */
+static int
+mayframe(Client *c, double t, int more, double *wait)
+{
+	double every = interval(c), left;
+
+	if (!c->dirty && !(c->peer && c->peer->settled != c->settled))
+		return 0;
+	if (c->sent - c->acked >= (uint32_t)opt.ahead || pending(c))
+		return 0; /* an ACK, or room in the socket, wakes us */
+	if (core_sync(&left)) {
+		*wait = least(*wait, left);
+		return 0;
+	}
+	if (every <= 0)
+		return 1;
+	c->credit = MIN(BURST, c->credit + (t - c->creditat) / every);
+	c->creditat = t;
+	left = more ? c->last + every - t : (1 - c->credit) * every;
+	if (left <= 0)
+		return 1;
+	*wait = least(*wait, left);
+	return 0;
+}
+
+static void
+sendframe(Client *c, double t, int more)
+{
+	uint32_t written = c->peer ? c->peer->read : 0, settled = c->peer ? c->peer->settled : 0;
+	size_t at = msg_begin(&c->out, K_FRAME), head = c->out.n;
+	unsigned char *p;
+	FrameInfo fi;
+	int differs, tries;
+
+	for (tries = 0;; tries++) {
+		c->out.n = head;
+		buf_more(&c->out, FRAMEHEAD);
+		differs = frame_make(c->shadow, c->push, &c->out, &fi);
+		if (c->out.n - at - 4 <= KEEPERMSG)
+			break;
+		/* no program does this for people: a long address in every cell */
+		shadow_forget(c->shadow);
+		if (tries) {
+			c->out.n = at;
+			complain(c, "the screen is too large to be sent", NULL, t);
+			return;
+		}
+		core_droplinks();
+	}
+	c->dirty = 0;
+	if (!differs && settled == c->settled && c->sent) {
+		c->out.n = at;
+		return;
+	}
+	p = c->out.p + head;
+	put32(p, c->sent + 1);
+	put32(p + 4, differs && fi.full ? 0 : c->sent);
+	put32(p + 8, written);
+	put32(p + 12, settled);
+	put32(p + 16, fi.epoch);
+	put32(p + 20, fi.top);
+	put16(p + 24, fi.cols);
+	put16(p + 26, fi.rows);
+	p[28] = (fi.alt ? FRAME_ALT : 0) | (more ? FRAME_MORE : 0);
+	p[29] = p[30] = p[31] = 0;
+	msg_end(&c->out, at);
+	c->sent++;
+	c->sentat[c->sent % MOSTAHEAD] = t;
+	c->last = t;
+	c->credit = MAX(c->credit - 1, 0);
+	c->written = written;
+	c->settled = settled;
+}
+
+/* The end: the last screen, and why. */
+static void
+tellend(Client *c, double t)
+{
+	size_t at;
+
+	sendframe(c, t, 0);
+	if (c->leaving)
+		return;
+	at = msg_begin(&c->out, K_END);
+	buf_printf(&c->out, "%s", status);
+	msg_end(&c->out, at);
+	sendaway(c, t);
+	c->eof = 0;
+}
+
+/* ---- the parent ---- */
+
+typedef struct {
+	int write, client, code, signal;
+} Order;
+
+static void
+ordermember(void *arg, const char *name, int kind, const char *text, double num)
+{
+	Order *o = arg;
+
+	(void)text;
+	if (kind == 'b' && !strcmp(name, "write"))
+		o->write = num;
+	else if (kind == 'n' && !strcmp(name, "client"))
+		o->client = num;
+	else if (kind == 'n' && !strcmp(name, "status"))
+		o->code = num;
+	else if (kind == 'n' && !strcmp(name, "signal"))
+		o->signal = num;
+}
+
+/* The session is over; what the program printed last is still read. */
+static void
+end(const char *why, double t, int linger)
+{
+	int more = 1;
+
+	if (over)
+		return;
+	over = 1;
+	overat = t;
+	overuntil = t + linger * 1000.0;
+	snprintf(status, sizeof(status), "%s", why);
+	while (more && ms() - t < DRAINTIME && core_read(READTIME, &more) > 0)
+		;
+	everybody(0);
+}
+
+/* A message of the parent; bytes used, 0 when it is not all there yet. */
+static size_t
+order(const unsigned char *p, size_t n, double t)
+{
+	Order o = { .code = -1 };
+	uint32_t len;
+	char why[64];
+	int fd = -1;
+
+	if (p[0] == 'Q') {
+		end("{\"signal\":1}", t, 0);
+		seen = 1;
+		return 1;
+	}
+	if (n < 5)
+		return 0;
+	len = get32(p + 1);
+	if (len > 4096 || (p[0] != 'C' && p[0] != 'X')) {
+		fprintf(stderr, "keeper: the parent said something strange\n");
+		parent.gone = 1;
+		return n;
+	}
+	if (n - 5 < len)
+		return 0;
+	if (p[0] == 'C' && parent.nfds) {
+		fd = parent.fds[0];
+		memmove(parent.fds, parent.fds + 1, --parent.nfds * sizeof(int));
+	}
+	if (json_read(p + 5, len, ordermember, &o)) {
+		fprintf(stderr, "keeper: the parent sent no JSON\n");
+		if (fd >= 0)
+			close(fd);
+	} else if (p[0] == 'C' && fd >= 0) {
+		newclient(fd, o.write, o.client, t);
+	} else if (p[0] == 'X') {
+		if (o.signal > 0)
+			snprintf(why, sizeof(why), "{\"signal\":%d}", o.signal);
+		else if (o.code >= 0)
+			snprintf(why, sizeof(why), "{\"status\":%d}", o.code);
+		else
+			snprintf(why, sizeof(why), "{}");
+		end(why, t, opt.linger);
+	}
+	return 5 + len;
+}
+
+static void
+hearparent(double t)
+{
+	unsigned char buf[4096];
+	union { char b[CMSG_SPACE(sizeof(int) * LEN(parent.fds))]; struct cmsghdr align; } control;
+	struct iovec v = { buf, sizeof(buf) };
+	struct msghdr m;
+	struct cmsghdr *h;
+	size_t n, done;
+	ssize_t r;
+	int i, fd;
+
+	while (!parent.gone) {
+		m = (struct msghdr){ .msg_iov = &v, .msg_iovlen = 1, .msg_control = control.b,
+			.msg_controllen = sizeof(control.b) };
+		r = recvmsg(opt.parent, &m, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+		if (r < 0 && errno == EINTR)
+			continue;
+		if (r < 0 && errno == EAGAIN)
+			return;
+		if (r <= 0) {
+			parent.gone = 1;
+			return;
+		}
+		for (h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
+			if (h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS)
+				continue;
+			n = (h->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+			for (i = 0; i < (int)n; i++) {
+				memcpy(&fd, CMSG_DATA(h) + i * sizeof(int), sizeof(int));
+				if (parent.nfds < LEN(parent.fds))
+					parent.fds[parent.nfds++] = fd;
+				else
+					close(fd);
+			}
+		}
+		memcpy(buf_more(&parent.in, r), buf, r);
+		for (done = 0; done < parent.in.n && !parent.gone; done += n) {
+			if (!(n = order(parent.in.p + done, parent.in.n - done, t)))
+				break;
+		}
+		parent.in.n -= done;
+		memmove(parent.in.p, parent.in.p + done, parent.in.n);
+	}
+}
+
+/* How the session is, when that changed. */
+static void
+tellparent(double t, double *wait)
+{
+	Buf b = { 0 };
+	int i, n = 0, cols, rows;
+
+	if (parent.gone || parent.off < parent.out.n)
+		return;
+	for (i = 0; i < LEN(clients); i++)
+		n += present(&clients[i]);
+	core_size(&cols, &rows);
+	buf_printf(&b, "{\"clients\":%d,\"cols\":%d,\"rows\":%d,\"title\":", n, cols, rows);
+	json_text(&b, title, strlen(title));
+	buf_printf(&b, "}");
+	*buf_more(&b, 1) = '\0';
+	if (!strcmp((char *)b.p, parent.told)) {
+		free(b.p);
+		return;
+	}
+	if (parent.last && t - parent.last < EVENTTIME) {
+		*wait = least(*wait, parent.last + EVENTTIME - t);
+		free(b.p);
+		return;
+	}
+	parent.last = t;
+	snprintf(parent.told, sizeof(parent.told), "%s", (char *)b.p);
+	*buf_more(&parent.out, 1) = 'U';
+	put32(buf_more(&parent.out, 4), b.n - 1);
+	memcpy(buf_more(&parent.out, b.n - 1), b.p, b.n - 1);
+	free(b.p);
+}
+
+/* ---- the loop ---- */
+
+/* The session gets the size of the window somebody works at. */
+static void
+fit(double t, double *wait)
+{
+	static int cw, ch;
+	Client *o = sizeowner();
+	int cols, rows;
+
+	if (!o)
+		return;
+	if (sizeuntil && o->acted < sizeacted) {
+		if (t < sizeuntil) {
+			*wait = least(*wait, sizeuntil - t);
+			return;
+		}
+	}
+	sizeuntil = 0;
+	core_size(&cols, &rows);
+	if (cols == o->cols && rows == o->rows && (!o->cw || !o->ch || (cw == o->cw && ch == o->ch)))
+		return;
+	if (o->cw && o->ch) {
+		cw = o->cw;
+		ch = o->ch;
+	}
+	core_resize(o->cols, o->rows, cw ? cw : 9, ch ? ch : 18);
+	everybody(0);
+}
+
+/* What the program's output changed besides the screen. */
+static void
+look(double t)
+{
+	int i;
+
+	if (strcmp(title, front.title)) {
+		memcpy(title, front.title, sizeof(title));
+		for (i = 0; i < LEN(clients); i++)
+			clients[i].telltitle = 2; /* also when it is empty now */
+	}
+	tellclip(t);
+}
+
+static void
+talk(Client *c, double t, int more, double *wait)
+{
+	int broken = 0;
+
+	if (over && c->ready && !c->leaving) {
+		tellend(c, t);
+	} else if (present(c) && !pending(c)) {
+		events(c, t, wait);
+		sendout(c->fd, &c->out, &c->off, &broken);
+		if (!broken && mayframe(c, t, more, wait))
+			sendframe(c, t, more);
+	}
+	if (!broken)
+		sendout(c->fd, &c->out, &c->off, &broken);
+	if (broken) {
+		c->eof = c->leaving = 1;
+		c->out.n = c->off = 0;
+	}
+}
+
+/* Those that are done, or did not do in time what they had to. */
+static void
+clean(Client *c, double t, double *wait)
+{
+	int sent = !pending(c);
+
+	if (c->leaving && sent) {
+		seen |= over && c->ready;
+		dropclient(c, t);
+	} else if (c->eof && !c->leaving) {
+		dropclient(c, t);
+	} else if (c->leaving || !c->ready) {
+		double most = c->leaving ? LEAVETIME : HELLOTIME;
+
+		if (t - c->since >= most)
+			dropclient(c, t);
+		else
+			*wait = least(*wait, c->since + most - t);
+	}
+}
+
+/* 1 when there is nothing left to stay for */
+static int
+done(double t, double *wait)
+{
+	int i;
+
+	if (!over)
+		return 0;
+	for (i = 0; i < LEN(clients); i++) {
+		if (clients[i].fd >= 0)
+			return 0;
+	}
+	if (seen || t >= overuntil)
+		return 1;
+	*wait = least(*wait, overuntil - t);
+	return 0;
+}
+
+static void
+loop(void)
+{
+	struct pollfd p[2 + MOSTCLIENTS];
+	struct timespec ts;
+	double t, wait = 0, nobody = 0, nobodyat = 0;
+	int i, more = 0;
+	Client *c;
+
+	for (;;) {
+		/* the program's terminal: not while nobody has the other side
+		 * open, poll would come back at once */
+		p[0] = (struct pollfd){ over || nobody ? -1 : opt.master,
+			POLLIN | (core_waiting() ? POLLOUT : 0), 0 };
+		p[1] = (struct pollfd){ parent.gone ? -1 : opt.parent,
+			POLLIN | (parent.off < parent.out.n ? POLLOUT : 0), 0 };
+		for (i = 0; i < LEN(clients); i++) {
+			c = &clients[i];
+			p[2+i] = (struct pollfd){ c->fd, (c->held || c->leaving || c->eof ? 0 : POLLIN) |
+				(c->fd >= 0 && pending(c) ? POLLOUT : 0), 0 };
+		}
+		if (more)
+			wait = 0;
+		if (wait < HUGE_VAL) {
+			wait = MAX(wait, 0);
+			ts.tv_sec = wait / 1000;
+			ts.tv_nsec = (wait - ts.tv_sec * 1000.0) * 1e6;
+		}
+		if (ppoll(p, LEN(p), wait < HUGE_VAL ? &ts : NULL, NULL) < 0) {
+			if (errno != EINTR)
+				return;
+			for (i = 0; i < LEN(p); i++)
+				p[i].revents = 0;
+		}
+		t = ms();
+		wait = HUGE_VAL;
+
+		if (p[1].revents)
+			hearparent(t);
+		if (parent.gone && !over) {
+			end("{\"signal\":1}", t, 0);
+			seen = 1;
+		}
+
+		/* what was given to the program before now can have been
+		 * answered in what is read now */
+		for (i = 0; i < LEN(peers); i++)
+			peers[i].read = peers[i].given;
+		if (core_waiting())
+			core_flush();
+		for (i = 0; i < LEN(clients); i++) {
+			c = &clients[i];
+			/* (POLLHUP and POLLERR come unasked) */
+			if (c->fd >= 0 && !c->leaving && !c->held && !c->eof && p[2+i].revents & ~POLLOUT)
+				listen_(c, t);
+			if (c->fd >= 0)
+				goon(c, t);
+		}
+		if (!over && (more || p[0].revents & ~POLLOUT || (nobody && t >= nobodyat))) {
+			ssize_t r = core_read(READTIME, &more);
+
+			if (r > 0)
+				everybody(0);
+			/* nobody there: the parent will say that the program
+			 * ended, but it may also open its terminal again */
+			nobody = r >= 0 ? 0 : nobody ? MIN(2 * nobody, NOBODYTIME) : 10;
+			nobodyat = t + nobody;
+			t = ms();
+		}
+		if (nobody && !over)
+			wait = least(wait, nobodyat - t);
+		if (over)
+			more = 0;
+
+		settle(t, &wait);
+		fit(t, &wait);
+		look(t);
+		core_look();
+		for (i = 0; i < LEN(clients); i++) {
+			c = &clients[i];
+			if (c->fd >= 0)
+				talk(c, t, more, &wait);
+			if (c->fd >= 0)
+				clean(c, t, &wait);
+		}
+		tellparent(t, &wait);
+		sendout(opt.parent, &parent.out, &parent.off, &parent.gone);
+		if (done(t, &wait))
+			return;
+	}
+}
+
+/* ---- the beginning ---- */
+
+/* Descriptors 0 to 2 are not for these. */
+static int
+highfd(int fd)
+{
+	return fd > 2 ? fd : fcntl(fd, F_DUPFD_CLOEXEC, 3);
+}
+
+static void
+defaults(const struct keeper_options *o)
+{
+	struct winsize w = { 0 };
+
+	opt = *o;
+	opt.master = highfd(o->master);
+	opt.parent = highfd(o->parent);
+	opt.id = o->id ? o->id : "";
+	opt.name = o->name ? o->name : "";
+	if (opt.cols <= 0 || opt.rows <= 0) {
+		ioctl(opt.master, TIOCGWINSZ, &w);
+		opt.cols = w.ws_col ? w.ws_col : 80;
+		opt.rows = w.ws_row ? w.ws_row : 24;
+	}
+	limit(&opt.cols, 1, MOSTCOLS);
+	limit(&opt.rows, 1, MIN(MOSTLINES, MOSTCELLS / opt.cols));
+	opt.linger = MAX(opt.linger, 0);
+	if (opt.histrows <= 0)
+		opt.histrows = 100000;
+	if (!opt.histbytes)
+		opt.histbytes = 32 << 20;
+	if (!opt.picturebytes)
+		opt.picturebytes = 64 << 20;
+	if (opt.clients <= 0 || opt.clients > MOSTCLIENTS)
+		opt.clients = MOSTCLIENTS;
+	if (opt.ahead <= 0)
+		opt.ahead = 2;
+	opt.ahead = MIN(opt.ahead, MOSTAHEAD);
+	if (!opt.interval)
+		opt.interval = 8;
+	if (!opt.roundtrip)
+		opt.roundtrip = 50;
+	if (opt.settle <= 0)
+		opt.settle = 50;
+}
+
+int
+keeper_run(const struct keeper_options *o)
+{
+	int i, r;
+
+	defaults(o);
+	if (opt.master < 0 || opt.parent < 0) {
+		fprintf(stderr, "keeper: no terminal, or no parent\n");
+		return 1;
+	}
+	signal(SIGPIPE, SIG_IGN);
+	signal(SIGHUP, SIG_IGN);
+	for (i = 0; i < LEN(clients); i++)
+		clients[i].fd = -1;
+	core_prepare();
+	core_start(&opt);
+	if (opt.again) {
+		/* another size for a moment: a program that fills the screen
+		 * draws it anew when told so (SIGWINCH) */
+		core_resize(opt.cols, opt.rows + 1, 9, 18);
+		core_resize(opt.cols, opt.rows, 9, 18);
+	}
+	r = sandbox_enter(opt.master, opt.parent, opt.sandbox, opt.selftest);
+	if (opt.selftest || r < 0)
+		return r != 0;
+	loop();
+	return 0;
+}
