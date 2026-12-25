@@ -228,6 +228,13 @@ typedef struct {
 	unsigned histgen; /* changes with every change to it */
 	int histi;    /* the newest row's slot */
 	int histn;    /* rows kept */
+	/*
+	 * The rows of the main screen and its scrollback have numbers: gone is
+	 * the first one's of the screen, gone - histn the oldest one's kept. A
+	 * row in the scrollback keeps its number, and what it says does not
+	 * change, as long as epoch is the same.
+	 */
+	uint32_t gone, epoch;
 	int scr;      /* rows the view is scrolled back by */
 	int sync;     /* synchronized output (mode 2026) is on */
 	struct timespec synct; /* when it was turned on */
@@ -304,6 +311,7 @@ static ushort tlinkid(const char *);
 static void tkbdproto(int, int, int);
 static void town(int);
 static void tsoftreset(void);
+static void trenumber(void);
 static void tpromptreset(void);
 static int tmodestate(int, int);
 static void tsoftdirt(int, int);
@@ -1483,6 +1491,14 @@ ttyuse(int fd)
 	cmdnb = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) == 0;
 }
 
+/* The rows are counted anew, from the oldest one kept: another epoch. */
+static void
+trenumber(void)
+{
+	term.epoch++;
+	term.gone = term.histn;
+}
+
 /* The scrollback is let go (not on the alternate screen, which has none). */
 void
 tclearhist(void)
@@ -1494,6 +1510,7 @@ tclearhist(void)
 		tfulldirt();
 	term.scr = term.histn = 0;
 	term.histgen++;
+	trenumber();
 }
 
 /* All the text of the scrollback and the screen, as a selection of it. */
@@ -1750,7 +1767,7 @@ tnew(int col, int row)
 {
 	term = (Term){.c = {.attr = {.fg = defaultfg,
 				     .bg = defaultbg,
-				     .decor = DECOR_DEFAULT_COLOR}}};
+				     .decor = DECOR_DEFAULT_COLOR}}, .epoch = 1};
 	tresize(col, row);
 	treset();
 }
@@ -2272,6 +2289,8 @@ tscrollup(int orig, int n)
 					term.line[i], rowlenfrom(term.line[i], term.col, term.used[i]));
 			if (term.histn < HISTSIZE)
 				term.histn++;
+			if (++term.gone == UINT32_MAX)
+				trenumber();
 		}
 		term.histgen++;
 		if (term.scr > 0) {
@@ -5251,7 +5270,12 @@ treflow(Line *scr, int col, int row, TCursor *c)
 	}
 	for (k = 0; k < nh; k++)
 		term.hist[k] = dst[top - nh + k];
+	/* rows as wide as before keep their numbers, unless some came back to
+	 * the screen, where they may change */
 	term.histn = nh;
+	term.gone += top - hn;
+	if (col != ocol || top < hn)
+		trenumber();
 	term.histi = nh ? nh-1 : 0;
 	term.histgen++;
 	term.scr = 0;
