@@ -76,7 +76,11 @@ $(O)/fuzz-view: tests/fuzz-view.c $(O)/view.o $(O)/proto.o $(O)/diacritics.o
 check: all sanitized
 	sh tests/run.sh
 
+# for tests/measure.py
+speed: tests/speed.c
+	$(CC) -O2 -Wall -Wextra -o $@ tests/speed.c -lutil
+
 clean:
-	rm -rf obj obj-san libkeeper.a ut-keeper ut-attach ut-keeper-san ut-attach-san
+	rm -rf obj obj-san libkeeper.a ut-keeper ut-attach ut-keeper-san ut-attach-san speed
 
 .PHONY: all keeper-libs sanitized check clean
