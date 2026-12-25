@@ -93,6 +93,17 @@ int main(int argc, char **argv) {
 	for (i = 0; i < 40; i++) { tresize(20 + rnd() % 150, 3 + rnd() % 60); if (term.histbytes > histbytesmax || histtotal() != term.histbytes) FAIL("limit: after a resize"); }
 	feed("\033[3J", 4); if (term.histbytes || histtotal() || term.histn) FAIL("limit: cleared");
 	histbytesmax = 0;
+	/* 1c: made narrow, there are more rows than are kept: the newest stay, in their order */
+	tnew(60, 10);
+	for (i = 0; i < HISTSIZE; i++) { n = sprintf(buf, "\r\n%09d", i); while (n < 61) buf[n] = 'a' + (i + n) % 26, n++; feed(buf, n); }
+	tresize(3, 10);
+	if (term.histn != HISTSIZE) FAIL("narrow: %d rows", term.histn);
+	for (i = HISTSIZE - 1, k = term.row - 1; k >= -term.histn; i--) {
+		int x, c; /* a line of 59 characters is 20 rows, from its last one up */
+		n = sprintf(buf, "%09d", i); while (n < 59) buf[n] = 'a' + (i + n + 2) % 26, n++;
+		for (c = 57; c >= 0 && k >= -term.histn; c -= 3, k--) for (x = 0; x < 3 && c + x < 59; x++)
+			if (HLINE(k)[x].u != (Rune)buf[c + x]) FAIL("narrow: line %d, character %d is %x", i, c + x, HLINE(k)[x].u);
+	}
 	/* 2: resizing keeps every line's text and the cursor's place in its line */
 	for (r = 0; r < rounds; r++) {
 		Rune *before; int nb, lb, cb, ca, la, steps, col = 20 + rnd() % 150, row = 5 + rnd() % 50;

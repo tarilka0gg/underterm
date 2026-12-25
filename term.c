@@ -5270,6 +5270,22 @@ hnew(int col)
 }
 
 /*
+ * A long history made narrow is many rows, more than are kept. The first many
+ * of the n in dst go while treflow works, not at its end: at one column all
+ * of them would be 600 MB. Returns how many stay.
+ */
+static int
+tdropold(PRow **dst, int n, int many)
+{
+	int i;
+
+	for (i = 0; i < many; i++)
+		free(dst[i]);
+	memmove(dst, dst + many, (n - many) * sizeof(PRow *));
+	return n - many;
+}
+
+/*
  * The main screen and its scrollback at a new size. Lines the terminal
  * wrapped are joined and wrapped again at the new width (a row with image
  * cells keeps its columns: the picture cannot be folded); the last rows
@@ -5311,9 +5327,12 @@ treflow(Line *scr, int col, int row, TCursor *c)
 
 /* the row being made is complete: packed */
 #define HCLOSE() do { if (open) { dst[n-1] = hpack(NULL, d->g, d->len); open = 0; } } while (0)
-/* a new row to make, in d */
+/* a new row to make, in d (the cursor's row says which are kept at the end:
+ * none may go once it is there) */
 #define HOPEN() do { \
 		HCLOSE(); \
+		if (n == cap && ncy < 0 && n - HISTSIZE - row > cap / 3) \
+			n = tdropold(dst, n, n - HISTSIZE - row); \
 		if (n == cap) \
 			dst = xrealloc(dst, (cap *= 2) * sizeof(PRow *)); \
 		dst[n++] = NULL; \
