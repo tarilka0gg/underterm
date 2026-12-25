@@ -8,6 +8,7 @@ import select
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import unicodedata
@@ -18,6 +19,7 @@ ERROR = 0x8F
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 KEEPER = os.environ.get("UT_KEEPER", os.path.join(HERE, "..", "ut-keeper"))
+SANITIZED = KEEPER.endswith("-san")  # slower, and larger
 PLACEHOLDER = "\U0010eeee"
 
 
@@ -341,11 +343,78 @@ class Client:
         self.closed = True
 
 
-class Session:
-    """A session of ut-keeper, ended with the block it is made in."""
+PUPPET = """
+import os, select, socket, sys, tty
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+tty.setraw(0)
+s.sendall(b"!")
+while True:
+    for f in select.select([0, s], [], [])[0]:
+        data = os.read(0, 65536) if f == 0 else s.recv(65536)
+        if not data:
+            sys.exit(0)
+        if f == 0:
+            s.sendall(data)
+        while f != 0 and data:
+            data = data[os.write(1, data):]
+"""
 
-    def __init__(self, command, *options, size="120x40", view=False):
+
+class Program:
+    """The program of a session, when the test plays it: it prints what it is told to and hears what the terminal
+    answers and what is typed. (A process in the session does it, as raw as a terminal can be.)"""
+
+    def __init__(self, folder):
+        self.path = os.path.join(folder, "p")
+        self.listener = socket.socket(socket.AF_UNIX)
+        self.listener.bind(self.path)
+        self.listener.listen(1)
+        self.command = [sys.executable, "-I", "-c", PUPPET, self.path]
+        self.heard = b""
+
+    def begin(self):
+        self.listener.settimeout(10)
+        self.sock = self.listener.accept()[0]
+        self.listener.close()
+        if self.sock.recv(1) != b"!":
+            raise AssertionError("the program did not start")
+
+    def print(self, data):
+        self.sock.sendall(data.encode() if isinstance(data, str) else data)
+
+    def hears(self, want, timeout=5.0):
+        """What came up to and with these bytes; an error when they do not come."""
+        end = time.monotonic() + timeout
+        while want not in self.heard:
+            left = end - time.monotonic()
+            if left <= 0 or not select.select([self.sock], [], [], left)[0]:
+                raise AssertionError("%r did not come, but %r" % (want, self.heard[:200]))
+            data = self.sock.recv(65536)
+            if not data:
+                raise AssertionError("the program ended; %r did not come, but %r" % (want, self.heard[:200]))
+            self.heard += data
+        at = self.heard.index(want) + len(want)
+        out, self.heard = self.heard[:at], self.heard[at:]
+        return out
+
+    def said(self, print="", timeout=5.0):
+        """Prints this; what the terminal answered to it, all of it. (The next question's answer is the mark.)"""
+        self.print(print.encode() if isinstance(print, str) else print)
+        self.print(b"\033[5n")
+        return self.hears(b"\033[0n", timeout)[:-4]
+
+
+class Session:
+    """A session of ut-keeper, ended with the block it is made in. Without a command the test plays the program
+    (self.program)."""
+
+    def __init__(self, command=None, *options, size="120x40"):
         self.folder = tempfile.mkdtemp(prefix="utk-")
+        self.program = None
+        if command is None:
+            self.program = Program(self.folder)
+            command = self.program.command
         self.path = os.path.join(self.folder, "s")
         self.view = os.path.join(self.folder, "v")
         env = dict(os.environ, XDG_RUNTIME_DIR=self.folder)
@@ -359,6 +428,8 @@ class Session:
             raise AssertionError("ut-keeper did not start (%s)" % self.process.wait())
         self.id = said[0]
         self.clients = []
+        if self.program:
+            self.program.begin()
 
     def client(self, *args, **more):
         path = self.view if more.pop("viewer", False) else self.path
@@ -382,6 +453,8 @@ class Session:
     def __exit__(self, *error):
         for client in self.clients:
             client.close()
+        if self.program:
+            self.program.sock.close()
         if self.process.poll() is None:
             self.process.terminate()
             try:

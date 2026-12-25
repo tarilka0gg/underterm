@@ -51,9 +51,20 @@ void core_rows(uint32_t *epoch, uint32_t *oldest, uint32_t *end); /* the rows th
 char *core_clip(void);               /* text for the clipboard since the last call, to be freed; NULL: none */
 void core_droplinks(void);           /* the links go, their text stays */
 
-/* pictures (gstore.c) */
+/* pictures (gstore.c), and what they need of the core */
 void gr_limit(size_t bytes);
+void gr_seed(uint32_t from);         /* their numbers begin after this one */
+void gr_newlook(void);               /* the screen may have changed since the last gr_clientcell */
 size_t gr_bytes(void);
 int gr_picture(uint32_t number, Buf *out);   /* what a PICTURE message says after the number; 0: unknown */
+#ifdef TRUECOLOR /* term.h */
+void gr_clientcell(const Glyph *line, int x, Glyph *g); /* the image cell line[x] as clients get it */
+/* Calls fn for the cells of pictures on the screen that is shown, and the other one too when hidden. It says whether
+ * it changed one. */
+void core_eachpicture(int hidden, int (*fn)(void *arg, int x, int y, Glyph *g), void *arg);
+void core_place(uint32_t number, uint32_t inner, int cols, int rows, int stay, Glyph *under);
+void core_cell(int *cw, int *ch);    /* a cell in pixels */
+void core_cursor(int *x, int *y);
+#endif
 
 #endif

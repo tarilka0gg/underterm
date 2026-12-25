@@ -6,11 +6,16 @@
 #                         object with one name; `make -s keeper-libs` says what
 #                         it needs besides
 #   make check            the tests (keeper/tests)
+#   make sanitized        ut-keeper-san and ut-attach-san, with the address and
+#                         undefined-behaviour sanitizers (they need files: only
+#                         with --sandbox off)
 
 include ../config.mk
 
 CFLAGS ?= -O2 -g
-O = obj
+# the end of the programs' names, for a build of its own beside the usual one
+B =
+O = obj$(B)
 FLAGS = $(CFLAGS) -fPIE -fstack-protector-strong -Wall -Wextra -D_GNU_SOURCE $(STCPPFLAGS) \
 	-I. -Ishim -I.. $(CPPFLAGS)
 LIBS = -lm
@@ -19,7 +24,7 @@ CORE = core.c frame.c frame.h core.h keeper.h ../term.c ../term.h ../win.h ../gr
 	$(wildcard gen/*)
 LIBOBJ = $(O)/keeper.o $(O)/core.o $(O)/gstore.o $(O)/sandbox.o $(O)/proto.o $(O)/diacritics.o
 
-all: ut-keeper ut-attach libkeeper.a
+all: ut-keeper$(B) ut-attach$(B) libkeeper$(B).a
 
 $(O):
 	mkdir -p $(O)
@@ -27,7 +32,7 @@ $(O):
 # term.c has functions a keeper never calls
 $(O)/core.o: $(CORE) Makefile ../config.mk | $(O)
 	$(CC) $(FLAGS) -Wno-unused-function -Wno-sign-compare -Wno-unused-parameter -Wno-maybe-uninitialized \
-		-Wno-unused-variable -c core.c -o $@
+		-Wno-unused-variable -Wno-type-limits -c core.c -o $@
 $(O)/gstore.o: gstore.c core.h frame.h keeper.h ../term.h ../graphics.h Makefile ../config.mk | $(O)
 	$(CC) $(FLAGS) -Wno-sign-compare -c gstore.c -o $@
 $(O)/diacritics.o: ../rowcolumn_diacritics_helpers.c Makefile | $(O)
@@ -45,21 +50,24 @@ $(O)/%.o: %.c Makefile ../config.mk | $(O)
 $(O)/libkeeper.o: $(LIBOBJ)
 	$(LD) -r -o $@.all $(LIBOBJ)
 	objcopy --keep-global-symbol=keeper_run $@.all $@
-libkeeper.a: $(O)/libkeeper.o
+libkeeper$(B).a: $(O)/libkeeper.o
 	rm -f $@
 	$(AR) rcs $@ $(O)/libkeeper.o
 keeper-libs:
 	@echo $(LIBS)
 
-ut-keeper: $(O)/ut-keeper.o $(O)/where.o $(LIBOBJ)
+ut-keeper$(B): $(O)/ut-keeper.o $(O)/where.o $(LIBOBJ)
 	$(CC) $(CFLAGS) -pie -Wl,-z,relro,-z,now -o $@ $(O)/ut-keeper.o $(O)/where.o $(LIBOBJ) $(LIBS) $(LDFLAGS)
-ut-attach: $(O)/attach.o $(O)/where.o $(O)/proto.o
+ut-attach$(B): $(O)/attach.o $(O)/where.o $(O)/proto.o
 	$(CC) $(CFLAGS) -pie -Wl,-z,relro,-z,now -o $@ $(O)/attach.o $(O)/where.o $(O)/proto.o $(LDFLAGS)
 
-check: all
+sanitized:
+	$(MAKE) B=-san CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all" ut-keeper-san ut-attach-san
+
+check: all sanitized
 	sh tests/run.sh
 
 clean:
-	rm -rf $(O) libkeeper.a ut-keeper ut-attach
+	rm -rf obj obj-san libkeeper.a ut-keeper ut-attach ut-keeper-san ut-attach-san
 
-.PHONY: all keeper-libs check clean
+.PHONY: all keeper-libs sanitized check clean

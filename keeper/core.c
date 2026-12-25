@@ -8,6 +8,7 @@
 #include "../term.c"
 
 #include <locale.h>
+#include <sys/random.h>
 
 #include "core.h"
 
@@ -301,14 +302,14 @@ ssize_t
 core_read(double most, int *more)
 {
 	static char buf[BUFSIZ];
-	static int len;
-	double start = 0;
+	static int len, piece = BUFSIZ;
+	double start = ms(), before = start, now;
 	ssize_t r, got = 0;
 	int used;
 
 	gone = 0;
 	for (*more = 1;;) {
-		r = read(cmdfd, buf + len, sizeof(buf) - len);
+		r = read(cmdfd, buf + len, MAX(piece - len, 8));
 		if (r < 0 && errno == EINTR)
 			continue;
 		if (r <= 0) {
@@ -316,8 +317,6 @@ core_read(double most, int *more)
 			*more = 0;
 			break;
 		}
-		if (!got)
-			start = ms();
 		got += r;
 		len += r;
 		used = twrite(buf, len, 0);
@@ -329,7 +328,15 @@ core_read(double most, int *more)
 		boundlinks();
 		if (histrowsmax && term.histn > histrowsmax)
 			thistdrop(term.histn - histrowsmax);
-		if (ms() - start > most)
+		/* a few bytes can ask for a lot of work (CSI 65535 b): then
+		 * less is taken at a time, so that this never takes long */
+		now = ms();
+		if (now - before > 4)
+			piece = MAX(piece / 4, 64);
+		else if (now - before < 1)
+			piece = MIN(piece * 2, BUFSIZ);
+		before = now;
+		if (now - start > most)
 			break;
 	}
 	/* the program the terminal was made for: when it is in the foreground
@@ -416,6 +423,45 @@ core_focus(int in)
 		ttywrite(in ? "\033[I" : "\033[O", 3, 0);
 }
 
+/* ---- pictures ---- */
+
+void
+core_eachpicture(int hidden, int (*fn)(void *arg, int x, int y, Glyph *g), void *arg)
+{
+	int s, x, y;
+	Line *scr;
+
+	for (s = 0; s <= hidden; s++) {
+		scr = s ? term.alt : term.line;
+		for (y = 0; y < term.row; y++) {
+			for (x = 0; x < term.col; x++) {
+				if (scr[y][x].mode & ATTR_IMAGE && fn(arg, x, y, &scr[y][x]) && !s)
+					term.dirty[y] |= 1;
+			}
+		}
+	}
+}
+
+void
+core_place(uint32_t number, uint32_t inner, int cols, int rows, int stay, Glyph *under)
+{
+	tcreateimgplaceholder(number, inner, cols, rows, stay, under);
+}
+
+void
+core_cell(int *cw, int *ch)
+{
+	*cw = MAX(term.pixw / term.col, 1);
+	*ch = MAX(term.pixh / term.row, 1);
+}
+
+void
+core_cursor(int *x, int *y)
+{
+	*x = term.c.x;
+	*y = term.c.y;
+}
+
 /* ---- the terminal ---- */
 
 void
@@ -437,6 +483,7 @@ void
 core_look(void)
 {
 	tleftmodes();
+	gr_newlook();
 }
 
 int
@@ -453,6 +500,7 @@ core_sync(double *wait)
 void
 core_rows(uint32_t *epoch, uint32_t *oldest, uint32_t *end)
 {
+	gr_newlook();
 	*epoch = term.epoch;
 	*oldest = term.gone - term.histn;
 	*end = term.gone + term.row;
@@ -469,6 +517,8 @@ core_prepare(void)
 void
 core_start(const struct keeper_options *o)
 {
+	uint32_t seed[2];
+
 	ttyuse(o->master);
 	iofd = -1; /* what a program sends to a printer goes nowhere */
 	allowwindowops = o->clipboard;
@@ -478,6 +528,14 @@ core_start(const struct keeper_options *o)
 	xloadcols();
 	tnew(o->cols, o->rows);
 	selinit();
+	term.pixw = o->cols * 9;
+	term.pixh = o->rows * 18;
+	/* what clients may keep from a keeper that died must not be taken for
+	 * something of this one: its numbers begin somewhere else */
+	if (getrandom(seed, sizeof(seed), GRND_NONBLOCK) == sizeof(seed)) {
+		term.epoch = seed[0] % INT32_MAX + 1;
+		gr_seed(seed[1]);
+	}
 }
 
 #include "frame.c"

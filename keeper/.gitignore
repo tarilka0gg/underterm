@@ -1,6 +1,9 @@
-obj/
-tests/bin/
-tests/__pycache__/
-ut-keeper
-ut-attach
-*.a
+/obj/
+/obj-san/
+/libkeeper.a
+/ut-keeper
+/ut-attach
+/ut-keeper-san
+/ut-attach-san
+/tests/bin/
+__pycache__/

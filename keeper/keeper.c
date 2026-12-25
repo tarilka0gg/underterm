@@ -1119,6 +1119,11 @@ fit(double t, double *wait)
 	}
 	core_resize(o->cols, o->rows, cw ? cw : 9, ch ? ch : 18);
 	everybody(0);
+	/* another size is told in a frame made from nothing */
+	for (o = clients; o < clients + LEN(clients); o++) {
+		if (o->shadow && (cols != o->cols || rows != o->rows))
+			shadow_forget(o->shadow);
+	}
 }
 
 /* What the program's output changed besides the screen. */
