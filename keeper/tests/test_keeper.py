@@ -8,6 +8,7 @@ import random
 import re
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -1032,6 +1033,25 @@ class Standalone(unittest.TestCase):
         self.assertIn("no such session", r.stderr)
         self.assertEqual(self.run_("end", two).returncode, 0)
         self.assertEqual((self.list(), self.files()), ({}, []))
+
+    def test_list_shows_only_what_prints(self):
+        """The title comes from a container. (The keeper filters it, too; but it is the keeper that reads what programs print.)"""
+        folder = os.path.join(self.folder, "underterm")
+        os.mkdir(folder, 0o700)
+        about = {"id": "0badc0de", "name": "one\x1b[31m", "line": "sh\x7f\n\x9b2J", "title": "a\x9b31mb \x85c\x07 ä漢"}
+        for escaped in True, False:
+            with socket.socket(socket.AF_UNIX) as s:
+                s.bind(os.path.join(folder, "0badc0de.ctl"))
+                s.listen()
+                p = subprocess.Popen([KEEPER, "list"], env=self.env, stdout=subprocess.PIPE)
+                s.settimeout(10)
+                with s.accept()[0] as asks:
+                    self.assertEqual(asks.recv(1), b"L")
+                    text = json.dumps(about, ensure_ascii=escaped)
+                    asks.sendall(text.encode())
+                shown = p.communicate(timeout=10)[0].decode()  # an error, if half a character is in it
+            os.unlink(os.path.join(folder, "0badc0de.ctl"))
+            self.assertRegex(shown, r"\A0badc0de +one\[31m .*  sh2J  \| a31mb c ä漢\n\Z")
 
     def test_dead_and_slow_ones(self):
         """What a session leaves that was killed is taken away when somebody looks; one that only does not answer stays."""

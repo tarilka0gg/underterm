@@ -679,19 +679,25 @@ typedef struct {
 	double created;
 } Listed;
 
-/* Text from a session goes to somebody's terminal here: only what prints. */
+/* Text from a session goes to somebody's terminal here: only characters that
+ * print, and only whole ones. */
 static void
 copytext(char *to, size_t room, const char *text)
 {
-	size_t n = 0;
+	const unsigned char *s = (const unsigned char *)text;
+	size_t n = 0, len, left = strlen(text);
+	uint32_t u;
 
-	for (; *text && n + 1 < room; text++) {
-		if ((unsigned char)*text >= ' ' && *text != 0x7f &&
-		    !((unsigned char)*text == 0xc2 && (unsigned char)text[1] < 0xa0))
-			to[n++] = *text;
+	for (; left; s += len, left -= len) {
+		if (!(len = utf8_rune(s, left, &u))) {
+			len = 1;
+		} else if (u >= ' ' && (u < 0x7f || u >= 0xa0)) {
+			if (n + len >= room)
+				break;
+			memcpy(to + n, s, len);
+			n += len;
+		}
 	}
-	while (n > 0 && *text && ((unsigned char)*text & 0xc0) == 0x80 && ((unsigned char)to[n-1] & 0x80))
-		n--;
 	to[n] = '\0';
 }
 
