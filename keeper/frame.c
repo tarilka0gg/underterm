@@ -70,14 +70,28 @@ struct Shadow {
 	int cols, rows, alt;
 	Row *row;
 	uint32_t epoch, top;      /* as the last frame said */
-	uint32_t pushed;          /* the first row that is not in the client's scrollback */
+	Place pushed;             /* the first row that is not in the client's scrollback (all of it, if x is not 0) */
 	int first;                /* ... which is empty so far */
 	int from;                 /* the row the next frame begins with, if the last one ended early */
 	int cx, cy;               /* its cursor */
 	uint mode;
 	int kbd[2], shape;
 	uint32_t palette[260];    /* 1 << 24 | rgb; 0: not changed */
+	/* a client that keeps its scrollback, whatever happens to the rows' numbers: the places go with their rows */
+	int keeps;
+	Place at;                 /* the first row on its (main) screen */
+	Moved moved;              /* what its terminal did with its rows since, by itself */
+	int same;                 /* with this frame it cannot see itself which rows are others now: so many at the top are not */
+	int lift;                 /* rows that are to go there again from its screen, and are not on the session's. Or, below
+	                           * 0, so many that are on the session's screen again and are there */
+	int wide;                 /* ... of a window so wide */
+	Change change;            /* what its scrollback has of the screen is no more than that since */
+	Shadow *next;
 };
+
+#define MOVED(s) ((s)->moved.lines || (s)->moved.cells || (s)->moved.back || (s)->moved.again)
+
+static Shadow *keeping;           /* those that do */
 
 /* Where the client's cursor is and how the next characters look. */
 typedef struct {
@@ -881,7 +895,7 @@ newscreen(Shadow *s)
 	for (y = 0; y < s->rows; y++)
 		blankrow(&s->row[y], s->cols);
 	s->alt = s->cx = s->cy = s->from = 0;
-	s->first = 1;
+	s->first |= !s->keeps;
 	s->mode = 0;
 	s->kbd[0] = s->kbd[1] = 0;
 	s->shape = -1;
@@ -1256,10 +1270,31 @@ shadow_new(void)
 }
 
 void
+shadow_keep(Shadow *s)
+{
+	s->keeps = s->first = 1;
+	s->next = keeping;
+	keeping = s;
+	tfollow(&s->pushed, 1);
+	tfollow(&s->at, 1);
+	change_watch(&s->change, 1);
+}
+
+void
 shadow_free(Shadow *s)
 {
+	Shadow **p;
+
 	if (!s)
 		return;
+	for (p = &keeping; *p && *p != s; p = &(*p)->next)
+		;
+	if (*p) {
+		*p = s->next;
+		tfollow(&s->pushed, 0);
+		tfollow(&s->at, 0);
+		change_watch(&s->change, 0);
+	}
 	freerows(s->row, s->rows);
 	free(s->row);
 	free(s);
@@ -1271,13 +1306,242 @@ shadow_forget(Shadow *s)
 	s->known = 0;
 }
 
+/* What there is to see in row y; 0: it is no longer there. */
+static uint64_t
+looksof(uint32_t y)
+{
+	const Glyph *l;
+	int n = cellsof(y, &l), x;
+	uint64_t h = 1;
+
+	if (!l || (int32_t)(term.gone - term.histn - y) > 0)
+		return 0;
+	/* (as the scrollback keeps it: without the blanks at its end) */
+	while (n > 0 && l[n-1].u == ' ' && !l[n-1].mode && l[n-1].bg == defaultbg)
+		n--;
+	for (x = 0; x < n; x++) {
+		h = mix(h, l[x].u | (uint64_t)l[x].mode << 32);
+		h = mix(h, l[x].fg | (uint64_t)l[x].bg << 32);
+	}
+	return h ? h : 1;
+}
+
+/* The main screen as it was at the last look. */
+static struct {
+	Place top;
+	int rows, room;
+	uint64_t *hash;
+} seen;
+
+static Change **watching;
+static int nwatching, watchroom;
+
+void
+change_watch(Change *c, int on)
+{
+	int i;
+
+	for (i = 0; i < nwatching && watching[i] != c; i++)
+		;
+	if (on == (i < nwatching))
+		return;
+	if (on && !nwatching) {
+		seen.rows = 0;
+		tfollow(&seen.top, 1);
+	}
+	if (on && nwatching == watchroom)
+		watching = xrealloc(watching, (watchroom = 2 * watchroom + 16) * sizeof(*watching));
+	if (on)
+		watching[nwatching++] = c;
+	else
+		watching[i] = watching[--nwatching];
+	tfollow(&c->at, on);
+}
+
+/* So it is now; the first so many rows are known to be the same. */
+static void
+takelook(int same)
+{
+	int i;
+
+	if (seen.room < term.row)
+		seen.hash = xrealloc(seen.hash, (seen.room = term.row) * sizeof(*seen.hash));
+	for (i = same; i < term.row; i++)
+		seen.hash[i] = looksof(term.gone + i);
+	seen.top = (Place){ term.gone, 0 };
+	seen.rows = term.row;
+}
+
+void
+change_look(void)
+{
+	uint32_t top = seen.top.row, up = term.gone - top;
+	uint64_t h;
+	Change *c;
+	int i, k;
+
+	for (i = 0; i < seen.rows && (!(h = looksof(top + i)) || h == seen.hash[i]); i++)
+		;
+	for (k = 0; i < seen.rows && k < nwatching; k++) {
+		c = watching[k];
+		if (!c->is || (int32_t)(c->at.row - (top + i)) > 0)
+			*c = (Change){ { top + i, 0 }, 1 };
+	}
+	/* (those before it only moved up) */
+	k = up < (uint32_t)i ? MIN(i - (int)up, term.row) : 0;
+	if (k && up)
+		memmove(seen.hash, seen.hash + up, k * sizeof(*seen.hash));
+	takelook(k);
+}
+
+/* What a program has written anew goes into the client's scrollback again. */
+static void
+notothers(Shadow *s)
+{
+	if (s->change.is && (int32_t)(s->pushed.row - s->change.at.row) > 0)
+		s->pushed = (Place){ s->change.at.row, 0 };
+}
+
+Place
+shadow_place(Shadow *s)
+{
+	return s->first ? (Place){ 0, 0 } : s->pushed;
+}
+
+void
+shadow_anew(Shadow *s)
+{
+	s->first = 1;
+	s->lift = s->change.is = 0;
+	s->moved = (Moved){ 0 };
+}
+
+void
+shadow_back(Shadow *s, Place p, const Change *c)
+{
+	s->pushed = !c && term.gone - p.row > INT32_MAX ? (Place){ term.gone, 0 } : p;
+	s->change = c ? *c : (Change){ 0 };
+	s->first = s->lift = 0;
+	s->moved = (Moved){ 0 };
+}
+
+Place
+shadow_screen(Shadow *s)
+{
+	return s->at;
+}
+
+void
+shadow_moved(Shadow *s, Place screen, Moved m)
+{
+	s->at = screen;
+	s->moved = m;
+}
+
+/* So many cells a row has, when its line goes on in the next one; 0: the line ends there. */
+static int
+runson(uint32_t y)
+{
+	const Glyph *l;
+	int n = cellsof(y, &l);
+
+	if (!l || n < term.col || !(l[n-1].mode & ATTR_WRAP))
+		return 0;
+	return n - ((l[n-1].mode & ATTR_WPAD) && n > 1 && l[n-1].u == ' ');
+}
+
+/* (once the session has its new size) */
+static void
+moved(Shadow *s)
+{
+	uint32_t y = s->at.row, end = term.gone + term.row, old = term.gone, first;
+	Moved m = s->moved;
+	int n;
+
+	s->moved = (Moved){ 0 };
+	/* what went up: rows are others when they are wrapped anew, but lines and cells are not */
+	if (!m.lines)
+		m.cells += s->at.x;
+	for (; (int32_t)(end - y) > 0; y++) {
+		n = runson(y);
+		if (m.lines)
+			m.lines -= !n;
+		else if (!n || n > m.cells)
+			break;
+		else
+			m.cells -= n;
+	}
+	/* (some of it may have been there already) */
+	if ((int32_t)(y - s->pushed.row) > 0)
+		s->pushed = (Place){ y, 0 };
+	/* what came back and is not there any more: rows of the session as wide as those have more than one of them, or one */
+	if (m.again) {
+		m.again *= m.cols > term.col ? (m.cols + term.col - 1) / term.col : 1;
+		s->pushed = (Place){ s->pushed.row - MIN(m.again, s->pushed.row), 0 };
+	}
+	/* what came back goes up again. But when the terminal's rows are the session's, those that are on its screen are only
+	 * shown there: it may have taken some back too. (Also rows from before the session, whose numbers would be below 0.)
+	 * Those that are others by now come as new ones */
+	if (s->change.is && (int32_t)(old - s->change.at.row) > 0)
+		old = s->change.at.row;
+	s->wide = m.cols;
+	if (m.back && m.cols != term.col) {
+		s->lift = m.back;
+		if ((int32_t)(s->pushed.row - old) > 0)
+			s->pushed = (Place){ old, 0 };
+	} else if (m.back) {
+		first = s->pushed.row - m.back;
+		if ((int32_t)(s->pushed.row - old) > 0)
+			s->pushed = (Place){ old, 0 };
+		if ((int32_t)(first - s->pushed.row) < 0)
+			s->lift = s->pushed.row - first;
+		else
+			s->pushed = (Place){ first, 0 };
+	}
+}
+
+int
+shadow_same(const Shadow *s)
+{
+	return s->same;
+}
+
+int
+shadow_lift(Shadow *s)
+{
+	int n = MAX(MIN(s->lift, INT16_MAX), INT16_MIN);
+
+	s->lift = 0;
+	return n;
+}
+
+void
+frame_resizing(void)
+{
+	if (nwatching)
+		change_look();
+}
+
+void
+frame_resized(void)
+{
+	Shadow *s;
+
+	if (nwatching)
+		takelook(0);
+	for (s = keeping; s; s = s->next) {
+		if (!s->first && MOVED(s))
+			moved(s);
+	}
+}
+
 int
 frame_make(Shadow *s, int push, Buf *out, FrameInfo *fi)
 {
 	Pen p = { .b = out, .fg = defaultfg, .bg = defaultbg, .decor = DECOR_DEFAULT_COLOR, .cols = term.col };
-	int y, alt = IS_SET(MODE_ALTSCREEN) != 0, differs;
+	int y, alt = IS_SET(MODE_ALTSCREEN) != 0, differs, new, n;
 	size_t begin = out->n;
-	uint32_t since;
+	uint32_t since = 0;
 	Way q = { 0 };
 
 	fi->epoch = term.epoch;
@@ -1287,7 +1551,9 @@ frame_make(Shadow *s, int push, Buf *out, FrameInfo *fi)
 	fi->alt = alt;
 	/* (a scrollback of the client's own cannot be changed, only begun anew) */
 	fi->full = !s->known || s->cols != term.col || s->rows != term.row ||
-		(push > 0 && s->epoch != term.epoch);
+		(push > 0 && !s->keeps && s->epoch != term.epoch);
+	new = !alt && (fi->full || s->alt);
+	s->same = -1;
 	workspace();
 	if (fi->full)
 		newscreen(s);
@@ -1308,24 +1574,45 @@ frame_make(Shadow *s, int push, Buf *out, FrameInfo *fi)
 		if (s->kbd[alt] || term.kbd[alt])
 			s->kbd[alt] = -1;
 	}
+	if (s->keeps && !alt)
+		change_look();
 	if (push > 0 && !alt) {
-		since = s->first ? term.gone : term.gone - s->pushed;
+		if (MOVED(s))
+			moved(s);
+		notothers(s);
+		/* what its scrollback has of this screen the client knows by itself, when it was told once */
+		if (s->keeps && !s->first && (int32_t)(s->pushed.row - term.gone) > 0) {
+			/* (some of it came back to its own screen before the session's got larger. A row of a wider window can be
+			 * more than one here) */
+			n = term.gone - s->pushed.row + s->lift * (s->wide > term.col ? (s->wide + term.col - 1) / term.col : 1);
+			s->lift = MIN(n, s->lift);
+			s->pushed = (Place){ term.gone, 0 };
+		}
+		if (s->first || term.gone - s->pushed.row <= INT32_MAX || !s->keeps)
+			since = s->first ? term.gone : term.gone - s->pushed.row;
 		q.history = MIN(since, (uint32_t)MIN(push, term.histn));
 		if (!framemost)
 			q.history = mostrows(q.history);
 		q.left = since - q.history;
 		q.history += q.left != 0;
+		if (s->keeps && !s->first && new && (q.left || s->change.is))
+			s->same = q.left ? 0 : MIN(s->change.at.row - s->pushed.row, INT16_MAX);
 	}
 	fi->more = putrows(&p, s, &q, push > 0 && !alt, framemost ? begin + framemost : SIZE_MAX);
+	if (!alt) {
+		s->at = (Place){ term.gone, 0 };
+		s->change.is = 0;
+	}
 	if (push > 0 && !alt && (q.done || !fi->more)) {
-		s->pushed = term.gone - (q.history - q.done);
+		if (since || s->first)
+			s->pushed = (Place){ term.gone - (q.history - q.done), 0 };
 		s->first = 0;
 	}
 	/* the first row that is not in the client's own scrollback (yet). If
 	 * that has none, it is the first of all: should the client come back
 	 * with it, it still has to hear how many it does not get. */
 	if (push > 0)
-		fi->top = s->first ? 0 : s->pushed;
+		fi->top = s->first ? 0 : s->pushed.row;
 	differs = fi->full || s->epoch != fi->epoch || s->top != fi->top;
 	plain(&p);
 	putmodes(s, out);

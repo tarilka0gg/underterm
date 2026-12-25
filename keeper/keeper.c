@@ -86,6 +86,14 @@ enum {
 #define REDRAWREST 50           /* until the program has drawn and paused so long, */
 #define REDRAWMOST 1000         /* or for so long, if it draws nothing */
 
+/* What the scrollback of a client had with a frame, that the client says when it comes back. */
+typedef struct {
+	int client;                      /* its number */
+	uint32_t frame, epoch, top;      /* as the frame said */
+	Place at, screen;                /* where top is now, and the first row of its screen */
+	Change change;                   /* ... of which this is another one by now */
+} Had;
+
 /* Who types: kept when the connection is lost, so that it can go on. */
 typedef struct {
 	unsigned char cid[16];
@@ -99,6 +107,8 @@ typedef struct {
 	uint32_t settled;        /* ... and since long enough for an answer */
 	uint64_t end;            /* core_given() when the program has all of it */
 	size_t waiting;          /* the bytes of it, until then */
+	Had had[2 * MOSTAHEAD + 2];      /* (as many as may be on their way when one connection ends, and in the next one) */
+	unsigned nhad;
 } Peer;
 
 typedef struct {
@@ -118,6 +128,8 @@ typedef struct {
 	double since;            /* when it came, or began to leave */
 	char name[128];
 	int push;
+	int keeps;               /* it goes on with its own scrollback when the rows get other numbers, see shadow_keep */
+	unsigned char resizes;   /* so many times it said that its window has another size */
 	int has;                 /* it was here before: its own scrollback has the rows */
 	uint32_t epoch, top;     /* ... of this epoch before this one */
 	Peer *peer;              /* NULL: it does not type */
@@ -397,8 +409,8 @@ dropclient(Client *c, double t)
 /* ---- what clients say ---- */
 
 typedef struct {
-	int v, cols, rows, cw, ch, write, push, cid, theme, has;
-	uint32_t epoch, top;
+	int v, cols, rows, cw, ch, write, push, keeps, focus, up, cells, back, again, cid, theme, has;
+	uint32_t epoch, top, frame;
 	unsigned char id[16];
 	char name[128];
 	uint32_t colour[3];      /* fg, bg, cursor */
@@ -438,8 +450,22 @@ hellomember(void *arg, const char *name, int kind, const char *text, double num)
 	} else if (kind == 'n' && num >= 0 && num <= UINT32_MAX && !strcmp(name, "top")) {
 		h->top = num;
 		h->has |= 2;
+	} else if (kind == 'n' && num >= 0 && num <= UINT32_MAX && !strcmp(name, "frame")) {
+		h->frame = num;
 	} else if (kind == 'b' && !strcmp(name, "write")) {
 		h->write = n;
+	} else if (kind == 'b' && !strcmp(name, "keeps")) {
+		h->keeps = n;
+	} else if (kind == 'b' && !strcmp(name, "focus")) {
+		h->focus = n;
+	} else if (kind == 'n' && num >= 0 && num < 1e5 && !strcmp(name, "up")) {
+		h->up = num;
+	} else if (kind == 'n' && num >= 0 && num < 1e9 && !strcmp(name, "cells")) {
+		h->cells = num;
+	} else if (kind == 'n' && num >= 0 && num < 1e5 && !strcmp(name, "back")) {
+		h->back = num;
+	} else if (kind == 'n' && num >= 0 && num < 1e5 && !strcmp(name, "again")) {
+		h->again = num;
 	} else if (kind == 's' && !strcmp(name, "name")) {
 		snprintf(h->name, sizeof(h->name), "%s", text);
 	} else if (kind == 's' && !strcmp(name, "cid") && strlen(text) == 32) {
@@ -473,11 +499,48 @@ setwindow(Client *c, int cols, int rows, int cw, int ch)
 	c->ch = MIN(ch, 255);
 }
 
+/* What it has with this frame, should it be the last one that it got. */
+static void
+remember(Client *c, uint32_t frame, uint32_t epoch, uint32_t top, Place at, Place screen, Change change)
+{
+	Had *l = &c->peer->had[c->peer->nhad++ % LEN(c->peer->had)];
+
+	*l = (Had){ c->number, frame, epoch, top, at, screen, change };
+	core_follow(&l->at);
+	core_follow(&l->screen);
+	change_watch(&l->change, 1);
+}
+
+/* A client that keeps its scrollback is here again: it gets what is new since the frame that it says. */
+static int
+resume(Client *c, const Hello *h)
+{
+	Had *had = NULL, *l;
+	int i;
+
+	if (h->has != 3)
+		return 0;
+	change_look();
+	for (i = 0; c->peer && i < LEN(c->peer->had); i++) {
+		l = &c->peer->had[i];
+		if (l->client && l->epoch == h->epoch && l->top == h->top && (!had || l->frame == h->frame))
+			had = l;
+	}
+	if (!core_resume(c->shadow, had ? core_epoch() : h->epoch, had ? had->at : (Place){ h->top, 0 }))
+		return 0;
+	if (had) {
+		shadow_back(c->shadow, had->at, &had->change);
+		shadow_moved(c->shadow, had->screen, (Moved){ h->up, h->cells, h->back, h->again, c->cols });
+		remember(c, 0, h->epoch, h->top, had->at, had->screen, had->change);
+	}
+	return 1;
+}
+
 static const char *
 hello(Client *c, const unsigned char *p, size_t n, double t)
 {
 	Hello h = { .write = 1, .colour = { 0xe5e5e5, 0x000000, 0xcccccc } };
-	int i, back = 0;
+	int i, back = 0, again = 0;
 	size_t at;
 
 	if (json_read(p, n, hellomember, &h))
@@ -489,7 +552,8 @@ hello(Client *c, const unsigned char *p, size_t n, double t)
 		return "HELLO without a cid";
 	snprintf(c->name, sizeof(c->name), "%s", h.name);
 	c->push = h.push;
-	c->has = h.has == 3;
+	c->keeps = h.push > 0 && h.keeps;
+	c->has = h.has == 3 && !c->keeps;
 	c->epoch = h.epoch;
 	c->top = h.top;
 	setwindow(c, h.cols, h.rows, h.cw, h.ch);
@@ -511,10 +575,16 @@ hello(Client *c, const unsigned char *p, size_t n, double t)
 		if (h.theme)
 			core_theme(h.colour[0], h.colour[1], h.colour[2]);
 	}
+	if (c->write && h.focus)
+		setfocus(c, 1);
 	c->ready = c->dirty = c->telltitle = 1;
 	c->bells = front.bells;
 	c->shadow = shadow_new();
 	c->perbyte = (double)HEAVYTIME / HEAVY;
+	if (c->keeps) {
+		shadow_keep(c->shadow);
+		again = resume(c, &h);
+	}
 	c->credit = BURST;
 	c->creditat = c->last = t;
 	everybody(1);
@@ -530,9 +600,50 @@ hello(Client *c, const unsigned char *p, size_t n, double t)
 		buf_printf(&c->out, ",\"term\":");
 		json_text(&c->out, opt.term, strlen(opt.term));
 	}
+	if (c->keeps)
+		buf_printf(&c->out, ",\"resumed\":%s", again ? "true" : "false");
 	buf_printf(&c->out, "}");
 	msg_end(&c->out, at);
 	return NULL;
+}
+
+/* Its window has another size. */
+static void
+resized(Client *c, const unsigned char *p, size_t n)
+{
+	Had *had = NULL, *l;
+	uint32_t frame = c->acked;
+	Moved m = { 0 };
+	int i;
+
+	setwindow(c, get16(p), get16(p + 2), get16(p + 4), get16(p + 6));
+	act(c);
+	if (!c->keeps)
+		return;
+	if (n > 8) {
+		frame = get32(p + 8);
+		m = (Moved){ get16(p + 12), get32(p + 16), get16(p + 14), get16(p + 20), c->cols };
+	}
+	/* The frames that are still on their way do not know of this one: it takes nothing from them, neither for its
+	 * screen nor for its scrollback. */
+	c->resizes++;
+	change_look();
+	for (i = 0; i < LEN(c->peer->had); i++) {
+		l = &c->peer->had[i];
+		if (l->client == c->number && l->frame > frame)
+			l->client = 0;
+		else if (l->client == c->number && (!had || l->frame > had->frame))
+			had = l;
+	}
+	if (had) {
+		shadow_back(c->shadow, had->at, &had->change);
+		shadow_moved(c->shadow, had->screen, m);
+	} else {
+		shadow_anew(c->shadow);
+	}
+	/* it waits for one that knows of this, whatever is in it */
+	shadow_forget(c->shadow);
+	c->dirty = 1;
 }
 
 /* Input was put into the terminal's queue. When there are too many to
@@ -753,12 +864,10 @@ message(Client *c, int kind, unsigned char *p, size_t n, double t)
 	case M_PASTE:
 		return input(c, kind, p, n);
 	case M_RESIZE:
-		if (n != 8)
+		if (n != 8 && n != 22)
 			break;
-		if (c->write && !over) {
-			setwindow(c, get16(p), get16(p + 2), get16(p + 4), get16(p + 6));
-			act(c);
-		}
+		if (c->write)
+			resized(c, p, n);
 		return NULL;
 	case M_ACK:
 		if (n != 4)
@@ -1154,12 +1263,12 @@ sendframe(Client *c, double t, int more, size_t cut)
 	uint32_t written = c->peer ? c->peer->read : 0, settled = c->peer ? c->peer->settled : 0;
 	size_t at = msg_begin(&c->out, K_FRAME), head = c->out.n;
 	double later = HUGE_VAL;
-	unsigned char *p;
+	unsigned char *p, news[64];
 	FrameInfo fi;
-	int differs;
+	int differs, same, n;
 
 	if (!c->sent && c->push && c->has)
-		core_resume(c->shadow, c->epoch, c->top);
+		core_resume(c->shadow, c->epoch, (Place){ c->top, 0 });
 	framemost = cut;
 	for (;;) {
 		c->out.n = head;
@@ -1194,10 +1303,25 @@ sendframe(Client *c, double t, int more, size_t cut)
 	put32(p + 20, fi.top);
 	put16(p + 24, fi.cols);
 	put16(p + 26, fi.rows);
-	p[28] = (fi.alt ? FRAME_ALT : 0) | (more || fi.more ? FRAME_MORE : 0) | (secret ? FRAME_SECRET : 0);
-	p[29] = p[30] = p[31] = 0;
+	p[28] = (fi.alt ? FRAME_ALT : 0) | (more || fi.more ? FRAME_MORE : 0) | (secret ? FRAME_SECRET : 0) |
+		(fi.more ? FRAME_CUT : 0);
+	p[29] = c->resizes;
+	put16(p + 30, fi.alt ? 0 : shadow_lift(c->shadow));
 	msg_end(&c->out, at);
+	if ((same = shadow_same(c->shadow)) >= 0) {
+		/* this one is for the frame, and goes before it */
+		head = c->out.n;
+		n = msg_begin(&c->out, K_EVENT);
+		buf_printf(&c->out, "{\"same\":%d}", same);
+		msg_end(&c->out, n);
+		n = c->out.n - head;
+		memcpy(news, c->out.p + head, n);
+		memmove(c->out.p + at + n, c->out.p + at, head - at);
+		memcpy(c->out.p + at, news, n);
+	}
 	c->sent++;
+	if (c->keeps && c->peer && !fi.alt)
+		remember(c, c->sent, fi.epoch, fi.top, shadow_place(c->shadow), shadow_screen(c->shadow), (Change){ 0 });
 	c->sentat[c->sent % MOSTAHEAD] = t;
 	c->sentsize[c->sent % MOSTAHEAD] = differs ? c->out.n - at : 0;
 	onway(c, &c->sentwith[c->sent % MOSTAHEAD]);

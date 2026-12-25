@@ -66,10 +66,16 @@ enum {
 #define STRINGTIME 500          /* for the rest of an answer that came late */
 #define LEAVETIME 2000          /* for the terminal to take the last bytes */
 /* on a line to another machine */
-#define QUIET 5000              /* nothing was heard for so long: ask whether anybody is there */
+#define QUIET 5000              /* nothing was heard for so long: ask whether anybody is there, */
+#define QUIETEST 60000          /* ... and less and less often while nobody types and nothing comes */
 #define SILENT 2000             /* an answer is due for so long, or for 6 times the way there and back: the line is dead */
 #define ANSWER 10000            /* ... for so long in any case */
 #define MEASURE 10000           /* how old the time there and back may be, when something is typed */
+#define SETTLE 1000             /* for the terminal to say how far it is, when its window has another size */
+#define STUCK 10000             /* ... at any other time: it never will */
+#define DOUBTED 100             /* ... and for as long it is not certain what the frame did there that came before it */
+#define EDGY 150                /* terminals may tell so much later that their window has another size */
+#define SIZED 300               /* for the word that the window has another size, when the cursor is elsewhere already */
 #define TELL 700                /* a break that is over sooner is not worth a word */
 #define TELLDUE 3000            /* nor is an answer that comes sooner */
 #define NOISE (64 << 10)        /* what a command may say before the session does */
@@ -96,7 +102,10 @@ static struct {
 	int ready;               /* WELCOME came */
 	Buf in, out;
 	size_t off;
-	int first;               /* the next frame is the first one in this connection */
+	int first;               /* the next frame is the first one in this connection, */
+	int resumed;             /* ... and brings only what the terminal's scrollback has not got */
+	int cols, rows;          /* the window as HELLO said it */
+	unsigned char resizes;   /* so many times it said that that has another size */
 	uint32_t ack;            /* a frame to be acknowledged when the terminal has taken it */
 	int tries;
 	double again;            /* when to try once more; 0: it is there */
@@ -111,6 +120,7 @@ static struct {
 	double pinged;           /* when the PING was sent that waits for its answer; 0: none does */
 	double measured, rtt;    /* the way there and back, and when that was found out */
 	int hasty;               /* how often it was taken for dead since the last answer to a PING */
+	int idle;                /* PINGs since anything else happened */
 	double lost;             /* since when there is none; 0: there is one */
 	char why[160];           /* the last that the command said */
 } con = { .fd = -1, .err = -1 };
@@ -119,10 +129,49 @@ static char cid[33];
 static Buf unsure;               /* INPUT and PASTE messages not known to have arrived */
 static uint32_t serial;
 static int writing = 1;          /* the session takes what is typed */
-static struct {
+typedef struct {
 	int known;
 	uint32_t epoch, top;     /* the terminal's scrollback has the rows before this one (or says that they are missing) */
-} have;
+	uint32_t frame;          /* ... as this one said */
+	Up up;                   /* ... and what of the screen went there then: when the window gets another size, */
+	int back;                /* terminals move rows there or take some back, each in its way */
+	int again;               /* rows that came back and were written over: only the keeper has them */
+} Have;
+static Have have;
+static Have later;               /* ... if that frame came to a window as it should be. When that is not certain: */
+static double doubt;             /* since when; UNPAINTED: all is known, but nothing was painted since */
+#define UNPAINTED (-1)
+/* Questions where the cursor is that the terminal has not answered yet, most of them at the end of a frame. Only with
+ * the answer a frame is acknowledged: between here and the terminal there can be a slow line too. */
+typedef struct {
+	uint32_t frame;          /* 0: none, or of a connection that is over */
+	int row;                 /* where the cursor was left, from 1; 0: that is the question */
+	int climbed, edges;      /* so many rows the frame went up; it went to the window's edges, */
+	int cols, rows;          /* ... which were these */
+	Have have;               /* what the scrollback has with it; not known: as before */
+	double at;
+} Asked;
+static Asked asked[16];
+static int nasked;
+static struct { int cols, rows; } says; /* how large the window was with such a frame */
+/* A terminal that does not say that: what was certain lately. Some tell the size of their window later than they change
+ * it, and what a frame that went to its edges did in the meantime nobody can say. */
+static struct {
+	Have had;                /* before it */
+	double at;
+} edgy[16];
+static unsigned nedgy;
+static int broken;               /* doubt is about such a frame: rows that came back may have been written over */
+static int answers;              /* it answers CSI 6 n, 2: also CSI ? 6 n, which cannot be taken for a key */
+static int counted;              /* the keeper was told what the scrollback has, and the next frame that it knows with goes on from there */
+static int same = -1;            /* what an event said about the next frame, see News */
+static int strays;               /* rows that came back, and that the session has no more */
+static int ours;                 /* what it shows was painted since the window got another size */
+static int turned;               /* the window got another size while the main screen was out of sight */
+static double odd;               /* since when the cursor is where nobody put it */
+static int told;                 /* the keeper knows of a new size already for which the signal is still to come */
+static int cursorat;             /* where it is since the window got another size; 0: not known */
+static int focus = 1;            /* somebody has just started this */
 static char session[128];        /* its name or id */
 
 /* the terminal */
@@ -142,8 +191,11 @@ static struct {
 	double at;
 	int row, col;            /* the cursor */
 	int graphics, cells;     /* it knows pictures, and those of Unicode cells */
+	int wraps;               /* it wraps lines anew when it gets another width; -1: it did not say who it is */
+	int stuck;               /* it answered once, and then not any more */
+	int simple;              /* it is better not asked much */
 	int32_t colour[3];       /* 10, 11, 12; -1: not known */
-} probe = { .colour = { -1, -1, -1 } };
+} probe = { .wraps = -1, .colour = { -1, -1, -1 } };
 
 static double
 now(void)
@@ -232,6 +284,32 @@ well(void)
 #define ON "\033[>0u\033[22;2t\033[?1004h\033[?2004h"
 #define OFF "\033[?2004l\033[?1004l\033[23;2t\033[<1u"
 
+/* What the terminal still has to answer is not for the shell. */
+static void
+lastanswers(int n)
+{
+	struct pollfd p = { tty, POLLIN, 0 };
+	double end = now() + SETTLE;
+	unsigned char c;
+	size_t i = 0;
+	int state = 0;
+
+	while (n > 0) {
+		if (i < keys.n)
+			c = keys.p[i++]; /* (the beginning of one) */
+		else if (now() >= end || poll(&p, 1, end - now() + 1) <= 0 || read(tty, &c, 1) != 1)
+			break;
+		if (c == '\033')
+			state = 1;
+		else if (state == 1 && c == '[')
+			state = 2;
+		else if (state == 2 && ((c >= '0' && c <= '9') || c == ';'))
+			;
+		else
+			n -= state == 2 && c == 'R', state = 0;
+	}
+}
+
 /* The end, in order. */
 static void
 leave(const char *what, const char *more, int code)
@@ -245,6 +323,8 @@ leave(const char *what, const char *more, int code)
 	if (begun) {
 		view_leave(&ttyout);
 		buf_printf(&ttyout, OFF);
+		flushtty(LEAVETIME);
+		lastanswers(nasked);
 	}
 	if (what) {
 		buf_printf(&ttyout, "[");
@@ -310,6 +390,7 @@ tellinput(int kind, const unsigned char *p, size_t n)
 	add(&con.out, unsure.p + at, unsure.n - at);
 	if (!far())
 		return;
+	con.idle = 0;
 	if (!con.due)
 		con.due = now();
 	if (!con.pinged && now() - con.measured > MEASURE)
@@ -367,6 +448,10 @@ sendpaste(void)
 	cut(&paste, n);
 }
 
+static void settle(void);
+static void tellsize(void);
+static void painthere(void);
+
 static void
 say_hello(void)
 {
@@ -374,16 +459,28 @@ say_hello(void)
 	char host[64] = "", name[160];
 	Buf b = { 0 };
 	const char *comma = "";
+	double t = now();
 	int i;
 
+	settle();
+	con.began += now() - t; /* (a terminal that does not answer takes its time. That is not the line's) */
 	gethostname(host, sizeof(host) - 1);
 	snprintf(name, sizeof(name), "%s", opt.name ? opt.name : host);
+	con.cols = cols;
+	con.rows = rows;
 	buf_printf(&b, "{\"v\":1,\"cid\":\"%s\",\"cols\":%d,\"rows\":%d,\"cw\":%d,\"ch\":%d,\"write\":%s,\"push\":%d,"
 	           "\"pictures\":%s,\"name\":", cid, cols, rows, cw, ch, opt.view ? "false" : "true", opt.push,
 	           opt.pictures ? "true" : "false");
 	json_text(&b, name, strlen(name));
+	con.resizes = 0;
+	/* (one that is here again does not take the session's size from another one with it) */
+	buf_printf(&b, ",\"focus\":%s", focus ? "true" : "false");
+	/* the terminal's scrollback stays, whoever gives the session another size */
+	buf_printf(&b, ",\"keeps\":true");
 	if (have.known)
-		buf_printf(&b, ",\"epoch\":%u,\"top\":%u", have.epoch, have.top);
+		buf_printf(&b, ",\"epoch\":%u,\"top\":%u,\"frame\":%u,\"up\":%d,"
+		           "\"cells\":%u,\"back\":%d,\"again\":%d", have.epoch, have.top, have.frame, have.up.lines,
+		           have.up.cells, have.back, have.again);
 	buf_printf(&b, ",\"theme\":{");
 	for (i = 0; i < 3; i++) {
 		if (probe.colour[i] < 0)
@@ -416,6 +513,8 @@ sendout(void)
 
 typedef struct {
 	int write, bell, status, signal;
+	int resumed;             /* the first frame goes on where the terminal's scrollback ends */
+	int same;                /* of the rows of the next frame no more than so many at the top are what they were */
 	double got;
 	char name[128], id[64], error[256], title[512];
 	int titled;
@@ -431,8 +530,12 @@ newsmember(void *arg, const char *name, int kind, const char *text, double num)
 		n->write = num;
 	} else if (kind == 'n' && !strcmp(name, "got")) {
 		n->got = num;
+	} else if (kind == 'b' && !strcmp(name, "resumed")) {
+		n->resumed = num != 0;
 	} else if (kind == 'n' && !strcmp(name, "bell")) {
 		n->bell = num > 0;
+	} else if (kind == 'n' && !strcmp(name, "same") && num >= 0 && num <= INT16_MAX) {
+		n->same = num;
 	} else if (kind == 'n' && !strcmp(name, "status") && num >= 0 && num < 256) {
 		n->status = num;
 	} else if (kind == 'n' && !strcmp(name, "signal") && num >= 0 && num < 128) {
@@ -456,26 +559,28 @@ static void
 welcome(const News *n)
 {
 	const char *here = getenv("UT_SESSION");
-	unsigned char one = 1;
 
 	if (here && n->id[0] && !strcmp(here, n->id))
 		leave("this is the session itself", NULL, LOST);
 	con.ready = con.first = 1;
+	con.resumed = n->resumed;
+	have.frame = 0; /* (this connection has its own numbers) */
 	con.tries = 0;
 	con.took = now() - con.began;
 	con.lost = 0;
 	con.why[0] = '\0';
 	view_asknew();
 	writing = n->write;
+	counted = writing || !con.resumed;
+	if (writing && (con.cols != cols || con.rows != rows))
+		tellsize();
 	snprintf(session, sizeof(session), "%s", n->name[0] ? n->name : n->id);
 	if (n->got > 0 && n->got <= serial)
 		arrived(n->got);
-	if (writing) {
-		tell(M_FOCUS, &one, 1);
+	if (writing)
 		add(&con.out, unsure.p, unsure.n);
-	} else {
+	else
 		unsure.n = 0;
-	}
 }
 
 static void
@@ -499,31 +604,105 @@ clipboard(const char *text)
 	buf_printf(&ttyout, "\033\\");
 }
 
+/* The terminal's scrollback has what this frame brought. */
+static void
+has(Have h, int edges)
+{
+	if (edges && !doubt) {
+		edgy[nedgy % LEN(edgy)].had = have;
+		edgy[nedgy++ % LEN(edgy)].at = now();
+	}
+	if (doubt)
+		later = h;
+	else
+		have = h;
+}
+
+/* The terminal gets a frame: it is acknowledged when that has it. */
+static void
+written(uint32_t number, Have h)
+{
+	int row = view_asked();
+	Asked *l;
+
+	if (row && nasked < LEN(asked)) {
+		view_left->asked = ++nasked;
+		asked[nasked-1] = (Asked){ number, row, view_climbed(), view_edges(), cols, rows, h, now() };
+	} else if (nasked) {
+		/* (it changed nothing: it is there with the one before) */
+		l = &asked[nasked-1];
+		l->frame = number;
+		if (h.known)
+			l->have = h;
+	} else {
+		con.ack = number;
+		if (h.known)
+			has(h, 0);
+	}
+}
+
 /* A frame: -1 when it is none. */
 static int
 frame(const unsigned char *p, size_t n)
 {
-	int w, h, reset, push;
+	Frame f = { 0 };
+	int w, h, knows, main, rowsback, lift;
+	struct winsize s = { 0 };
 
 	if (n < FRAMEHEAD)
 		return -1;
+	/* (the signal may still come) */
+	if (!ioctl(tty, TIOCGWINSZ, &s) && s.ws_col && s.ws_row && (s.ws_col != cols || s.ws_row != rows)) {
+		tellsize();
+		told = 1;
+	}
 	w = get16(p + 24);
 	h = get16(p + 26);
-	reset = !get32(p + 4);
+	rowsback = (int16_t)get16(p + 30);
 	if (!w || !h || w > 4096 || h > 4096 || w * h > 1 << 20)
 		return -1;
-	/* the history comes with every frame made from nothing. Once is enough,
-	 * but after a lost connection it is what the terminal has not got */
-	push = !reset || !have.known || (con.first && have.epoch == get32(p + 16));
-	if (view_frame(p + FRAMEHEAD, n - FRAMEHEAD, reset, w, h, opt.push && push, &ttyout))
-		return -1;
-	con.first = 0;
-	if (!(p[28] & FRAME_ALT)) { /* (nothing goes into it meanwhile) */
-		have.known = 1;
-		have.epoch = get32(p + 16);
-		have.top = get32(p + 20);
+	main = !(p[28] & FRAME_ALT);
+	/* What the terminal did with the main screen while that was out of sight it says only when that is back. */
+	if (main && turned && p[29] == con.resizes) {
+		view_back(&ttyout);
+		turned = 0;
+		tellsize();
 	}
-	con.ack = get32(p);
+	/* One that was on its way when the window got another size is not shown: the next one comes with it, and brings
+	 * the same for the scrollback, as the keeper knows then what the terminal did with its rows. */
+	knows = p[29] == con.resizes;
+	/* rows that came back from the scrollback, and are not on the session's screen: also those from before it, and those
+	 * that the program has cleared since, if none of the others are in the way */
+	if (knows && main) {
+		lift = MAX(rowsback, 0);
+		lift += lift == have.back ? strays : 0;
+		strays = 0;
+		if (lift && !ours) {
+			view_back(&ttyout);
+			view_lift(lift, &ttyout);
+		}
+	}
+	if (knows && doubt < 0)
+		doubt = broken = 0;
+	f.cols = w;
+	f.rows = h;
+	f.reset = !get32(p + 4);
+	f.cut = p[28] & FRAME_CUT;
+	f.show = knows;
+	/* What a frame has for the scrollback is new: the keeper knows what is there already. If it does not, as this is
+	 * another one (or there were too many others meanwhile), all comes once more: then rather nothing than twice. */
+	f.push = opt.push && (!con.first || !have.known || con.resumed);
+	f.told = counted;
+	f.early = rowsback < 0 ? -rowsback : 0;
+	f.same = same;
+	same = -1;
+	if (view_frame(p + FRAMEHEAD, n - FRAMEHEAD, &f, &ttyout))
+		return -1;
+	con.first &= !knows;
+	counted &= !knows;
+	ours &= !knows;
+	written(get32(p), !knows || !main ? (Have){ 0 } :
+	        (Have){ .known = 1, .epoch = get32(p + 16), .top = get32(p + 20), .frame = get32(p), .up = view_has() });
 	arrived(get32(p + 8));
 	return 0;
 }
@@ -541,7 +720,7 @@ want(uint32_t number)
 static int
 message(int kind, const unsigned char *p, size_t n)
 {
-	News news = { .status = -1 };
+	News news = { .status = -1, .same = -1 };
 	char why[64] = "ended";
 	int r = 0;
 
@@ -553,6 +732,8 @@ message(int kind, const unsigned char *p, size_t n)
 		con.measured = now();
 		con.rtt = con.rtt ? con.rtt * 0.8 + (con.measured - con.pinged) * 0.2 : con.measured - con.pinged;
 		con.pinged = con.due = con.hasty = 0;
+	} else {
+		con.idle = 0;
 	}
 	if (kind == K_PONG || kind == K_ROWS || kind == K_FOUND)
 		return 0;
@@ -561,6 +742,7 @@ message(int kind, const unsigned char *p, size_t n)
 	} else if (kind == K_WELCOME) {
 		welcome(&news);
 	} else if (kind == K_EVENT) {
+		same = news.same;
 		if (news.titled) {
 			buf_printf(&ttyout, "\033]2;");
 			saysafe(news.title);
@@ -645,6 +827,17 @@ complaint(void)
 	con.err = -1;
 }
 
+/* The connection is over: nobody waits for an acknowledgement. (What the terminal has, it has.) */
+static void
+forgetframes(void)
+{
+	int i;
+
+	con.ready = con.ack = 0;
+	for (i = 0; i < nasked; i++)
+		asked[i].frame = 0;
+}
+
 static void
 disconnect(void)
 {
@@ -670,7 +863,7 @@ disconnect(void)
 	if (con.pid > 0)
 		kill(con.alone ? -con.pid : con.pid, SIGTERM);
 	con.pid = 0;
-	con.ready = con.ack = 0;
+	forgetframes();
 	con.in.n = con.out.n = con.off = 0;
 	con.due = con.pinged = 0;
 	if (!con.lost)
@@ -704,7 +897,7 @@ connected(int fd)
 	if (con.fd >= 0)
 		close(con.fd);
 	con.fd = fd;
-	con.ready = con.ack = 0;
+	forgetframes();
 	con.in.n = con.out.n = con.off = 0;
 	con.due = con.pinged = 0;
 	con.again = 0;
@@ -838,7 +1031,7 @@ watchline(double t)
 	} else {
 		silent = MIN(MAX(SILENT, 6 * con.rtt) * (1 << MIN(con.hasty, 4)), ANSWER);
 		if (!con.due)
-			until = con.heard + QUIET;
+			until = con.heard + MIN(QUIET << MIN(con.idle, 4), QUIETEST);
 		else if (!con.pinged)
 			until = con.due + silent / 4; /* the program may not answer. The keeper always does */
 		else
@@ -847,6 +1040,7 @@ watchline(double t)
 	if (t < until)
 		return until - t;
 	if (con.ready && !con.pinged) {
+		con.idle++;
 		ping();
 	} else {
 		con.hasty += con.ready;
@@ -867,10 +1061,14 @@ notice(double t)
 	if (!far() || !begun)
 		return -1;
 	if (since && t >= since) {
-		snprintf(text, sizeof(text), "[ no answer for %d s%s%s%s%s   ctrl-\\ d leaves, the session goes on ]", s,
-		         con.lost ? ", trying again" : "", con.why[0] ? " (" : "", con.why, con.why[0] ? ")" : "");
+		/* (a program that makes the connections has its own way to leave) */
+		snprintf(text, sizeof(text), "[ no answer for %d s%s%s%s%s%s ]", s, con.lost ? ", trying again" : "",
+		         con.why[0] ? " (" : "", con.why, con.why[0] ? ")" : "",
+		         opt.via ? "   ctrl-\\ d leaves, the session goes on" : "");
 	}
 	if (strcmp(text, had)) {
+		if (view_unknown())
+			painthere();
 		view_note(text[0] ? text : NULL, &ttyout);
 		strcpy(had, text);
 	}
@@ -1062,6 +1260,41 @@ colour(const char *s, const char *e)
 	return out;
 }
 
+/* The terminal has got as far as the first of those questions, and its cursor is in this row. */
+static void
+gotsofar(int row)
+{
+	Asked a = asked[0];
+	struct winsize w = { 0 };
+
+	view_left->asked = --nasked;
+	memmove(asked, asked + 1, nasked * sizeof(*asked));
+	/* The window had another size when that frame came, and it went up further than there are rows now: it wrote to
+	 * wrong ones, and they may be in the scrollback. Then rather twice than not at all. */
+	ioctl(tty, TIOCGWINSZ, &w);
+	if (a.row && row && !doubt && (row < a.row ? a.climbed >= row : row > a.row && a.climbed && view_folds(w.ws_col))) {
+		doubt = now();
+		later.known = 0;
+	}
+	if (a.edges && says.rows && (says.cols != a.cols || says.rows != a.rows) && !doubt) {
+		doubt = now();
+		broken = 1;
+		later.known = 0;
+	}
+	if (a.have.known)
+		has(a.have, a.edges && !says.rows);
+	if (a.edges)
+		says.rows = 0;
+	if (a.frame)
+		con.ack = a.frame;
+	if (!a.row)
+		cursorat = row;
+	if (!a.row || !row || row == a.row)
+		odd = 0;
+	else if (!odd)
+		odd = now();
+}
+
 /* What the terminal itself said: 1 if p is that. It never goes on to the program. */
 static int
 answer(const unsigned char *p, size_t n)
@@ -1091,6 +1324,8 @@ answer(const unsigned char *p, size_t n)
 			probe.cells = 1;
 			view_joins = i < 2;
 		}
+		if (!memcmp(p + 2, ">|", 2))
+			probe.wraps = n < 10 || memcmp(p + 4, "XTerm(", 6) != 0;
 		return 1;
 	}
 	if (p[1] != '[')
@@ -1102,22 +1337,40 @@ answer(const unsigned char *p, size_t n)
 			return 0;
 		probe.done |= p[2] == '?';
 		return 1;
-	case 'R': /* also F3 with Shift and such: CSI 1 ; 2 R. The one answer may come late */
-		if (probe.row || (!probe.asking && v[0][0] == 1 && v[1][0] > 1))
+	case 'R':
+		i = p[2] == '?';
+		numbers(p + 2 + i, p + n - 1, v);
+		/* also F3 with Shift and such: CSI 1 ; 2 R */
+		if (!i && v[0][0] == 1 && v[1][0] > 1 && v[1][0] <= 16 && !probe.asking &&
+		    (answers > 1 || !nasked || asked[0].row > 1))
 			return 0;
-		probe.row = v[0][0];
-		probe.col = v[1][0];
+		if (!answers && !probe.stuck) {
+			/* the first one; it may come late */
+			probe.row = v[0][0];
+			probe.col = v[1][0];
+			view_ask(answers = 1 + i);
+		} else if (i && answers == 1) {
+			view_ask(answers = 2);
+		} else if (nasked) {
+			gotsofar(v[0][0]);
+		}
 		return 1;
 	case 't':
 		if (v[0][0] == 6 && v[1][0] > 0 && v[2][0] > 0 && v[1][0] < 256 && v[2][0] < 256) {
 			ch = v[1][0];
 			cw = v[2][0];
+		} else if (v[0][0] == 8) {
+			says.rows = v[1][0];
+			says.cols = v[2][0];
 		}
 		return 1;
 	case 'u':
 		return p[2] == '?';
-	case 'n':
 	case 'y':
+		if (v[0][0] == 1049)
+			view_restores(v[1][0] == 1 || v[1][0] == 2);
+		return 1;
+	case 'n':
 		return 1;
 	}
 	return 0;
@@ -1157,7 +1410,7 @@ understand(int late)
 			sendtyped();
 			pasting = 1;
 		} else if (len == 3 && p[1] == '[' && (p[2] == 'I' || p[2] == 'O')) {
-			one = p[2] == 'I';
+			one = focus = p[2] == 'I';
 			if (writing && con.ready)
 				tell(M_FOCUS, &one, 1);
 		} else if (len > 5 && p[1] == '[' && ((p[2] == '<' && (p[len-1] | 32) == 'm') || p[2] == 'M')) {
@@ -1186,6 +1439,21 @@ readkeys(void)
 	return 1;
 }
 
+/* Waits until the terminal has got all that was written, so that what it has is known. */
+static void
+settle(void)
+{
+	struct pollfd p = { tty, POLLIN, 0 };
+	double end = now() + SETTLE;
+
+	flushtty(SETTLE);
+	while (nasked && now() < end) {
+		if (poll(&p, 1, end - now() + 1) > 0 && !readkeys())
+			break;
+		understand(0);
+	}
+}
+
 /* ---- the beginning ---- */
 
 static void
@@ -1207,11 +1475,11 @@ static void
 ask(void)
 {
 	const char *term = getenv("TERM");
-	int simple = !term || !strcmp(term, "linux") || !strcmp(term, "dumb") || !strncmp(term, "vt", 2);
+	int simple = probe.simple = !term || !strcmp(term, "linux") || !strcmp(term, "dumb") || !strncmp(term, "vt", 2);
 	struct pollfd p = { tty, POLLIN, 0 };
 	double end = now() + PROBETIME;
 
-	buf_printf(&ttyout, "\033[6n");
+	buf_printf(&ttyout, "\033[6n\033[?6n");
 	/* twice about pictures: kitty repeats what it knows if asked for that (e=T), others take the question for an error then */
 	if (!simple)
 		buf_printf(&ttyout, "\033]10;?\033\\\033]11;?\033\\\033]12;?\033\\\033[>q\033[16t"
@@ -1242,27 +1510,173 @@ takescreen(void)
 	buf_printf(&ttyout, "\033[0m\033[r\033[?6l\033[4l\033[?7h\033(B\017\033[%d;1H", rows);
 	for (; n > 0; n--)
 		add(&ttyout, "\n", 1);
-	buf_printf(&ttyout, "\033[H\033[J" ON);
+	/* (a terminal that does not know this question may write a letter) */
+	buf_printf(&ttyout, "\033[H%s\033[H\033[J" ON, probe.simple ? "" : "\033[?1049$p");
 	begun = 1;
+}
+
+static void
+acknowledge(void)
+{
+	unsigned char b[4];
+
+	if (!con.ack || ttyoff < ttyout.n || !con.ready)
+		return;
+	put32(b, con.ack);
+	tell(M_ACK, b, 4);
+	con.ack = 0;
+}
+
+/* The window did not get another size, but the cursor is not where it was put: somebody else wrote something there. All is
+ * painted once more, but not again and again, if that does not help. */
+static double
+heal(double t)
+{
+	static double healed, rest = 1000;
+	double until = MAX(odd + SIZED, healed + rest);
+	int hadcols = cols, hadrows = rows;
+
+	if (doubt > 0 && t < doubt + DOUBTED)
+		return doubt + DOUBTED - t;
+	if (doubt > 0) {
+		/* (the window has the size it had) */
+		doubt = broken = 0;
+		if (later.known)
+			have = later;
+	}
+	if (!odd || !begun)
+		return -1;
+	if (t < until)
+		return until - t;
+	odd = 0;
+	getsize();
+	if (cols != hadcols || rows != hadrows) {
+		cols = hadcols;
+		rows = hadrows;
+		return -1;
+	}
+	rest = healed && t - healed < 4 * rest ? MIN(2 * rest, 600000) : 1000;
+	healed = t;
+	view_repaint(0, &ttyout);
+	return -1;
+}
+
+/* When no answer comes, this is a terminal that cannot be asked. */
+static double
+overdue(double t)
+{
+	if (!nasked)
+		return -1;
+	if (t < asked[0].at + STUCK)
+		return asked[0].at + STUCK - t;
+	while (nasked)
+		gotsofar(0);
+	probe.stuck = 1;
+	view_ask(answers = 0);
+	return -1;
+}
+
+/* Nobody else paints it now. Rows that came back go up again, and what went up is not shown any more. */
+static void
+painthere(void)
+{
+	int lift;
+
+	if (!view_left->alt) {
+		view_skip(have.up);
+		lift = view_unskip(have.back);
+		view_lift(lift + (lift == have.back ? strays : 0), &ttyout);
+	}
+	view_repaint(0, &ttyout);
+	if (!view_left->alt)
+		have.up = view_has();
+	have.back = strays = doubt = broken = 0;
+	ours |= !view_left->alt;
+}
+
+/* The window has another size. What the terminal had before that the keeper has to know first, and what the terminal
+ * did with it then. */
+static void
+tellsize(void)
+{
+	unsigned char b[22];
+	int hadcols, hadrows, wascols = cols, wasrows = rows, tries = 0;
+	unsigned i;
+	Up none;
+
+	cursorat = 0;
+
+	do {
+		getsize();
+		hadcols = cols;
+		hadrows = rows;
+		if (answers && begun && !view_left->alt && nasked < LEN(asked)) {
+			buf_printf(&ttyout, answers > 1 ? "\033[?6n" : "\033[6n");
+			view_left->asked = ++nasked;
+			asked[nasked-1] = (Asked){ .at = now() };
+		}
+		settle();
+		getsize();
+	} while ((cols != hadcols || rows != hadrows) && ++tries < 4);
+	acknowledge();
+	if (begun && (cols != wascols || rows != wasrows)) {
+		turned |= view_left->alt;
+		view_size(cols, rows);
+		for (i = MAX((int)nedgy - LEN(edgy), 0); i < nedgy && edgy[i % LEN(edgy)].at < now() - EDGY; i++)
+			;
+		if (i < nedgy) {
+			have = edgy[i % LEN(edgy)].had;
+			doubt = broken = 1;
+		}
+		nedgy = 0;
+	}
+	if (cursorat && view_unknown() && !view_left->alt) {
+		have.back = view_moved(cursorat, probe.wraps, doubt ? &none : &have.up);
+		if (doubt) {
+			/* (or it had other sizes in between, and the session has not heard of the rows that came back then. Some
+			 * terminals also take rows back when the window gets smaller and the cursor is far up in it) */
+			have.again = MAX(have.again, broken ? rows - 1 : have.back);
+			have.back = !broken && cols > wascols ? cursorat - 1 : 0;
+		} else {
+			strays = MIN(view_strays(cols), have.back);
+			have.back -= strays;
+		}
+	}
+	doubt = doubt ? UNPAINTED : 0;
+	ours = 0; /* (this says what came back since) */
+	if (begun && view_unknown() && (!con.ready || !writing))
+		painthere();
+	if (!con.ready)
+		return;
+	put16(b, cols);
+	put16(b + 2, rows);
+	put16(b + 4, cw);
+	put16(b + 6, ch);
+	put32(b + 8, have.frame);
+	put16(b + 12, have.up.lines);
+	put16(b + 14, have.back);
+	put32(b + 16, have.up.cells);
+	put16(b + 20, have.again);
+	tell(M_RESIZE, b, 22);
+	con.resizes += writing;
+	counted |= writing;
 }
 
 static void
 resized(void)
 {
-	unsigned char b[8];
 	int hadcols = cols, hadrows = rows;
 
 	getsize();
-	put16(b, cols);
-	put16(b + 2, rows);
-	put16(b + 4, cw);
-	put16(b + 6, ch);
-	if (con.ready)
-		tell(M_RESIZE, b, 8);
-	if (begun && (cols != hadcols || rows != hadrows)) {
-		view_size(cols, rows);
-		view_repaint(0, &ttyout);
+	if (told && cols == hadcols && rows == hadrows) {
+		told = 0;
+		return;
 	}
+	cols = hadcols;
+	rows = hadrows;
+	told = 0;
+	tellsize();
+	odd = 0;
 }
 
 /* ---- the worker ---- */
@@ -1338,7 +1752,6 @@ static void
 work(int signals)
 {
 	struct pollfd p[5];
-	unsigned char b[4];
 	double t, wait;
 
 	raw();
@@ -1364,11 +1777,9 @@ work(int signals)
 		t = now();
 		wait = notice(t);
 		flushtty(0);
-		if (con.ack && ttyoff == ttyout.n && con.ready) {
-			put32(b, con.ack);
-			tell(M_ACK, b, 4);
-			con.ack = 0;
-		}
+		sooner(&wait, overdue(t));
+		sooner(&wait, heal(t));
+		acknowledge();
 		sooner(&wait, watchline(t));
 		sendout();
 		sooner(&wait, keywait(t));
@@ -1417,6 +1828,7 @@ putright(void)
 		buf_printf(&ttyout, "\033]104\033\\\033]110\033\\\033]111\033\\\033]112\033\\");
 	buf_printf(&ttyout, "\033[%d;1H\r\n[ut-attach stopped; the session goes on]\r\n", rows);
 	flushtty(LEAVETIME);
+	lastanswers(view_left->asked);
 }
 
 static int

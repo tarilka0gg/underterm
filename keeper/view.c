@@ -23,6 +23,7 @@ enum {
 #define PICTUREBYTES (128u << 20) /* and their data */
 #define NOWHERE (-1)
 #define JOINER "\342\200\215" /* U+200D */
+#define ANYWHERE (1 << 20)
 
 uint16_t diacritic_to_num(uint32_t code); /* ../rowcolumn_diacritics_helpers.c */
 
@@ -44,6 +45,7 @@ typedef struct {
 	int wraps;               /* the line goes on in the next row; 2: its last cell stayed empty, as a
 	                          * wide character did not fit */
 	int unsure;              /* it may have cells that not all terminals show alike */
+	int goes;                /* so many cells the session's row has, when it does so there; 0: the line ends */
 } Row;
 
 typedef struct {
@@ -72,19 +74,49 @@ static Grid grid;
 static State state;
 static int cx, cy, waits;        /* the cursor; waits: behind the last column */
 static int top, bottom;          /* the scroll region */
-static int pushes;               /* rows that scroll off go into the terminal's scrollback */
+static int paints;               /* the terminal is to show it */
+static int pushes;               /* rows that scroll off go into its scrollback */
+static int low, high;            /* the rows that may be others since the last one did, */
+static int apart;                /* ... or all of them */
+static int stale;                /* what is on the screen is older: a frame came that was not to be shown */
 static Cell pen;
+
+/* What the terminal's scrollback has of the session's screen: the rows above the window, as from any program in one of that
+ * size. When they leave the session's screen they do not go there again. Rows that are others by then do, as they are when
+ * the next row leaves the window. */
+static int skip;                 /* so many rows, */
+static struct { uint64_t looks; int cells; } *gone; /* ... what they were, */
+static int other = ANYWHERE;     /* ... and the first one that may be another one now */
+static Up rest;                  /* and so much after them, in rows that are not here yet, or are not known to be the ones */
+static Up base;                  /* all that is still the same, for the keeper; */
+static Up first;                 /* what is above the window */
+static int ahead;                /* so many rows of the next screen are there too, before those, */
+static int most = ANYWHERE;      /* ... and with the rest no more than so many */
+static int anew;                 /* a frame has come: its rows count from its own top on */
+static int cut;                  /* ... and the next one goes on with it, not all is here */
 
 /* the terminal */
 static Grid shown;
+static Grid hidden;              /* its other screen, when that was left */
 static State told;
+static int newcols, newrows;     /* its window */
 static int ox, oy;               /* the session's cell in its first corner */
 static int atx, aty;             /* its cursor; NOWHERE: not known */
 static int endx, endy;           /* ... where the last frame left it */
+static int fresh;                /* what is on it now is not known: it is made empty first (shown is what was there) */
+static int nowy = NOWHERE;       /* ... and its cursor is in this row */
+static int lost;                 /* what is on the hidden one will not be known */
+static int restores;             /* it shows its main screen again as it was, when it leaves the other one */
+static int whole;                /* it had the session's rows from its top on, and nothing was cut off at the right */
+/* how the last frame went about in it: rows that flow in below are right in a window of any size */
+static int flowed, deepest;      /* so many flowed through; the lowest row it was in, counted from the first one before that */
+static int climbs;               /* so many rows it went up from there; ANYWHERE: or down to rows that were there */
+static int edges;                /* it went to the window's edges and back to a place that it remembered */
 static Cell ink;                 /* how what is written now looks */
 static int inked;                /* ... that is known */
 static Buf *out;
 static size_t began, body;       /* where in it this frame begins, and what it writes besides */
+static int asks, asked;          /* a frame ends with a question; the last one did */
 
 static void need(uint32_t number);
 static int pictures;
@@ -92,6 +124,8 @@ static int pictures;
 /* what lies over the picture, and is not the session's */
 static Cell *note;               /* a line that says something about the connection, a cell for each column */
 static int notey = NOWHERE;      /* the terminal's row it is in */
+static int hid = NOWHERE;        /* ... was in when the window got another size: what it hid went nowhere */
+static int joins;                /* it became too long for a row then, and the window begins with its end */
 
 /* ---- texts: what does not fit in a number ---- */
 
@@ -133,6 +167,7 @@ sweep(void)
 		texts[i].used = 0;
 	useall(&grid);
 	useall(&shown);
+	useall(&hidden);
 	texts[pen.link].used = texts[ink.link].used = 1;
 	for (i = 1; i < ntexts; i++) {
 		if (texts[i].used || !texts[i].s)
@@ -221,6 +256,21 @@ cleargrid(Grid *g)
 	}
 }
 
+/* (when the frame that brought another grid is refused, the cursor is where the one before it left it) */
+static void
+endin(void)
+{
+	endx = MIN(endx, shown.cols);
+	endy = MIN(endy, shown.rows - 1);
+}
+
+static void
+sizeshown(int cols, int rows)
+{
+	setsize(&shown, cols, rows);
+	endin();
+}
+
 /* Rows a to b move up n rows (down when n < 0). */
 static void
 scroll(Grid *g, int a, int b, int n)
@@ -283,11 +333,77 @@ say(const char *s)
 	memcpy(buf_more(out, strlen(s)), s, strlen(s));
 }
 
+static int
+same(const Cell *a, const Cell *b)
+{
+	return !memcmp(a, b, sizeof(*a));
+}
+
+/* What a row of the session looks like, in a number. */
+static uint64_t
+looksof(int y, int *cells)
+{
+	const Cell *c = grid.row[y].c;
+	int x, n = grid.cols;
+	uint64_t h = 14695981039346656037u, v[3];
+
+	while (n > 0 && same(&c[n-1], &blank))
+		n--;
+	*cells = n;
+	for (x = 0; x < n; x++) {
+		memcpy(v, &c[x], sizeof(v));
+		/* (a text's place is another one's later) */
+		if (c[x].text >= TEXTS)
+			v[0] = hash(texts[c[x].text - TEXTS].s, texts[c[x].text - TEXTS].len) | (uint64_t)texts[c[x].text - TEXTS].len << 32;
+		if (c[x].link)
+			v[0] += (uint64_t)hash(texts[c[x].link].s, texts[c[x].link].len) << 40;
+		h = (h ^ v[0]) * 1099511628211u;
+		h = (h ^ h >> 32 ^ v[1]) * 1099511628211u;
+		h = (h ^ h >> 32 ^ v[2]) * 1099511628211u;
+	}
+	return h;
+}
+
+/* So many cells of a row in the terminal are not blank. */
+static int
+usedcells(int y)
+{
+	const Cell *c = shown.row[y].c;
+	int n = shown.cols;
+
+	while (n > 0 && same(&c[n-1], &blank))
+		n--;
+	return n;
+}
+
+/* From where the cursor is: what is written here may come to a window that has another height already, and there it is
+ * still at its text. Where nothing is below that, it goes down with line feeds, as any program does it: they move the
+ * screen up when it is full. */
 static void
 moveto(int x, int y)
 {
-	if (atx != x || aty != y)
+	int n;
+
+	if (aty == NOWHERE) {
 		buf_printf(out, "\033[%d;%dH", y + 1, x + 1);
+		climbs = ANYWHERE;
+	} else {
+		for (n = aty + 1; n <= y && !usedcells(n); n++)
+			;
+		deepest = MAX(deepest, aty + flowed);
+		climbs = MAX(climbs, y > aty && n <= y ? ANYWHERE : deepest - y - flowed);
+		if (y < aty)
+			buf_printf(out, y + 1 < aty ? "\033[%dA" : "\033[A", aty - y);
+		else if (n <= y)
+			buf_printf(out, aty + 1 < y ? "\033[%dB" : "\033[B", y - aty);
+		else
+			for (n = aty; n < y; n++)
+				say("\n");
+		if (x != atx && x)
+			buf_printf(out, "\033[%dG", x + 1);
+		else if (x != atx)
+			say("\r");
+	}
 	atx = x;
 	aty = y;
 }
@@ -340,6 +456,34 @@ static void
 plain(void)
 {
 	ink_(&blank);
+}
+
+/* The terminal's window has another size, or somebody else wrote there. */
+static void
+empty(void)
+{
+	if (!fresh)
+		return;
+	plain();
+	/* (from the cursor: rows that come back from the scrollback in this moment are above that) */
+	if (nowy == NOWHERE || told.alt)
+		say("\033[H\033[J");
+	else if (nowy)
+		buf_printf(out, "\033[%dA\r\033[J", nowy);
+	else
+		say("\r\033[J");
+	/* (what comes now does not belong to the line above, which was not the session's) */
+	if (joins && !told.alt)
+		buf_printf(out, "\033[999B\n\033[%dA", newrows - 1);
+	joins = 0;
+	nowy = NOWHERE;
+	hid = NOWHERE;
+	atx = aty = fresh = climbs = deepest = flowed = 0;
+	apart = 1;
+	if (shown.cols != newcols || shown.rows != newrows)
+		sizeshown(newcols, newrows);
+	else
+		cleargrid(&shown);
 }
 
 static void
@@ -418,12 +562,6 @@ wanted(int x, int y)
 	return c;
 }
 
-static int
-same(const Cell *a, const Cell *b)
-{
-	return !memcmp(a, b, sizeof(*a));
-}
-
 /* One of the letters that flags are made of: with the one before it it is one picture in some terminals. */
 static int
 flagletter(const Cell *c)
@@ -467,14 +605,36 @@ wrapshere(int y)
 		(r->c[grid.cols-1].half != RIGHT || agreed(&r->c[grid.cols-2])) ? r->wraps : 0;
 }
 
+/* A few cells that are right already are written again, if that is shorter than to go over them. */
+static int
+between(int x, int y)
+{
+	const Cell *c = shown.row[y].c;
+	int i;
+
+	if (!inked || atx == NOWHERE || atx > x || x - atx > 4)
+		return 0;
+	for (i = atx; i < x; i++) {
+		if (c[i].text >= 0x7f || c[i].looks != ink.looks || c[i].under != ink.under || c[i].fg != ink.fg ||
+		    c[i].bg != ink.bg || c[i].line != ink.line || c[i].link != ink.link || c[i].half != NARROW)
+			return 0;
+	}
+	for (i = atx; i < x; i++)
+		saytext(c[i].text);
+	atx = x;
+	return 1;
+}
+
 /* One cell, where the cursor is already or anywhere. */
 static void
 writecell(int x, int y, const Cell *c, int here)
 {
 	Row *r = &shown.row[y];
 	int next = x + 1 + (c->half == LEFT), lost = next < shown.cols && unsure(r, next);
+	/* (as wide as it may be in a terminal that counts otherwise) */
+	int most = agreed(c) ? 0 : c->text >= TEXTS ? (int)texts[c->text - TEXTS].len : 2;
 
-	if (!here)
+	if (!here && !(aty == y && between(x, y)))
 		moveto(x, y);
 	ink_(c);
 	splitshown(r, x);
@@ -499,9 +659,9 @@ writecell(int x, int y, const Cell *c, int here)
 		lose(r, next);
 	if (next == shown.cols)
 		r->wraps = 0;
-	/* (terminals do not agree how wide some characters are) */
-	atx = c->text < 0x7f && x + 1 < shown.cols ? x + 1 : NOWHERE;
-	aty = atx == NOWHERE ? NOWHERE : y;
+	aty = x + most <= shown.cols ? y : NOWHERE;
+	x += c->half == LEFT ? 2 : 1;
+	atx = !most && x < shown.cols ? x : NOWHERE;
 }
 
 static void
@@ -519,6 +679,13 @@ erase(int x, int y, int32_t bg)
 	shown.row[y].unsure &= x > 0;
 }
 
+/* So many cells a row of the session has, when its line goes on in the next one; 0: the line ends there. */
+static int
+goeson(int y)
+{
+	return y < grid.rows && grid.row[y].wraps ? grid.cols - (grid.row[y].wraps == 2) : 0;
+}
+
 static void
 paintrow(int y)
 {
@@ -532,6 +699,8 @@ paintrow(int y)
 		if (!same(&c, &r->c[x]) && unsure(r, x))
 			lose(r, x - 1);
 	}
+
+	r->goes = goeson(y + oy);
 
 	/* from where on the row is blank, in the colour of its end */
 	c = wanted(last, y);
@@ -627,6 +796,9 @@ tellmodes(void)
 static void
 follow(void)
 {
+	static int x = NOWHERE, y = NOWHERE, now = NOWHERE;
+	Grid g = shown;
+
 	if (told.alt == state.alt)
 		return;
 	plain();
@@ -635,10 +807,23 @@ follow(void)
 		say("\033[=0;1u");
 		told.keyboard[told.alt] = 0;
 	}
-	say(state.alt ? "\033[?1049h\033[H\033[J" : "\033[?1049l\033[H\033[J");
+	say(state.alt ? "\033[?1049h" : "\033[?1049l");
 	told.alt = view_left->alt = state.alt;
-	cleargrid(&shown);
-	atx = aty = NOWHERE;
+	shown = hidden;
+	hidden = g;
+	if (state.alt) {
+		x = atx;
+		y = aty;
+		now = nowy;
+		lost = fresh;
+		fresh = 1;
+	} else {
+		endx = atx = x;
+		endy = aty = y;
+		nowy = now;
+		fresh = !restores || lost || y == NOWHERE;
+	}
+	endin();
 }
 
 /* What is written up to finish() appears in one go, in terminals that know how to do that. In others no cursor runs
@@ -652,7 +837,11 @@ begin(Buf *b)
 	if (told.cursor)
 		say("\033[?25l");
 	body = out->n;
-	atx = aty = NOWHERE;
+	/* (if the terminal can be asked where that is) */
+	atx = asks ? endx : NOWHERE;
+	aty = asks ? endy : NOWHERE;
+	climbs = flowed = edges = 0;
+	deepest = aty;
 }
 
 static void
@@ -665,44 +854,467 @@ finish(void)
 	tellmodes();
 	if (out->n == body && visible == told.cursor && (!visible || (endx == cx - ox && endy == cy - oy))) {
 		out->n = began;
+		asked = 0;
 		return;
 	}
-	if (visible) {
-		moveto(endx = cx - ox, endy = cy - oy);
+	/* (also when nobody sees it: rows that flow in begin there. Out of sight it is at the edge) */
+	endx = MAX(MIN(cx - ox, shown.cols), 0);
+	endy = MAX(MIN(cy - oy, shown.rows - 1), 0);
+	moveto(endx, endy);
+	if (visible)
 		say("\033[?25h");
-	}
+	/* (how large was it when it did that?) */
+	if (asked && edges)
+		say("\033[18t");
+	if (asked)
+		say(asked > 1 ? "\033[?6n" : "\033[6n");
 	told.cursor = visible;
 	say("\033[?2026l");
+}
+
+void
+view_ask(int on)
+{
+	asks = on;
+}
+
+int
+view_asked(void)
+{
+	int was = asked;
+
+	asked = 0;
+	return was ? endy + 1 : 0;
+}
+
+int
+view_climbed(void)
+{
+	return climbs;
+}
+
+int
+view_edges(void)
+{
+	return edges;
+}
+
+int
+view_folds(int cols)
+{
+	int y;
+
+	for (y = 0; y <= endy && cols != shown.cols; y++) {
+		if (shown.row[y].wraps || usedcells(y) > cols)
+			return 1;
+	}
+	return 0;
+}
+
+void
+view_restores(int does)
+{
+	restores = does;
+}
+
+int
+view_unknown(void)
+{
+	return fresh;
+}
+
+/* The rows above the cursor as the terminal has them now, when nothing moved: with lines wrapped anew, or each as long as it
+ * was. up: what the first n of them are for the session. */
+static int
+rowsabove(int wraps, int n, Up *up)
+{
+	const Row *r;
+	int x, y, wide, used, col = 0, above = 0, parts = 0;
+	uint32_t before;
+	Up u = first;
+
+	for (y = 0; y < endy || (y == endy && wraps); y++) {
+		if (y == hid && above < n) {
+			*up = u;
+			parts = n;
+			n = 0;
+		}
+		r = &shown.row[y];
+		before = u.cells;
+		/* (a cursor behind the last cell of a full row may be in it still) */
+		used = !wraps ? 0 : y == endy ? endx : r->wraps ? shown.cols - (r->wraps == 2) : usedcells(y);
+		for (x = 0; x < used; x += wide) {
+			wide = 1 + (r->c[x].half == LEFT);
+			if (col + wide > newcols) {
+				col = 0;
+				if (++above == n)
+					*up = u;
+			}
+			col += wide;
+			u.cells += wide;
+		}
+		if (y == endy)
+			break;
+		if (parts)
+			joins = above >= parts;
+		parts = 0;
+		u.cells = r->goes ? before + r->goes : 0;
+		u.lines += !r->goes;
+		if (!wraps || !r->wraps) {
+			col = 0;
+			if (++above == n)
+				*up = u;
+		}
+	}
+	return above;
+}
+
+static int
+further(Up a, Up b)
+{
+	return a.lines != b.lines ? a.lines > b.lines : a.cells > b.cells;
+}
+
+int
+view_moved(int now, int wraps, Up *up)
+{
+	Up u = base, v = base;
+	int above = rowsabove(wraps != 0, 0, &u), as = rowsabove(0, 0, &u), n;
+
+	/* (when nobody knows, rather too few: they come twice, and not never) */
+	if (wraps < 0 && as < above) {
+		above = as;
+		wraps = 0;
+	}
+	n = above + 1 - now;
+	joins = 0;
+	if (n > 0)
+		rowsabove(wraps != 0, n, &v);
+	/* (rows that are not the next ones, or only pieces, are in the way there) */
+	if (n > 0 && whole)
+		u = v;
+	*up = further(u, base) ? u : base;
+	nowy = now - 1;
+	return MAX(-n, 0);
+}
+
+void
+view_lift(int rows, Buf *b)
+{
+	if (rows <= 0)
+		return;
+	out = b;
+	plain();
+	/* (right in a window of any size, should it have another one again. The cursor stays in its row) */
+	say(nowy == NOWHERE ? "\033[999;1H" : "\0337\033[999B");
+	while (rows-- > 0)
+		say("\n");
+	if (nowy == NOWHERE)
+		nowy = newrows - 1;
+	else
+		say("\0338");
+	joins = 0;
+}
+
+/* The first rows of the session's screen, in lines and cells. */
+static Up
+upto(int n)
+{
+	Up u = { 0, 0 };
+	int y, cells;
+
+	for (y = 0; y < n; y++) {
+		cells = goeson(y);
+		u.cells = cells ? u.cells + cells : 0;
+		u.lines += !cells;
+	}
+	return u;
+}
+
+/* The scrollback has one more of them. */
+static void
+isgone(void)
+{
+	static int room;
+
+	if (skip == room && !(gone = realloc(gone, (room += 256) * sizeof(*gone))))
+		abort();
+	gone[skip].looks = looksof(skip, &gone[skip].cells);
+	skip++;
+}
+
+/* So many of those are what they were. */
+static int
+unchanged(void)
+{
+	int y, n;
+
+	for (y = MIN(other, skip); y < skip && gone[y].looks == looksof(y, &n); y++)
+		;
+	other = y < skip ? y : ANYWHERE;
+	return y;
+}
+
+/* Which rows the rest are: of the first n, which are all here. */
+static void
+restin(int n)
+{
+	int cells, until = MIN(n, most);
+
+	for (; ahead > 0 && skip < until; ahead--)
+		isgone();
+	while ((rest.lines || rest.cells) && skip < until) {
+		cells = goeson(skip);
+		if (rest.lines) {
+			rest.lines -= !cells;
+		} else if (cells && (uint32_t)cells <= rest.cells) {
+			rest.cells -= cells;
+		} else {
+			/* a part of it: it goes there whole */
+			rest.cells = 0;
+			break;
+		}
+		isgone();
+	}
+	if (until < n) {
+		/* what comes now a program wrote since */
+		rest = (Up){ 0, 0 };
+		ahead = 0;
+	}
+}
+
+/* They will be others, by number or by length. */
+static void
+asrest(void)
+{
+	int n = unchanged();
+	Up u = upto(n);
+
+	if (n < skip)
+		rest = (Up){ 0, 0 };
+	rest = (Up){ u.lines + rest.lines, rest.lines ? rest.cells : u.cells + rest.cells };
+	skip = 0;
+}
+
+void
+view_skip(Up up)
+{
+	/* (what the session has now is not what was on the screen) */
+	skip = ahead = 0;
+	rest = stale ? (Up){ 0, 0 } : up;
+	restin(grid.rows);
+	rest = (Up){ 0, 0 };
+	base = up;
+}
+
+int
+view_unskip(int rows)
+{
+	int n = newcols >= grid.cols ? MIN(rows, skip) : 0;
+
+	if (n) {
+		skip -= n;
+		base = upto(skip);
+	}
+	return rows - n;
+}
+
+int
+view_strays(int cols)
+{
+	int y, n = 0;
+
+	for (y = state.alt ? skip : unchanged(); y < skip; y++)
+		n += MAX((gone[y].cells + cols - 1) / cols, 1);
+	return n;
+}
+
+Up
+view_has(void)
+{
+	return base;
+}
+
+void
+view_back(Buf *b)
+{
+	out = b;
+	state.alt = 0;
+	follow();
+}
+
+/* Nothing of the rows in the window is cut off at its right edge. */
+static int
+fits(void)
+{
+	int x, y;
+
+	for (y = oy; y < MIN(oy + shown.rows, grid.rows); y++) {
+		for (x = shown.cols; x < grid.cols; x++) {
+			if (!same(&grid.row[y].c[x], &blank))
+				return 0;
+		}
+	}
+	return 1;
+}
+
+static void
+touch(int a, int b)
+{
+	low = MIN(low, a);
+	high = MAX(high, b);
+	other = MIN(other, a);
+}
+
+/* The terminal's first row goes into its scrollback. flows: rows come in below and go out above, all of them and in
+ * order, as with any program. Otherwise they pass through that first row. Both is right in a window of any size. */
+static void
+pushone(int flows)
+{
+	int x, y, wasx, wasy;
+	Cell c;
+
+	if (aty == NOWHERE) {
+		atx = endx;
+		aty = endy;
+	}
+	for (x = 0; x < shown.cols && !flows; x++) {
+		c = wanted(x, 0);
+		if (same(&c, &shown.row[0].c[x]))
+			continue;
+		wasx = atx;
+		wasy = aty;
+		plain();
+		say("\0337\033[H\033[K");
+		clearcells(shown.row[0].c, shown.cols, NOCOLOUR);
+		shown.row[0].wraps = atx = aty = 0;
+		paintrow(0);
+		plain();
+		say("\033[999B\n\0338");
+		atx = wasx;
+		aty = wasy;
+		scroll(&shown, 0, shown.rows - 1, 1);
+		flowed++;
+		edges = apart = 1;
+		return;
+	}
+	paintrow(0);
+	for (y = apart ? 1 : MAX(low - oy, 1); flows && y <= (apart ? shown.rows - 1 : MIN(high - oy, shown.rows - 1)); y++)
+		paintrow(y);
+	apart = !flows;
+	low = grid.rows;
+	high = NOWHERE;
+	plain(); /* (the row that appears has the background there is) */
+	if (aty == NOWHERE)
+		moveto(0, shown.rows - 1);
+	/* (the window's last row, whichever that is, moves it all; the session's may be above that) */
+	if (aty < shown.rows - 1) {
+		say("\0337\033[999B\n\0338");
+		edges = 1;
+	} else {
+		say("\n");
+	}
+	scroll(&shown, 0, shown.rows - 1, 1);
+	flowed++;
+}
+
+/* A row of the session goes into the terminal's scrollback. If it is wider than the terminal it goes there as several,
+ * joined: what is cut off on the screen is nowhere else later. (A picture cannot be folded.) */
+static void
+pushrow(int at)
+{
+	static Grid pieces;
+	Grid session = grid;
+	const Cell *c = grid.row[at].c;
+	int used = grid.cols, wasx = ox, wasy = oy, flows = !ox && oy <= at, x, y, n;
+
+	while (used > shown.cols && same(&c[used-1], &blank))
+		used--;
+	for (x = 0; x < used && c[x].text != PLACEHOLDER && !picturein(&c[x]); x++)
+		;
+	ox = 0;
+	if (used <= shown.cols || x < used || shown.cols < 2) {
+		/* the window is there, or goes down to it */
+		apart |= oy != at;
+		oy = at;
+		pushone(flows);
+		oy = flows ? at + 1 : wasy;
+		ox = wasx;
+		if (at + shown.rows < grid.rows)
+			touch(at + shown.rows - 1, at + shown.rows);
+		return;
+	}
+	n = used / (shown.cols - 1) + 2;
+	if (pieces.cols != shown.cols || pieces.rows < n)
+		setsize(&pieces, shown.cols, n);
+	else
+		cleargrid(&pieces);
+	for (x = y = 0; x < used; x += n, y++) {
+		n = MIN(shown.cols, used - x);
+		if (c[x+n-1].half == LEFT)
+			n--;
+		memcpy(pieces.row[y].c, &c[x], n * sizeof(*c));
+		pieces.row[y].wraps = x + n >= used ? 0 : n < shown.cols ? 2 : 1;
+	}
+	grid = pieces;
+	for (oy = 0; oy < y; oy++)
+		pushone(0);
+	grid = session;
+	ox = wasx;
+	oy = wasy;
+}
+
+/* All rows above this one are in the terminal's scrollback. */
+static void
+flow(int n)
+{
+	while (skip < n) {
+		pushrow(skip);
+		isgone();
+	}
 }
 
 /* All that differs. */
 static void
 paint(void)
 {
-	int y;
+	int y, to, had;
+	Up u;
 
 	follow();
-	/* the cursor is always in sight, when the terminal is smaller than the session */
-	ox = MAX(MIN(ox, cx), cx - shown.cols + 1);
-	oy = MAX(MIN(oy, cy), cy - shown.rows + 1);
-	ox = MAX(MIN(ox, grid.cols - shown.cols), 0);
-	oy = MAX(MIN(oy, grid.rows - shown.rows), 0);
+	empty();
+	if (!state.alt && !cut) {
+		restin(grid.rows);
+		/* (what is still to come then never comes: empty rows below the cursor, when the session's screen got smaller) */
+		rest = (Up){ 0, 0 };
+		ahead = 0;
+	}
+	had = state.alt ? 0 : unchanged();
+	/* the cursor is always in sight, when the terminal is smaller than the session, and rows that are in the scrollback
+	 * are not shown again */
+	y = MAX(MIN(ox, cx), cx - shown.cols + 1);
+	to = MAX(MIN(oy, cy), cy - shown.rows + 1);
+	to = MAX(MIN(to, grid.rows - shown.rows), MIN(had, cy));
+	if (!state.alt && !stale && !cut && notey == NOWHERE && (to > skip || (to > had && to != oy))) {
+		if (pushes) {
+			skip = had;
+			flow(to);
+		}
+		while (skip < to)
+			isgone();
+		had = to;
+	}
+	ox = MAX(MIN(y, grid.cols - shown.cols), 0);
+	oy = to;
+	if (!state.alt) {
+		u = upto(had);
+		base = anew || further(u, base) ? u : base;
+		first = upto(oy);
+		whole = !stale && !ox && oy == had && fits();
+		anew = 0;
+	}
 	for (y = 0; y < shown.rows; y++)
 		paintrow(y);
-}
-
-/* The session's first row goes into the terminal's scrollback. */
-static void
-pushrow(void)
-{
-	follow();
-	oy = ox = 0;
-	paintrow(0);
-	plain(); /* (the row that appears has the background there is) */
-	moveto(0, shown.rows - 1);
-	say("\n");
-	atx = aty = NOWHERE;
-	scroll(&shown, 0, shown.rows - 1, 1);
 }
 
 /* ---- frames ---- */
@@ -787,8 +1399,11 @@ mode(int n, int on)
 	if (n == 25) {
 		state.cursor = on;
 	} else if (n == 1049) {
+		if (on && !state.alt)
+			asrest();
 		state.alt = on;
 		cleargrid(&grid);
+		touch(0, grid.rows - 1);
 	} else if (n != 1004 && n != 2004) { /* (these are always on in the terminal) */
 		return -1;
 	}
@@ -799,10 +1414,12 @@ static void
 move(int n)
 {
 	scroll(&grid, top, bottom, n);
-	/* the terminal does the same, if it shows all of it */
-	if (oy || bottom >= shown.rows || abs(n) > bottom - top)
+	if (!paints)
 		return;
+	/* the terminal does the same, if it shows all of it */
 	follow();
+	if (fresh || oy || bottom >= shown.rows || abs(n) > bottom - top)
+		return;
 	plain();
 	buf_printf(out, "\033[%d;%dr\033[%d%c\033[r", top + 1, bottom + 1, abs(n), n > 0 ? 'S' : 'T');
 	atx = aty = NOWHERE;
@@ -860,6 +1477,7 @@ csi(const char *p, const char *e, int final)
 		clearcells(&grid.row[cy].c[cx], n, pen.bg);
 		if (cx + n == grid.cols)
 			grid.row[cy].wraps = 0;
+		touch(cy, cy);
 		return 0;
 	case 'r':
 		if (n < 1 || m < n || m > grid.rows)
@@ -873,6 +1491,7 @@ csi(const char *p, const char *e, int final)
 		if (n < 1)
 			return -1;
 		move(final == 'S' ? n : -n);
+		touch(MAX(top - 1, 0), bottom);
 		return 0;
 	}
 	return -1;
@@ -946,6 +1565,7 @@ join(uint32_t u)
 	}
 	if (n > MOSTTEXT - 4)
 		return -1;
+	touch(cy, cy);
 	n += utf8_put(u, (unsigned char *)s + n);
 	c->text = TEXTS + keep(s, n);
 	if (u == EMOJI && c->half == NARROW && x + 1 < grid.cols) {
@@ -966,9 +1586,28 @@ linefeed(void)
 {
 	if (cy != grid.rows - 1 || top || bottom != grid.rows - 1)
 		return -1;
-	if (pushes && !state.alt)
-		pushrow();
+	if (paints && !state.alt) {
+		restin(grid.rows - 1);
+		if (pushes) {
+			follow();
+			empty();
+			if (other < skip)
+				skip = unchanged();
+			flow(MAX(grid.rows - shown.rows, 0) + 1);
+		} else {
+			apart = 1;
+		}
+		if (skip)
+			memmove(gone, gone + 1, --skip * sizeof(*gone));
+		if (other && other < ANYWHERE)
+			other--;
+		if (most && most < ANYWHERE)
+			most--;
+		oy = MAX(oy - 1, 0);
+	}
 	scroll(&grid, 0, grid.rows - 1, 1);
+	low--;
+	high--;
 	return 0;
 }
 
@@ -988,10 +1627,13 @@ put(uint32_t u)
 			return -1;
 		else if (cy < grid.rows - 1)
 			cy++;
-		if (cy)
+		if (cy) {
 			grid.row[cy-1].wraps = waits ? 1 : 2;
+			touch(cy - 1, cy);
+		}
 		cx = waits = 0;
 	}
+	touch(cy, cy);
 	r = &grid.row[cy];
 	split(r, cx, grid.cols);
 	r->c[cx] = pen;
@@ -1043,17 +1685,32 @@ escape(const char *p, const char *e, size_t *used)
 }
 
 int
-view_frame(const unsigned char *p, size_t n, int reset, int cols, int rows, int push, Buf *b)
+view_frame(const unsigned char *p, size_t n, const Frame *f, Buf *b)
 {
 	const unsigned char *e = p + n;
+	int cols = f->cols, rows = f->rows, i;
 	uint32_t u;
 	size_t len;
-	int i;
 
-	begin(b);
+	if ((paints = f->show))
+		begin(b);
 	notey = NOWHERE; /* (nothing of it goes into the scrollback) */
-	pushes = push;
-	if (reset) {
+	pushes = f->push && paints;
+	stale = !paints;
+	apart = 1;
+	cut = f->cut;
+	/* (one that is not shown is followed by one that goes on from what the keeper was told) */
+	if (stale || f->told) {
+		skip = 0;
+		rest = (Up){ 0, 0 };
+	} else if (f->reset || f->early) {
+		asrest();
+	}
+	ahead = f->early;
+	most = f->same < 0 ? ANYWHERE : f->same;
+	low = rows;
+	high = NOWHERE;
+	if (f->reset) {
 		if (cols != grid.cols || rows != grid.rows)
 			setsize(&grid, cols, rows);
 		else
@@ -1086,7 +1743,11 @@ view_frame(const unsigned char *p, size_t n, int reset, int cols, int rows, int 
 	/* nothing stays open for the next one */
 	if (top || bottom != rows - 1 || pen.link || pen.looks || pen.fg != NOCOLOUR || pen.bg != NOCOLOUR)
 		return -1;
+	if (!paints)
+		return 0;
+	anew = !state.alt;
 	paint();
+	asked = asks;
 	finish();
 	return 0;
 }
@@ -1231,15 +1892,22 @@ view_size(int cols, int rows)
 {
 	static int again;
 
-	setsize(&shown, cols, rows);
-	notey = NOWHERE;
+	newcols = cols;
+	newrows = rows;
+	if (!fresh)
+		hid = notey;
+	notey = nowy = NOWHERE;
+	fresh = 1;
+	lost |= told.alt;
 	if (!again++) {
+		fresh = 0;
+		sizeshown(cols, rows);
 		/* as terminals are, and as the program that was here before should have left this one */
 		memset(told.colour, 0xff, sizeof(told.colour)); /* NOCOLOUR */
+		memset(state.colour, 0xff, sizeof(state.colour));
 		told.cursor = 1;
 	}
 	inked = 0;
-	atx = aty = NOWHERE;
 }
 
 void
@@ -1252,13 +1920,15 @@ view_note(const char *text, Buf *b)
 
 	if (!text && notey == NOWHERE)
 		return;
+	if (fresh)
+		view_repaint(0, b);
 	begin(b);
 	if (text) {
 		if (!(note = realloc(note, shown.cols * sizeof(Cell))))
 			abort();
-		/* where the cursor is not */
+		/* where the cursor is not, and where it hides nothing if there is such a row */
 		if (notey == NOWHERE)
-			notey = cy - oy ? 0 : shown.rows - 1;
+			notey = cy - oy && (cy - oy == shown.rows - 1 || usedcells(shown.rows - 1)) ? 0 : shown.rows - 1;
 		for (x = 0; x < shown.cols; x++) {
 			note[x] = blank;
 			note[x].looks = 1 << 7;
@@ -1286,15 +1956,15 @@ view_repaint(int foreign, Buf *b)
 		told.modes = ~state.modes & ((1u << LEN(passed)) - 1);
 		for (i = 0; i < LEN(told.colour) && view_left->colours; i++)
 			told.colour[i] = NOWHERE - 1;
+		lost = 1;
 	}
 	told.cursor = 1;
 	begin(b);
 	inked = 0;
-	plain();
-	say("\033[H\033[J");
-	cleargrid(&shown);
+	fresh = 1;
 	if (grid.rows)
 		paint();
+	empty();
 	finish();
 }
 
@@ -1317,28 +1987,30 @@ view_oldmouse(void)
 void
 view_leave(Buf *b)
 {
-	/* (after a frame that was refused the cursor may be out of sight) */
-	int i, x, y, used = MAX(MIN(cy - oy, shown.rows - 1), NOWHERE);
+	int i, x, y, used;
 
+	if (fresh)
+		view_repaint(0, b);
 	view_note(NULL, b);
+	/* (after a frame that was refused the cursor may be out of sight) */
+	used = told.alt ? NOWHERE : MAX(MIN(cy - oy, shown.rows - 1), NOWHERE);
 	out = b;
 	inked = 0;
 	plain();
-	if (told.alt)
-		used = NOWHERE; /* nothing of the session stays on the other one */
-	/* below what is there */
-	for (y = shown.rows - 1; y > used && !told.alt; y--) {
-		for (x = 0; x < shown.cols && same(&shown.row[y].c[x], &blank); x++)
-			;
-		if (x < shown.cols)
-			used = y;
-	}
 	memset(&state, 0, sizeof(state));
 	for (i = 0; i < LEN(state.colour); i++)
 		state.colour[i] = NOCOLOUR;
 	while (nknown)
 		droppicture(&known[0]);
 	follow();
+	empty();
+	/* below what is there */
+	for (y = shown.rows - 1; y > used; y--) {
+		for (x = 0; x < shown.cols && same(&shown.row[y].c[x], &blank); x++)
+			;
+		if (x < shown.cols)
+			used = y;
+	}
 	tellcolours();
 	tellmodes();
 	if (used >= shown.rows - 1)

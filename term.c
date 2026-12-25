@@ -1674,18 +1674,47 @@ thistdrop(int n)
 	term.scr = MIN(term.scr, term.histn);
 }
 
+/* Places that go where their cells go, when the rows are counted anew or
+ * wrapped at another width. */
+static Place **follow;
+static int nfollow, followcap;
+
+/* on: *p stays the place of the same cell from now on; 0: no longer. */
+void
+tfollow(Place *p, int on)
+{
+	int i;
+
+	for (i = 0; i < nfollow && follow[i] != p; i++)
+		;
+	if (on && i == nfollow) {
+		if (nfollow == followcap)
+			follow = xrealloc(follow, (followcap = 2 * followcap + 16) * sizeof(*follow));
+		follow[nfollow++] = p;
+	} else if (!on && i < nfollow) {
+		follow[i] = follow[--nfollow];
+	}
+}
+
 /* The rows are counted anew, from the oldest one kept: another epoch. */
 static void
 trenumber(void)
 {
+	uint32_t by = term.histn - term.gone;
+	int i;
+
 	term.epoch++;
 	term.gone = term.histn;
+	for (i = 0; i < nfollow; i++)
+		follow[i]->row += by;
 }
 
 /* The scrollback is let go (not on the alternate screen, which has none). */
 void
 tclearhist(void)
 {
+	int i;
+
 	if (IS_SET(MODE_ALTSCREEN))
 		return;
 	selclear();
@@ -1695,6 +1724,11 @@ tclearhist(void)
 		thistdrop(term.histn);
 	term.scr = term.histn = 0;
 	term.histgen++;
+	/* (of those above the screen nobody has to hear any more) */
+	for (i = 0; i < nfollow; i++) {
+		if ((int32_t)(term.gone - follow[i]->row) > 0)
+			*follow[i] = (Place){ term.gone, 0 };
+	}
 	trenumber();
 }
 
@@ -5326,13 +5360,28 @@ tdropold(PRow **dst, int n, int many)
  * scrollback took twenty bytes a cell and a whole width a row: 100000
  * short lines made 360 MB for a moment.
  */
+typedef struct {
+	Place *p;
+	int was, is;    /* the row, counted from the oldest there was, or is */
+	int x;
+} Follow;
+
+static int
+byplace(const void *a, const void *b)
+{
+	const Follow *f = a, *g = b;
+
+	return f->was != g->was ? f->was - g->was : f->x - g->x;
+}
+
 static Line *
 treflow(Line *scr, int col, int row, TCursor *c)
 {
 	int ocol = term.col, orow = term.row, hn = term.histn;
 	int nsrc, used, n = 0, cap, k, i, x, len, top, nh, wrapped, joined;
 	int ocy = c->y, cy, cx = c->x, ncy = -1, ncx = 0, pending = 0;
-	int open = 0, hcap;
+	int open = 0, hcap, dropped = 0, nf = 0, fx;
+	Follow *fol = nfollow ? xmalloc(nfollow * sizeof(*fol)) : NULL;
 	PRow **dst, *p;
 	HRow *h, *d;
 	const Glyph *l;
@@ -5352,6 +5401,16 @@ treflow(Line *scr, int col, int row, TCursor *c)
 	hcap = ocol;
 	h = hnew(hcap);
 	d = hnew(col);
+	for (i = 0; i < nfollow; i++) {
+		x = (int32_t)(term.gone - follow[i]->row);
+		LIMIT(x, -INT_MAX / 2, INT_MAX / 2);
+		fol[i] = (Follow){ follow[i], MIN(hn - x, nsrc), 0, follow[i]->x };
+	}
+	if (nfollow > 1)
+		qsort(fol, nfollow, sizeof(*fol), byplace);
+	/* (those that are gone already stay as far away) */
+	for (; nf < nfollow && fol[nf].was < 0; nf++)
+		fol[nf].is = fol[nf].was;
 
 /* the row being made is complete: packed */
 #define HCLOSE() do { if (open) { dst[n-1] = hpack(NULL, d->g, d->len); open = 0; } } while (0)
@@ -5359,13 +5418,24 @@ treflow(Line *scr, int col, int row, TCursor *c)
  * none may go once it is there) */
 #define HOPEN() do { \
 		HCLOSE(); \
-		if (n == cap && ncy < 0 && n - HISTSIZE - row > cap / 3) \
+		if (n == cap && ncy < 0 && n - HISTSIZE - row > cap / 3) { \
+			dropped += n - HISTSIZE - row; \
 			n = tdropold(dst, n, n - HISTSIZE - row); \
+		} \
 		if (n == cap) \
 			dst = xrealloc(dst, (cap *= 2) * sizeof(PRow *)); \
 		dst[n++] = NULL; \
 		d->len = 0; \
 		open = 1; \
+	} while (0)
+/* the places in the old row k, up to cell i of it, are in the last of the
+ * new rows, at at; fx is the next one's cell */
+#define FOLLOWED(i, at) do { \
+		for (; nf < nfollow && fol[nf].was == k && fol[nf].x <= (i); nf++) { \
+			fol[nf].is = dropped + n - 1; \
+			fol[nf].x = (at); \
+		} \
+		fx = nf < nfollow && fol[nf].was == k ? fol[nf].x : INT_MAX; \
 	} while (0)
 
 	for (k = 0, joined = 0, wrapped = 0; k < nsrc; k++, joined = wrapped) {
@@ -5377,6 +5447,7 @@ treflow(Line *scr, int col, int row, TCursor *c)
 			if (col == ocol) {
 				/* the same width: the row as it is */
 				dst[n++] = p;
+				FOLLOWED(INT_MAX, fol[nf].x);
 				continue;
 			}
 			if (p->len > hcap) {
@@ -5391,6 +5462,7 @@ treflow(Line *scr, int col, int row, TCursor *c)
 				len = MAX(len, cx+1);
 			if (col == ocol) {
 				dst[n++] = hpack(NULL, scr[k-hn], len);
+				FOLLOWED(INT_MAX, fol[nf].x);
 				continue;
 			}
 			memcpy(h->g, scr[k-hn], len * sizeof(Glyph));
@@ -5404,6 +5476,7 @@ treflow(Line *scr, int col, int row, TCursor *c)
 		if (i < len) {
 			/* a row of a picture: cut, never joined */
 			HOPEN();
+			FOLLOWED(INT_MAX, MIN(fol[nf].x, col-1));
 			for (i = 0; i < MIN(len, col); i++) {
 				d->g[i] = l[i];
 				d->g[i].mode &= ~ATTR_WRAP;
@@ -5424,6 +5497,7 @@ treflow(Line *scr, int col, int row, TCursor *c)
 		if (!joined || !open)
 			HOPEN();
 		x = d->len;
+		FOLLOWED(-1, 0);
 		for (i = 0; i < len; i++) {
 			g = l[i];
 			g.mode &= ~ATTR_WRAP;
@@ -5449,6 +5523,8 @@ treflow(Line *scr, int col, int row, TCursor *c)
 				HOPEN();
 				x = 0;
 			}
+			if (i >= fx)
+				FOLLOWED(i, x);
 			if (k == cy && i == cx) {
 				ncy = n-1;
 				ncx = x;
@@ -5468,10 +5544,15 @@ treflow(Line *scr, int col, int row, TCursor *c)
 					pending = 1;
 			}
 		}
+		/* (behind its last cell) */
+		FOLLOWED(INT_MAX, x);
 	}
 	HCLOSE();
+	for (; nf < nfollow; nf++)
+		fol[nf].is = dropped + n;
 #undef HOPEN
 #undef HCLOSE
+#undef FOLLOWED
 	free(h);
 	free(d);
 	for (i = 0; i < orow; i++)
@@ -5510,6 +5591,14 @@ treflow(Line *scr, int col, int row, TCursor *c)
 	 * the screen, where they may change */
 	term.histn = nh;
 	term.gone += top - hn;
+	for (i = 0; i < nfollow; i++) {
+		if (fol[i].x >= col) {
+			fol[i].is++;
+			fol[i].x = 0;
+		}
+		*fol[i].p = (Place){ term.gone + (uint32_t)(fol[i].is - dropped - top), fol[i].x };
+	}
+	free(fol);
 	if (col != ocol || top < hn)
 		trenumber();
 	term.histi = nh ? nh-1 : 0;

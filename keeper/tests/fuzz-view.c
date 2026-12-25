@@ -66,7 +66,7 @@ check(const Buf *b)
 
 	while (at < b->n) {
 		from = at;
-		if (b->p[at] == '\n') {
+		if (b->p[at] == '\n' || b->p[at] == '\r') {
 			at++;
 			continue;
 		}
@@ -81,12 +81,21 @@ check(const Buf *b)
 		switch (b->p[at++]) {
 		case '=':
 		case '>':
+		case '7':
+		case '8':
 			break;
 		case '[':
 			at = digits(b, at, "0123456789;:?= ");
 			final = at < b->n ? b->p[at++] : 0;
-			if (!final || !strchr("HJKSThlmqru", final))
+			if (!final || !strchr("ABGHJKSThlmnqrtu", final))
 				wrong("an unknown sequence", b, from);
+			/* it asks nothing else */
+			len = at - from;
+			if (final == 'n' && !(len == 4 && !memcmp(b->p + from, "\033[6n", 4)) &&
+			    !(len == 5 && !memcmp(b->p + from, "\033[?6n", 5)))
+				wrong("an unknown question", b, from);
+			if (final == 't' && !(len == 5 && !memcmp(b->p + from, "\033[18t", 5)))
+				wrong("an unknown question", b, from);
 			break;
 		case ']':
 			if (b->n - at > 3 && !memcmp(b->p + at, "8;;", 3)) {
@@ -274,13 +283,71 @@ goodframe(Buf *b, int cols, int rows)
 	buf_printf(b, "\033[%d;%dH", 1 + pick(rows), 1 + pick(cols));
 }
 
+/* What ut-attach does with the window and the scrollback, in any order and with any numbers: a terminal may answer whatever
+ * it likes, and so may a keeper. */
+static void
+window(Buf *out, int cols)
+{
+	static const char *const notes[] = { "", "no answer for 3 s, trying again", "\033]52;c;aGk=\033\\ \x07", "\xc3\xa9\xe4\xb8\xad\xe4\xb8\xad", "\xff\xfe" };
+	Up up = { pick(60), pick(3) ? 0 : pick(3000) };
+
+	switch (pick(12)) {
+	case 0:
+		view_note(pick(3) ? PICK(notes) : NULL, out);
+		break;
+	case 1:
+		view_moved(1 + pick(50), (int)pick(3) - 1, &up);
+		break;
+	case 2:
+		view_lift(pick(50), out);
+		break;
+	case 3:
+		view_skip(up);
+		break;
+	case 4:
+		view_back(out);
+		break;
+	case 5:
+		view_skip(up);
+		view_unskip(pick(60));
+		break;
+	case 6:
+		view_strays(1 + pick(cols));
+		break;
+	case 7:
+		view_ask(pick(3));
+		break;
+	case 8:
+		view_restores(pick(2));
+		break;
+	case 9:
+		view_folds(1 + pick(150));
+		view_climbed();
+		view_edges();
+		view_unknown();
+		view_has();
+		view_asked();
+		break;
+	default:
+		/* as it goes when a window gets another size */
+		view_size(1 + pick(150), 1 + pick(50));
+		view_moved(1 + pick(50), (int)pick(3) - 1, &up);
+		if (pick(2)) {
+			view_skip(up);
+			view_lift(view_unskip(pick(20)), out);
+			view_repaint(0, out);
+		}
+	}
+}
+
 int
 main(int argc, char **argv)
 {
 	double seconds = argc > 1 ? atof(argv[1]) : 10;
 	static Buf in, out;
 	struct timespec a, b;
-	int cols = 80, rows = 24, i, r, good, reset = 1;
+	int cols = 80, rows = 24, i, r, good, whole, reset = 1;
+	Frame f;
 
 	clock_gettime(CLOCK_MONOTONIC, &a);
 	seed = argc > 2 ? strtoul(argv[2], NULL, 10) : (unsigned long)a.tv_nsec;
@@ -303,6 +370,8 @@ main(int argc, char **argv)
 		} else if (!pick(2000)) {
 			view_leave(&out);
 			reset = 1;
+		} else if (!pick(20)) {
+			window(&out, cols);
 		}
 		if (!pick(100)) {
 			cols = 1 + pick(pick(10) ? 120 : 1000);
@@ -323,7 +392,9 @@ main(int argc, char **argv)
 			reset = 1;
 			view_joins = pick(2);
 		}
-		r = view_frame(in.p, in.n, reset, cols, rows, pick(2), &out);
+		f = (Frame){ .cols = cols, .rows = rows, .reset = reset, .cut = !pick(20), .show = pick(20) != 0, .push = pick(4) != 0,
+			.told = !pick(10), .early = pick(10) ? 0 : pick(rows + 9), .same = pick(10) ? -1 : (int)pick(rows + 9) };
+		r = view_frame(in.p, in.n, &f, &out);
 		refused += r < 0;
 		if (r < 0 && good && reset)
 			wrong("a good frame was refused", &in, 0);
@@ -337,7 +408,9 @@ main(int argc, char **argv)
 		}
 		check(&out);
 		out.n = 0;
-		if (!r && (view_frame(in.p, 0, 0, cols, rows, 0, &out) || out.n))
+		whole = f.show && !f.cut;
+		f = (Frame){ .cols = cols, .rows = rows, .show = 1, .push = 1, .same = -1 };
+		if (!r && whole && (view_frame(in.p, 0, &f, &out) || out.n))
 			wrong("nothing had changed", &out, 0);
 	}
 	printf("fuzz-view: seed %lu: %lu frames, %lu of them refused, %lu pictures asked for\n", seed, frames, refused, asked);

@@ -145,6 +145,16 @@ void ttywrite(const char *, size_t, int);
 int ttyflush(void);
 int ttywaiting(void);
 void ttypaste(char *, size_t, int, int);
+/* a cell of the main screen or the scrollback */
+#ifndef UT_PLACE
+#define UT_PLACE
+typedef struct {
+	uint32_t row;   /* its number: term.gone is the screen's first */
+	int x;
+} Place;
+#endif
+
+void tfollow(Place *, int);
 void ttyuse(int);
 char *tgetall(void);
 void tclearhist(void);

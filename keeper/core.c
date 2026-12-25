@@ -494,8 +494,11 @@ core_cursor(int *x, int *y)
 void
 core_resize(int cols, int rows, int cw, int ch)
 {
-	if (cols != term.col || rows != term.row)
+	if (cols != term.col || rows != term.row) {
+		frame_resizing();
 		tresize(cols, rows);
+		frame_resized();
+	}
 	ttyresize(cols * cw, rows * ch);
 }
 
@@ -569,16 +572,28 @@ core_start(const struct keeper_options *o)
 
 #include "frame.c"
 
-void
-core_resume(Shadow *s, uint32_t epoch, uint32_t top)
+int
+core_resume(Shadow *s, uint32_t epoch, Place top)
 {
-	if (epoch != term.epoch || term.gone - top > (uint32_t)term.histn)
-		return;
+	if (epoch != term.epoch || (!s->keeps && term.gone - top.row > (uint32_t)term.histn))
+		return 0;
 	workspace();
 	newscreen(s); /* what frame_make begins with when it knows nothing */
 	s->known = 1;
-	s->first = 0;
-	s->pushed = top;
+	shadow_back(s, top, NULL);
 	s->epoch = epoch;
-	s->top = top;
+	s->top = s->pushed.row;
+	return 1;
+}
+
+void
+core_follow(Place *p)
+{
+	tfollow(p, 1);
+}
+
+uint32_t
+core_epoch(void)
+{
+	return term.epoch;
 }

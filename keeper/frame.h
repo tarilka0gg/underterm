@@ -9,6 +9,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef UT_PLACE /* (as in term.h) */
+#define UT_PLACE
+typedef struct { uint32_t row; int x; } Place;                       /* a cell of the main screen or the scrollback */
+#endif
+
 typedef struct { unsigned char *p; size_t n, cap; } Buf;            /* grows */
 typedef struct Shadow Shadow;                                        /* what one client shows */
 typedef struct {
@@ -31,9 +36,41 @@ struct front {
 };
 extern struct front front;
 
+/* The first row of the main screen that the program wrote anew since this one watches, if there is one. */
+typedef struct { Place at; int is; } Change;
+void change_watch(Change *, int on);
+/* Now they are all right: each frame, and each change of the size, begins with it. */
+void change_look(void);
+
 Shadow *shadow_new(void);
 void shadow_free(Shadow *);
 void shadow_forget(Shadow *);                /* the next frame is a full one */
+/* The client keeps its scrollback when the session's rows are wrapped anew (with another size) or counted anew, and goes on
+ * with it: it gets each row once, in all sizes. Without this it is begun anew then. */
+void shadow_keep(Shadow *);
+/* Its scrollback is to be begun anew. */
+void shadow_anew(Shadow *);
+/* What its scrollback has ends here. */
+Place shadow_place(Shadow *);
+/* Its scrollback has the rows before this place, and no others; this one watched since then. (NULL: nobody did. What is on
+ * the session's screen then goes there again.) */
+void shadow_back(Shadow *, Place, const Change *);
+/* ... and since then its window got another size, and its terminal put more there by itself, from this place on, the first
+ * of its screen: so many ends of lines and so many cells after those. Or it took so many rows back, each as long as the
+ * window is now: back, at the top of its screen, or again, that were lost there. */
+typedef struct { uint32_t lines, cells, back, again; int cols; } Moved;
+void shadow_moved(Shadow *, Place screen, Moved);
+/* The first row of its screen. */
+Place shadow_screen(Shadow *);
+/* For the frame that was made: so many rows at the top of its screen have to go there again before it is painted. Or, below
+ * 0: so many at the top of the session's screen are there already. */
+int shadow_lift(Shadow *);
+/* ... and so many at the top of its screen, with those that come before it, may be there as they are. All that follow are
+ * others since the last frame. -1: it sees that by itself. */
+int shadow_same(const Shadow *);
+/* Around a change of the session's size. */
+void frame_resizing(void);
+void frame_resized(void);
 /* Append to out what takes a client from s to what the session shows now, and make s that.
  * push: rows to push into the client's own scrollback at most (section 5), 0 for clients that fetch rows.
  * 0: nothing differs, nothing appended (fi is filled in all the same). */

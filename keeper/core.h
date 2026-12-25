@@ -33,8 +33,11 @@ void core_start(const struct keeper_options *);
 ssize_t core_read(double most, int stop, int *more);
 
 /* For a client that comes back and has the rows before top in a scrollback of its own: its first frame brings only
- * those that are newer. Nothing is done when the epoch is over, or some of them are gone. */
-void core_resume(Shadow *, uint32_t epoch, uint32_t top);
+ * those that are newer. 0: nothing is done, as the epoch is over, or some of them are gone (which does not matter for one
+ * that keeps its scrollback, shadow_keep: it hears how many it does not get). */
+int core_resume(Shadow *, uint32_t epoch, Place top);
+void core_follow(Place *);           /* from now on it is the place of the same character, in every epoch */
+uint32_t core_epoch(void);
 
 /* Bytes and pasted text for the program (the text is changed on the way). What the terminal has no room for waits.
  * They return a place in all that was written: core_given() reaches it when the program can read it. */

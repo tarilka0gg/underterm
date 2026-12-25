@@ -41,7 +41,8 @@ enum {
 	FRAMEHEAD = 32,         /* a frame's header */
 	FRAME_ALT = 1,          /* its flags: the alternate screen, */
 	FRAME_MORE = 2,         /* the program has printed more already, */
-	FRAME_SECRET = 4        /* the terminal does not show what is typed: a password */
+	FRAME_SECRET = 4,       /* the terminal does not show what is typed: a password */
+	FRAME_CUT = 8           /* the next one goes on with this one: not all of the screen is right yet */
 };
 
 static inline void

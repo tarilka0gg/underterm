@@ -582,6 +582,7 @@ class Tty:
                                         preexec_fn=begin, pass_fds=fds, env=dict(os.environ, TERM="xterm-256color"))
         self.slave = slave
         self.got = b""
+        self.answered = 0
         if answers is not None:
             self.reads(b"\033[c")
             os.write(self.master, answers(self.got) if callable(answers) else answers)
@@ -595,6 +596,10 @@ class Tty:
                 raise AssertionError("%r did not come, but %r" % (want, self.got[-300:]))
             if select.select([self.master], [], [], min(left, 0.05))[0]:
                 self.got += os.read(self.master, 65536)
+                # after each frame: so far (the row is not true, as nothing is kept here)
+                for _ in range(self.got.count(b"\033[6n\033[?2026l") - self.answered):
+                    self.answered += 1
+                    os.write(self.master, b"\033[1;1R")
             elif self.process.poll() is not None:
                 break
         return self.got
@@ -748,7 +753,8 @@ class Hostile(unittest.TestCase):
                     k.tty.reads(b"\0never", 0.2)
                 except AssertionError:
                     pass
-                shown = k.tty.got.split(b"\033[?2004h", 1)[1]
+                # (one question is ut-attach's own: where the cursor is, at the end of the one frame)
+                shown = k.tty.got.split(b"\033[?2004h", 1)[1].replace(b"\033[6n\033[?2026l", b"\033[?2026l", 1)
                 # nothing that asks, nothing that a program could be fooled with
                 self.assertIsNone(re.search(rb"\033\[[0-9;?>=]*[cnpt]|\033]52|\033P|[\0-\x06\x0e-\x17\x19\x1a\x1c-\x1f]", shown.split(b"[fake")[0]
                                             .replace(b"\033[23;2t", b"")), shown)
@@ -760,7 +766,7 @@ class Other:
     """A terminal with ideas of its own of what belongs together. One joins what Unicode says to what is in the cell before,
     wherever the cursor was in between, as kitty does; one knows nothing of all this but marks that have no width."""
 
-    TOKEN = re.compile(r"\x1b\[([\d;:]*)([HJKm])|\x1b\[[?=]?[\d;]* ?[hlqu]|\x1b\][^\x1b]*\x1b\\|\x1b[=>]|([^\x00-\x1f\x7f-\x9f])")
+    TOKEN = re.compile(r"\x1b\[([\d;:]*)([ABGHJKm])|\x1b\[[?=]?[\d;]* ?[hlqunt]|\x1b\][^\x1b]*\x1b\\|\x1b[=>]|([^\x00-\x1f\x7f-\x9f])|[\r\n]")
     LETTERS = "\U0001f1fa\U0001f1e6\U0001f1e9"  # of flags
 
     def __init__(self, joins):
@@ -801,6 +807,14 @@ class Other:
             at = token.end()
             if token[3]:
                 self.put(token[3])
+            elif token[0] == "\r":
+                self.x = 0
+            elif token[0] == "\n" or token[2] == "B":
+                self.y = min(self.y + int(token[1] or 1), 23)
+            elif token[2] == "A":
+                self.y = max(self.y - int(token[1] or 1), 0)
+            elif token[2] == "G":
+                self.x = int(token[1]) - 1
             elif token[2] == "H":
                 self.y, self.x = [int(n) - 1 for n in token[1].split(";")] if token[1] else (0, 0)
             elif token[2] == "J":
@@ -826,6 +840,7 @@ class Terminals(unittest.TestCase):
         while k.tty.got.count(end) == count:
             k.tty.got += os.read(k.tty.master, 65536)
         terminal.apply(k.tty.got[k.tty.got.index(b"\033[?2026h", at) :])
+        os.write(k.tty.master, b"\033[%d;%dR" % (terminal.y + 1, min(terminal.x, 79) + 1))
         return frame
 
     def test_nothing_shows_through(self):
@@ -995,8 +1010,8 @@ class Far(unittest.TestCase):
         with Session(size="80x24") as s:
             gate = os.path.join(s.folder, "closed")
             with self.nested(s, "[ -e %s ] && { echo host is down >&2; exit 1; }; exec %s --stdio %s" % (gate, ATTACH, s.path)) as n:
-                s.program.said("\033[2J\033[Hfirst\r\n" + "\r\n".join("row %d" % i for i in range(22)))
-                self.shows(n, "first", "row 21")
+                s.program.said("\033[2J\033[Hfirst\r\n" + "\r\n".join("row %d" % i for i in range(23)))
+                self.shows(n, "first", "row 22")
                 inside = s.client(80, 24)
                 inside.quiet(0.1)
                 n.same(inside)
@@ -1078,6 +1093,225 @@ class Far(unittest.TestCase):
             k.close()
 
 
+class Devices(unittest.TestCase):
+    """One session at several terminals, each of a size of its own, as at a desk and on a phone; it has the size of the one
+    somebody works at. What scrolled off is in the scrollback of each of them: everything, in order, and once."""
+
+    def setUp(self):
+        self.last = 0  # so many lines were printed, each with its number
+
+    def has(self, n):
+        """What a terminal has above its screen, and on it: lines."""
+        c, rows = n.outside, []
+        c.quiet(0.15)
+        while len(rows) < c.top + c.screen.rows:
+            got = c.rows(len(rows), 2000)[2]
+            self.assertTrue(got)
+            rows += got
+        return tuple(re.sub(r"\033\[[0-9;:]*m", "", "".join(row[:-1] if row.endswith("\v") else row for row in part))
+                     for part in (rows[:c.top], rows[c.top:]))
+
+    def prints(self, s, count, form="%d."):
+        for i in range(self.last + 1, self.last + count + 1):
+            s.program.print(form % i + "\r\n")
+        self.last += count
+        s.program.said()
+
+    def there(self, s, *terminals):
+        s.program.said("all here?\r\n")
+        for n in terminals:
+            n.outside.until(lambda c: any("all here?" in row for row in c.screen.text()))
+
+    def works(self, s, n):
+        """Somebody types there: the session gets the size of that terminal."""
+        n.outside.type(b".")
+        s.program.hears(b".")
+        self.sized(s, n)
+
+    def sized(self, s, n):
+        """Waits until the session has the size of that terminal."""
+        end = time.monotonic() + 8
+        while s.program.said("\033[18t") != b"\033[8;%d;%dt" % (n.outside.screen.rows, n.outside.screen.cols):
+            self.assertLess(time.monotonic(), end, "the session has another size")
+            n.outside.step(0.01)
+
+    def complete(self, s, *terminals):
+        for n in terminals:
+            # (a window that is smaller than the session shows a part of its screen, and the rest is nowhere)
+            self.works(s, n)
+            with self.subTest(size=(n.cols, n.rows)):
+                above, on = ([int(i) for i in re.findall(r"^(\d+)\.$", part, re.M)] for part in self.has(n))
+                self.assertEqual(above, list(range(1, len(above) + 1)))
+                # some may be back on the screen, as that got larger, though they are above it too
+                self.assertEqual(on, list(range(on[0], self.last + 1)))
+                self.assertLessEqual(on[0], len(above) + 1)
+
+    def test_taking_turns(self):
+        """Work goes from one to the other and back, with much, little and nothing printed in between."""
+        for sizes in (("80x24", "50x40"), ("50x15", "100x15"), ("60x40", "60x12")):
+            with self.subTest(sizes=sizes), Session(size="80x24") as s, Nested(s, size=sizes[0]) as a, Nested(s, size=sizes[1]) as b:
+                self.there(s, a, b)
+                self.last = 0
+                for turn, count in enumerate((3, 50, 0, 0, 0, 7, 100, 1, 0, 30, 2, 2, 2, 2, 60, 0, 0)):
+                    self.works(s, (a, b)[turn % 2])
+                    self.prints(s, count)
+                self.complete(s, a, b)
+
+    def test_long_lines(self):
+        """Lines that are several rows long, of other lengths in each terminal: every letter is there."""
+        line = "#%d:" + "abcdefghijklmnopqrstuvwxyz" * 6 + ";"
+        with Session(size="80x24") as s, Nested(s, size="80x24") as a, Nested(s, size="47x36") as b:
+            self.there(s, a, b)
+            for turn in range(9):
+                self.works(s, (a, b)[turn % 2])
+                self.prints(s, (4, 11)[turn % 3 == 0], line)
+            for n in (a, b):
+                self.works(s, n)
+                above, on = (part.replace("\n", "") for part in self.has(n))
+                many = max(int(i) for i in re.findall(r"#(\d+):", above))
+                self.assertGreater(many, 20)
+                for i in range(1, many):
+                    # all of it is there; when only a part of a row of the session was above the screen as the size
+                    # changed, that part may be there twice
+                    want, got = line % i, above[above.index("#%d:" % i) : above.index("#%d:" % (i + 1))]
+                    twice = len(got) - len(want)
+                    self.assertTrue(0 <= twice < max(a.cols, b.cols), (n.cols, i, got))
+                    self.assertTrue(any(got == want[:at] + want[at - twice :] for at in range(twice, len(want) + 1)), (n.cols, i, got))
+                self.assertLessEqual(int(re.search(r"#(\d+):", on)[1]), many + 1)
+
+    def test_screen_was_changed(self):
+        """Rows that came back to the screen, as the window got larger, and were changed there: the new ones go up too, those
+        that stayed the same do not go again."""
+        with Session(size="80x24") as s, Nested(s, size="60x40") as large, Nested(s, size="60x12") as small:
+            self.there(s, large, small)
+            self.works(s, small)
+            self.prints(s, 60)
+            self.works(s, large)
+            s.program.said("\033[H\033[Jafter that, on a clean screen\r\n")
+            self.prints(s, 60)
+            for n in (large, small):
+                self.works(s, n)
+                text = self.has(n)[0]
+                self.assertEqual(text.count("after that, on a clean screen\n"), 1)
+                after = [int(i) for i in re.findall(r"^(\d+)\.$", text.split("after that")[1], re.M)]
+                self.assertEqual(after, list(range(61, 61 + len(after))))
+                self.assertGreater(len(after), 18)
+                before = [int(i) for i in re.findall(r"^(\d+)\.$", text.split("after that")[0], re.M)]
+                self.assertEqual(before, sorted(set(before)))
+                self.assertEqual(before[:20], list(range(1, 21)))  # (what was on the screen when it was erased is nowhere)
+
+    def test_away_meanwhile(self):
+        """The line of one is cut; there is work at the other, which has another size; then the first one is there again."""
+        with Session(size="80x24") as s:
+            closed, script = os.path.join(s.folder, "closed"), os.path.join(s.folder, "via")
+            with open(script, "w") as f:
+                f.write("[ ! -e %s ] && exec %s --stdio %s" % (closed, ATTACH, s.path))
+            with Nested(s, size="47x36", options='--via "sh %s"' % script, path="") as phone, Nested(s, size="80x24") as desk:
+                self.there(s, phone, desk)
+                for count in (30, 5, 0, 100):
+                    self.works(s, phone)
+                    self.prints(s, count)
+                    phone.outside.quiet(0.1)
+                    open(closed, "w").close()
+                    Far.breaks(self, s)
+                    self.works(s, desk)
+                    self.prints(s, count)
+                    os.unlink(closed)
+                    self.works(s, phone)
+                    self.works(s, desk)
+                self.complete(s, phone, desk)
+
+    carriers = Far.carriers
+
+    def test_turned_while_away(self):
+        """... and it was turned, or its keyboard went away, before the line was there again."""
+        with Session(size="80x24") as s:
+            closed, script = os.path.join(s.folder, "closed"), os.path.join(s.folder, "via")
+            with open(script, "w") as f:
+                f.write("[ ! -e %s ] && exec %s --stdio %s" % (closed, ATTACH, s.path))
+            with Nested(s, size="47x36", options='--via "sh %s"' % script, path="") as phone:
+                self.there(s, phone)
+                for size in ((47, 20), (47, 36), (90, 18), (47, 36), (47, 16)):
+                    self.prints(s, 25)
+                    phone.outside.quiet(0.1)
+                    open(closed, "w").close()
+                    Far.breaks(self, s)
+                    phone.outside.resize(*size)
+                    phone.outside.quiet(0.05)
+                    self.prints(s, 10)
+                    os.unlink(closed)
+                    self.works(s, phone)
+                self.prints(s, 50)
+                self.complete(s, phone)
+
+    def test_own_window(self):
+        """Its own window gets another size, again and again."""
+        with Session(size="80x24") as s, Nested(s, size="80x24") as n:
+            self.there(s, n)
+            self.prints(s, 40)
+            for i, size in enumerate(((80, 20), (80, 30), (60, 30), (60, 12), (100, 40), (50, 16), (80, 24))):
+                n.outside.quiet(0.05)
+                n.outside.resize(*size)
+                self.sized(s, n)
+                n.outside.quiet(0.05)
+                self.prints(s, (0, 3, 30)[i % 3])
+            self.prints(s, 60)
+            self.complete(s, n)
+
+    def test_other_screen(self):
+        """A full-screen program runs while the size changes: the scrollback does not come again when it ends."""
+        with Session(size="80x24") as s, Nested(s, size="80x24") as a, Nested(s, size="50x40") as b:
+            self.there(s, a, b)
+            self.prints(s, 100)
+            for turn in range(4):
+                s.program.said("\033[?1049h\033[H\033[Jan editor")
+                self.works(s, (a, b)[turn % 2])
+                if turn > 1:
+                    a.outside.resize(80, 20 + turn)
+                    a.outside.quiet(0.1)
+                s.program.said("\033[?1049l")
+                self.prints(s, 7)
+            self.prints(s, 50)
+            self.complete(s, a, b)
+
+    def test_smaller_when_empty(self):
+        """The session's screen gets smaller below the cursor: the rows that are gone there do not count for the next ones."""
+        with Session(size="80x24") as s, Nested(s, size="80x30") as a, Nested(s, size="40x5") as b, Nested(s, size="40x24") as c:
+            self.there(s, a, b, c)
+            self.works(s, c)
+            for n in (a, b, c):
+                n.outside.quiet(0.1)
+            # (all in one frame)
+            s.program.print("".join("%d.\r\n" % i for i in range(1, 121)) + "\033[H\033[J")
+            self.last = 120
+            b.outside.quiet(0.1)
+            self.works(s, b)
+            first = self.last + 1
+            self.prints(s, 120)
+            b.outside.quiet(0.1)
+            numbers = [int(i) for part in self.has(b) for i in re.findall(r"^(\d+)\.$", part, re.M)]
+            self.assertEqual([i for i in numbers if i >= first], list(range(first, self.last + 1)))
+
+    def test_cleared(self):
+        """`clear` empties the session's scrollback; that of a terminal stays, and nothing comes twice."""
+        with Session(size="80x24") as s, Nested(s, size="80x24") as a, Nested(s, size="50x40") as b:
+            self.there(s, a, b)
+            self.prints(s, 60)
+            for turn in range(3):
+                self.works(s, (a, b)[turn % 2])
+                self.prints(s, 30)
+                for n in (a, b):
+                    n.outside.quiet(0.05)
+                s.program.said("\033[H\033[2J\033[3J")
+                self.prints(s, 45)
+            for n in (a, b):
+                above, on = self.has(n)
+                numbers = [int(i) for i in re.findall(r"^(\d+)\.$", above, re.M)]
+                self.assertEqual(numbers, sorted(set(numbers)))
+                self.assertGreater(len(numbers), self.last - 4 * 40)
+                self.assertNotIn("not shown here", above)
+
+
 class Start(unittest.TestCase):
     def test_answers_stay_here(self):
         """What the terminal answers to the questions at the start is no input, also when it comes late or slowly."""
@@ -1130,6 +1364,23 @@ class Start(unittest.TestCase):
                 self.assertIs(json.loads(k.hello[1])["pictures"], shows, name)
             finally:
                 k.close()
+
+    def test_sized_before_the_first_picture(self):
+        """The window is another one before the session's first frame came: no colour of the terminal is touched."""
+        mine, its = socket.socketpair()
+        t = Tty("--fd", its.fileno())
+        its.close()
+        try:
+            t.reads(b"\033[?2004h")
+            fcntl.ioctl(t.slave, termios.TIOCSWINSZ, struct.pack("<4H", 20, 60, 0, 0))
+            os.killpg(t.process.pid, signal.SIGWINCH)
+            t.reads(b"\033[H\033[J\033[")
+            time.sleep(0.1)
+            t.reads(b"")
+            self.assertNotIn(b"\033]4;", t.got)
+        finally:
+            t.close()
+            mine.close()
 
     def test_no_terminal(self):
         with Session(size="80x24") as s:

@@ -963,7 +963,7 @@ resume(Shadow *sh, uint32_t epoch, uint32_t top)
 	newscreen(sh);
 	sh->known = 1;
 	sh->first = 0;
-	sh->pushed = sh->top = top;
+	sh->pushed = (Place){ sh->top = top, 0 };
 	sh->epoch = epoch;
 }
 
