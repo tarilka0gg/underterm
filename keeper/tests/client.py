@@ -20,11 +20,21 @@ ERROR = 0x8F
 HERE = os.path.dirname(os.path.abspath(__file__))
 KEEPER = os.environ.get("UT_KEEPER", os.path.join(HERE, "..", "ut-keeper"))
 SANITIZED = KEEPER.endswith("-san")  # slower, and larger
+LONG = bool(os.environ.get("UT_LONG"))  # the tests that take minutes
 PLACEHOLDER = "\U0010eeee"
 
 
 class Bad(Exception):
     """The keeper sent something it may not send."""
+
+
+def status(process, field):
+    """A number of /proc/PID/status: RssAnon (bytes a process wrote to), voluntary_ctxt_switches (its wake-ups)."""
+    with open("/proc/%d/status" % process) as f:
+        for line in f:
+            if line.startswith(field + ":"):
+                return int(line.split()[1]) * (1024 if line.rstrip().endswith("kB") else 1)
+    raise KeyError(field)
 
 
 def width(char):
@@ -38,7 +48,16 @@ TOKEN = re.compile(
     r"|(?P<lf>\n)|(?P<text>[^\x00-\x1f\x7f-\x9f]+)"
 )
 SGR = re.compile(r"0(;([1-57-9]|4:[2-5]|3[0-7]|9[0-7]|4[0-7]|10[0-7]|[345]8;5;\d{1,3}|[345]8;2;\d{1,3};\d{1,3};\d{1,3}))*")
+LOOK = re.compile(r"[345]8;5;\d+|[345]8;2;\d+;\d+;\d+|4:\d|\d+")
 MODES = {1, 9, 1000, 1002, 1003, 1006, 1004, 25, 1049, 2004}
+
+
+def ground(looks, blank=False):
+    """Of the looks of a cell only the colour behind it; of a blank cell what can be seen of it."""
+    parts = LOOK.findall(looks)
+    if blank and any(part in ("4", "7", "9") or part.startswith("4:") for part in parts):
+        return looks
+    return ";".join(part for part in parts if re.match(r"4[0-7]$|10[0-7]$|48;", part))
 
 
 class Screen:
@@ -55,16 +74,26 @@ class Screen:
         self.x = self.y = 0
         self.wait = False  # the last column was written: the next character wraps
         self.modes = {7, 25}
-        self.keypad = self.keyboard = self.shape = 0
+        self.keypad = self.shape = 0
+        self.keyboards = [0, 0]  # each of the two screens has its own flags
         self.looks = self.link = ""
-        self.colours = {}
+        self.colours = {}  # those a program changed: 0 to 255, "10" the text's, "11" the ground's, "12" the cursor's
         self.region = None
+
+    @property
+    def keyboard(self):
+        return self.keyboards[1049 in self.modes]
 
     def blank(self, looks):
         return [(" ", looks, "")] * self.cols
 
     def text(self):
         return ["".join(cell[0] for cell in row).rstrip() for row in self.cells]
+
+    def seen(self):
+        """All that a person or a program could tell from another screen."""
+        rows = [[(c, ground(looks, True), link) if c == " " else (c, looks, link) for c, looks, link in row] for row in self.cells]
+        return rows, self.x, self.y, self.modes, self.keypad, self.keyboard, self.shape, self.colours
 
     def up(self, top, bottom, count):
         for _ in range(abs(count)):
@@ -141,7 +170,7 @@ class Screen:
                 self.cells = [self.blank("") for _ in range(self.rows)]
             return
         if args[:1] == "=" and final == "u" and args.endswith(";1"):
-            self.keyboard = int(args[1:-2])
+            self.keyboards[1049 in self.modes] = int(args[1:-2])
             return
         if space and final == "q":
             self.shape = int(args)
@@ -159,10 +188,8 @@ class Screen:
             count = numbers[0] if final == "X" else self.cols - self.x
             if final == "K" and args or count < 1 or self.x + count > self.cols:
                 raise Bad("CSI %s%s in column %d" % (args, final, self.x + 1))
-            ground = "" if not self.looks else ";".join(
-                re.findall(r"(?:^|;)(4[0-7]|10[0-7]|48;5;\d+|48;2;\d+;\d+;\d+)(?=;|$)", self.looks))
             for x in range(self.x, self.x + count):
-                self.cells[self.y][x] = (" ", ground, "")
+                self.cells[self.y][x] = (" ", ground(self.looks), "")
         elif final == "r":
             self.region = None if not args else (numbers[0] - 1, numbers[1] - 1)
             if self.region and not 0 <= self.region[0] < self.region[1] < self.rows:
@@ -177,14 +204,14 @@ class Screen:
         if number == "8" and rest.startswith(";"):
             self.link = rest[1:]
         elif number in ("10", "11", "12") and re.fullmatch(r"#[0-9a-f]{6}", rest):
-            self.colours[int(number) + 100] = rest
+            self.colours[number] = rest
         elif number == "4" and re.fullmatch(r"\d{1,3};#[0-9a-f]{6}", rest):
             index, _, colour = rest.partition(";")
             self.colours[int(index)] = colour
         elif number == "104" and not rest:
-            self.colours = {key: colour for key, colour in self.colours.items() if key > 100}
+            self.colours = {key: colour for key, colour in self.colours.items() if key in ("10", "11", "12")}
         elif number in ("110", "111", "112") and not rest:
-            self.colours.pop(int(number), None)
+            self.colours.pop(number[0::2] if number != "111" else "11", None)
         else:
             raise Bad("OSC %r" % text)
 
@@ -293,7 +320,10 @@ class Client:
         self.screen.apply(payload[32:])
         self.frames.append((time.monotonic(), number, len(payload)))
         if self.ack:
-            self.send(ACK, struct.pack("<I", number))
+            try:
+                self.send(ACK, struct.pack("<I", number))
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # it is over; what was sent before that is still read
 
     def until(self, condition, timeout=5.0, what=None):
         """Reads until the condition (of this client) is true. An error when it does not become so in time."""
@@ -341,6 +371,31 @@ class Client:
     def close(self):
         self.sock.close()
         self.closed = True
+
+    def ends(self, timeout=5.0):
+        """Reads until the session is over, and leaves as a client does: what END said."""
+        self.until(lambda c: c.end is not None, timeout, "no END")
+        self.close()
+        return self.end
+
+    def again(self, path, **more):
+        """The same client connects again, after its connection is lost; more than once, as a keeper that died takes
+        a moment to be replaced."""
+        cols, rows, cid = self.screen.cols, self.screen.rows, self.cid
+        for wait in 0, 0.05, 0.2, 0.5, 1:
+            time.sleep(wait)
+            self.sock.close()
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.connect(path)
+            try:
+                self.begin(cols, rows, True, self.ack, cid=cid, **more)
+                while not self.welcome and not self.closed:
+                    self.step(1)
+            except (BrokenPipeError, ConnectionResetError):
+                continue
+            if self.welcome:
+                return self
+        raise AssertionError("no way back: %s" % (self.error or "closed"))
 
 
 PUPPET = """
@@ -432,9 +487,14 @@ class Session:
             self.program.begin()
 
     def client(self, *args, **more):
+        """A client; viewer: of the socket for those that may only watch."""
         path = self.view if more.pop("viewer", False) else self.path
         self.clients.append(Client(path, *args, **more))
         return self.clients[-1]
+
+    def keeper(self):
+        """The process ID of the keeper."""
+        return self.state()["keeper"]
 
     def state(self):
         """What the parent knows of the session."""

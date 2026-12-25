@@ -7,7 +7,7 @@ import struct
 import unittest
 import zlib
 
-from client import KPICTURE, PICTURE, PLACEHOLDER, SANITIZED, Session
+from client import KPICTURE, PICTURE, PLACEHOLDER, SANITIZED, Session, status
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -372,9 +372,9 @@ class Pictures(unittest.TestCase):
 
     def test_resized(self):
         """The window becomes narrower and wide again: no cell of the picture shows another part of it."""
-        self.said("12345" + kitty("a=T,f=100,i=7,c=10,r=2", png(27, 36)))
+        self.said("0123456789abcde" + kitty("a=T,f=100,i=7,c=10,r=2", png(27, 36)))
         number = block(self.cells())[0]
-        for cols, rows in ((12, 24), (9, 5), (80, 24), (40, 3), (80, 24)):
+        for cols, rows in ((22, 24), (20, 5), (80, 24), (40, 4), (80, 24)):
             self.client.resize(cols, rows)
             self.client.until(lambda c: (c.screen.cols, c.screen.rows) == (cols, rows))
             for cell in self.cells().values():
@@ -444,13 +444,7 @@ class Limit(unittest.TestCase):
             for i in range(20):
                 s.program.said("\033[H" + "".join("\033_Ga=p,i=1,q=2,c=%d,r=%d\033\\" % (j % 80 + 1, j % 24 + 1) for j in range(1000)), 60)
             c.quiet()
-            self.assertLess(memory(s.state()["keeper"]), 40 << 20 if not SANITIZED else 100 << 20)
-
-
-def memory(process):
-    """What a process has written to of its memory, in bytes."""
-    with open("/proc/%d/status" % process) as f:
-        return next(int(line.split()[1]) << 10 for line in f if line.startswith("RssAnon"))
+            self.assertLess(status(s.keeper(), "RssAnon"), 40 << 20 if not SANITIZED else 100 << 20)
 
 
 if __name__ == "__main__":
