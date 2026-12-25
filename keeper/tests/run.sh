@@ -50,6 +50,7 @@ run plain ut-keeper ut-attach "--sandbox full"
 run sanitized ut-keeper-san ut-attach-san "--sandbox off"
 once fuzz-view ../obj-san/fuzz-view "$seconds"
 once fuzz python3 fuzz.py "$seconds"
+once fuzz-attach python3 fuzz-attach.py "$seconds"
 
 [ $bad = 0 ] || exit 1
 [ -n "$OUT" ] || rm -rf "$out"

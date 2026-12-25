@@ -123,6 +123,14 @@ class Screen:
                 self.cells.pop(bottom)
                 self.cells.insert(top, self.blank(""))
 
+    def split(self, x):
+        """Half of a wide character is written over: the other half is blank."""
+        row = self.cells[self.y]
+        if row[x][0] == "" and x:
+            row[x - 1] = (" ", ground(row[x - 1][1]), "")
+        if x + 1 < self.cols and row[x + 1][0] == "":
+            row[x + 1] = (" ", ground(row[x + 1][1]), "")
+
     def put(self, char):
         w = width(char)
         if w == 0:
@@ -134,6 +142,7 @@ class Screen:
             old = self.cells[self.y][x]
             self.cells[self.y][x] = (old[0] + char, old[1], old[2])
             if char == "\ufe0f" and x + 1 < self.cols and self.cells[self.y][x + 1][0] != "":  # an emoji of two cells
+                self.split(x + 1)
                 self.cells[self.y][x + 1] = ("", old[1], old[2])
                 self.x, self.wait = min(x + 2, self.cols - 1), x + 2 >= self.cols
             return
@@ -145,8 +154,10 @@ class Screen:
                 self.up(0, self.rows - 1, 1)
                 self.y -= 1
             self.x, self.y, self.wait = 0, self.y + 1, False
+        self.split(self.x)
         self.cells[self.y][self.x] = (char, self.looks, self.link)
         if w == 2 and self.x + 1 < self.cols:
+            self.split(self.x + 1)
             self.cells[self.y][self.x + 1] = ("", self.looks, self.link)
         self.x += w
         if self.x >= self.cols:
