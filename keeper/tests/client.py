@@ -36,6 +36,13 @@ def status(process, field):
     raise KeyError(field)
 
 
+def cpu(process):
+    """The seconds of processor time it has had."""
+    with open("/proc/%d/stat" % process) as f:
+        words = f.read().rpartition(")")[2].split()
+    return (int(words[11]) + int(words[12])) / os.sysconf("SC_CLK_TCK")
+
+
 def widths():
     """The keeper's own table: which block of 128 characters a character is in, and what these blocks say."""
     with open(os.path.join(HERE, "..", "gen", "width.h")) as f:

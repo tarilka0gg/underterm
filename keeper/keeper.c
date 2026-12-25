@@ -4,7 +4,8 @@
  * waits for anything else. What it cannot write now stays where it is until
  * poll says it can, and of every such place it is known how much it holds:
  *
- *   what a client sent       one message (1 MiB) and what came with it (64 KiB)
+ *   what a client sent       one message (1 MiB) and what came with it (64 KiB);
+ *                            2 MiB of input that waits for the program
  *   what is for a client     256 KiB of answers and one message (16 MiB); of
  *                            the screen never more than the next frame
  *   what is for the program  1 MiB, then only a little more is taken of every
@@ -46,6 +47,7 @@ enum {
 	OUTFULL = 256 << 10,     /* so much not sent yet: nothing more is answered */
 	INPUTFULL = 1 << 20,     /* so much not read by the program: no more is taken */
 	INPUTLITTLE = 64 << 10,  /* ... but this, of those who did not fill it */
+	INFULL = 2 * CLIENTMSG,  /* ... and so much is kept here, to get at the ACKs behind it */
 	ROWSFULL = 4 << 20,      /* a ROWS message ends here */
 	MOSTROWS = 2000,
 	MOSTHITS = 1000,
@@ -95,8 +97,10 @@ typedef struct {
 	int toldend;             /* it had END: it may still ask, but that is all */
 	Find *find;              /* a search that is going on, */
 	uint32_t findnumber;     /* ... as the client calls it */
-	int held;                /* its next message has to wait: the kind, */
-	size_t heldsize;         /* ... and how long it is */
+	int stuck;               /* its next message has to wait until its answer has room: the kind */
+	int held;                /* input that waits for the program: the kind of the first message, */
+	size_t heldsize;         /* ... and how long that is; */
+	size_t kept;             /* all of it is at the beginning of in */
 	int eof;
 	double since;            /* when it came, or began to leave */
 	char name[128];
@@ -759,6 +763,12 @@ message(Client *c, int kind, unsigned char *p, size_t n, double t)
 	return "a message that is too long or too short";
 }
 
+static int
+isinput(int kind)
+{
+	return kind == M_INPUT || kind == M_PASTE;
+}
+
 /* Whether a message of n bytes has to wait until there is room for what it
  * brings. (Somebody who types does not wait for one who pasted a book.) */
 static int
@@ -766,41 +776,71 @@ mustwait(const Client *c, int kind, size_t n)
 {
 	const Peer *of = c->peer;
 
-	if (kind == M_INPUT || kind == M_PASTE)
-		return of && core_waiting() > INPUTFULL &&
+	if (isinput(kind))
+		return of && !over && core_waiting() > INPUTFULL &&
 			n + (core_given() < of->end ? of->waiting : 0) > INPUTLITTLE;
 	if ((kind == M_ROWS || kind == M_PICTURE) && cost > COSTTIME)
 		return 1;
 	return kind != M_ACK && pending(c) > OUTFULL;
 }
 
-/* The whole messages in p, in their order. How many bytes that were. */
+/* Whether this client has something that could go on now. */
+static int
+cango(const Client *c)
+{
+	return (c->held && !mustwait(c, c->held, c->heldsize)) || (c->stuck && !mustwait(c, c->stuck, 0));
+}
+
+/* Whether more is to be read of it. */
+static int
+listens(const Client *c)
+{
+	return !c->leaving && !c->eof && !c->stuck && (!c->held || c->in.n < INFULL);
+}
+
+/*
+ * The whole messages in p, in their order. What cannot be done yet is moved
+ * to the front: how many bytes that is. Input may have to wait for the
+ * program, but what comes behind it does not: a client whose ACKs and PINGs
+ * waited too would see nothing more, and take the connection for lost.
+ */
 static size_t
 messages(Client *c, unsigned char *p, size_t n, double t)
 {
 	const char *wrong;
-	size_t done = 0;
+	size_t at, kept;
 	uint32_t len;
+	int kind;
 
-	c->held = 0;
-	while (!c->leaving && n - done >= 4) {
-		len = get32(p + done);
+	if (!c->held || cango(c))
+		c->held = c->kept = 0;
+	c->stuck = 0;
+	for (at = kept = c->kept; !c->leaving && n - at >= 4; at += 4 + len) {
+		len = get32(p + at);
 		if (len < 1 || len > CLIENTMSG) {
 			complain(c, "a message that is too long or too short", NULL, t);
 			break;
 		}
-		if (n - done - 4 < len)
+		if (n - at - 4 < len)
 			break;
-		if (mustwait(c, p[done + 4], len)) {
-			c->held = p[done + 4];
-			c->heldsize = len;
+		kind = p[at + 4];
+		if (isinput(kind) && (c->held || mustwait(c, kind, len))) {
+			if (!c->held) {
+				c->held = kind;
+				c->heldsize = len;
+			}
+			memmove(p + kept, p + at, 4 + len);
+			kept += 4 + len;
+		} else if (mustwait(c, kind, len)) {
+			c->stuck = kind;
 			break;
-		}
-		if ((wrong = message(c, p[done + 4], p + done + 5, len - 1, t)))
+		} else if ((wrong = message(c, kind, p + at + 5, len - 1, t))) {
 			complain(c, wrong, NULL, t);
-		done += 4 + len;
+		}
 	}
-	return done;
+	c->kept = kept;
+	memmove(p + kept, p + at, n - at);
+	return kept + n - at;
 }
 
 static void
@@ -811,7 +851,7 @@ listen_(Client *c, double t)
 	/* (descriptors a client sends along are never taken) */
 	struct msghdr m = { .msg_iov = &v, .msg_iovlen = 1 };
 	ssize_t r = recvmsg(c->fd, &m, MSG_DONTWAIT);
-	size_t done;
+	size_t left;
 
 	if (r < 0 && (errno == EAGAIN || errno == EINTR))
 		return;
@@ -820,9 +860,9 @@ listen_(Client *c, double t)
 		return;
 	}
 	if (!c->in.n) {
-		done = messages(c, buf, r, t);
-		if (done < (size_t)r && !c->leaving)
-			memcpy(buf_more(&c->in, r - done), buf + done, r - done);
+		left = messages(c, buf, r, t);
+		if (left && !c->leaving)
+			memcpy(buf_more(&c->in, left), buf, left);
 		return;
 	}
 	memcpy(buf_more(&c->in, r), buf, r);
@@ -833,13 +873,9 @@ listen_(Client *c, double t)
 static void
 goon(Client *c, double t)
 {
-	size_t done;
-
 	if (!c->in.n || c->leaving)
 		return;
-	done = messages(c, c->in.p, c->in.n, t);
-	c->in.n -= done;
-	memmove(c->in.p, c->in.p + done, c->in.n);
+	c->in.n = messages(c, c->in.p, c->in.n, t);
 	if (!c->in.n) {
 		free(c->in.p);
 		memset(&c->in, 0, sizeof(c->in));
@@ -1289,7 +1325,7 @@ talk(Client *c, double t, int more, double *wait)
 	if (broken) {
 		c->eof = c->leaving = 1;
 		c->out.n = c->off = 0;
-	} else if (c->held && !mustwait(c, c->held, c->heldsize)) {
+	} else if (cango(c)) {
 		*wait = 0; /* there is room now, and poll does not say so */
 	}
 }
@@ -1345,7 +1381,7 @@ loop(void)
 			POLLIN | (parent.off < parent.out.n ? POLLOUT : 0), 0 };
 		for (i = 0; i < LEN(clients); i++) {
 			c = &clients[i];
-			p[2+i] = (struct pollfd){ c->fd, (c->held || c->leaving || c->eof ? 0 : POLLIN) |
+			p[2+i] = (struct pollfd){ c->fd, (listens(c) ? POLLIN : 0) |
 				(c->fd >= 0 && pending(c) ? POLLOUT : 0), 0 };
 		}
 		if (more)
@@ -1380,9 +1416,12 @@ loop(void)
 		for (i = 0, first = turn; i < LEN(clients); i++) {
 			k = (first + i) % LEN(clients);
 			c = &clients[k];
-			/* (POLLHUP and POLLERR come unasked) */
-			if (c->fd >= 0 && !c->leaving && !c->held && !c->eof && p[2+k].revents & ~POLLOUT)
+			/* (POLLHUP and POLLERR come unasked. One that is gone
+			 * while its input waits sends that again if it comes back) */
+			if (c->fd >= 0 && listens(c) && p[2+k].revents & ~POLLOUT)
 				listen_(c, t);
+			else if (c->fd >= 0 && p[2+k].revents & (POLLHUP | POLLERR))
+				c->eof = 1;
 			if (c->fd >= 0)
 				goon(c, t);
 		}

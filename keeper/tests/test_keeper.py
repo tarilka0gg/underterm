@@ -11,7 +11,7 @@ import threading
 import time
 import unittest
 
-from client import (ACK, FOCUS, HELLO, INPUT, KEEPER, LONG, PASTE, PING, PONG, RESIZE, ROWS, SANITIZED, Client, Session,
+from client import (ACK, FOCUS, HELLO, INPUT, KEEPER, LONG, PASTE, PING, PONG, RESIZE, ROWS, SANITIZED, Client, Session, cpu,
                     status)
 
 
@@ -434,6 +434,26 @@ class Pasting(unittest.TestCase):
             c.paste(b"one\r\ntwo\nthree\tfour\033[201~")
             self.assertEqual(s.program.hears(b"four"), b"one\rtwo\rthree\tfour")
             self.assertEqual(s.program.said(), b"")
+
+    def test_never_read(self):
+        """Text that the program does not take waits. Who sent it still sees what is printed, and is answered; and when it
+        goes away nobody goes on looking at it."""
+        with Session("stty raw -echo; while :; do printf 'tick\\r\\n'; sleep 0.02; done", size="80x24") as s:
+            c = s.client(80, 24)
+            c.shows("tick")
+            c.sock.settimeout(5)
+            for _ in range(4):
+                c.paste(b"x" * 900000)
+            c.ask(PING, b"abcd", PONG)
+            count = len(c.frames)
+            c.until(lambda c: len(c.frames) > count + 20)
+            c.find("tick")
+            c.close()
+            time.sleep(0.2)
+            before = cpu(s.keeper())
+            time.sleep(1)
+            self.assertLess(cpu(s.keeper()) - before, 0.3)
+            self.assertEqual(s.state()["clients"], 0)
 
     def test_large(self):
         """More than the terminal takes at once, for a program that reads slowly; keys come after it."""
