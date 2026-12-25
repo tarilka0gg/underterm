@@ -145,15 +145,25 @@ mountempty(void)
 	return NULL;
 }
 
+/* On some systems only root may make namespaces, or be somebody in them. That
+ * a wall is missing then is for a person to decide, not for us. */
 static int
-emptyroot(void)
+nonamespaces(const char *what, int weak)
+{
+	fprintf(stderr, "keeper: sandbox: %s: %s%s\n", what, strerror(errno),
+	        weak ? "" : " (if this system lets no ordinary user have them: --sandbox weak goes on without)");
+	return -1;
+}
+
+static int
+emptyroot(int weak)
 {
 	unsigned uid = geteuid(), gid = getegid();
 	const char *dir;
 	char map[64];
 
 	if (unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS))
-		return fail("namespaces");
+		return nonamespaces("namespaces", weak);
 	if (!(dir = mountempty())) {
 		/* some kernels want an owner for what is mounted: our own ID */
 		snprintf(map, sizeof(map), "%u %u 1\n", uid, uid);
@@ -162,7 +172,7 @@ emptyroot(void)
 		snprintf(map, sizeof(map), "%u %u 1\n", gid, gid);
 		writefile("/proc/self/gid_map", map);
 		if (!(dir = mountempty()))
-			return fail("an empty root");
+			return nonamespaces("an empty root in namespaces of its own", weak);
 	}
 	if (chdir(dir) || syscall(SYS_pivot_root, ".", ".") || umount2(".", MNT_DETACH) || chdir("/"))
 		return fail("pivot_root");
@@ -436,7 +446,7 @@ sandbox_enter(int master, int parent, int level, int selftest)
 			return fail("/");
 		breakoutchild("before (what an ordinary process of this user can do):", master, root, up);
 	}
-	if (!emptyroot())
+	if (!emptyroot(weak))
 		stands("namespaces");
 	else if (!weak)
 		return -1;

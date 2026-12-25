@@ -1267,6 +1267,7 @@ os.execvp(sys.argv[4], sys.argv[4:])
         r = test(*kernel(unshare, unshare, errno.EPERM))
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("sandbox: namespaces: Operation not permitted", r.stderr)
+        self.assertIn("--sandbox weak", r.stderr)  # what a person can do about it
 
 
 if __name__ == "__main__":
