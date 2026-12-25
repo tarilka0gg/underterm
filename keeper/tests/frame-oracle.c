@@ -5,8 +5,9 @@
  * sequences, frames at random points (so what was between them is never
  * seen), random sizes, both screens.
  *
- * frame-oracle [streams] [first seed] [dump]
+ * frame-oracle [streams] [first seed] [dump|test] [recording ...]
  *
+ * With recordings of real programs (bench/recordings) those are the streams.
  * With "dump" it writes for each frame what a terminal has to show after it,
  * a line of JSON each, for the test with xterm.js (frame-xterm.mjs).
  */
@@ -53,11 +54,13 @@ static const char *more[] = {
 
 static Buf out;              /* the frame */
 static int dump;
+static unsigned long long frames, bytes, fed, cut;
 
 /* What the client's own scrollback has to hold: rows by number, and in
  * between how many were left out. */
 static struct { uint32_t row, left; } *held;
 static int nheld, capheld, nothingheld;
+static int justheld; /* ... of them in the frame just made */
 static uint32_t pushed;
 
 /* A cell as it is seen, told apart from frame.c's own idea of it. */
@@ -102,12 +105,14 @@ see(Seen *s, const Glyph *l, int x, int cols, const char *addr, Text *text)
 	if (g.mode & ATTR_WIDE && x + 1 < cols && l[x+1].mode & ATTR_WDUMMY) {
 		s->mode |= ATTR_WIDE;
 		/* that it is wide says as much as U+FE0F */
-		for (i = 0; i + 3 <= n; i++) {
-			if (!memcmp(s->text + i, "\xef\xb8\x8f", 3)) {
-				memmove(s->text + i, s->text + i + 3, n - i - 3);
-				n -= 3;
-				memset(s->text + n, 0, 3);
+		for (i = 0; i + 3 <= n; ) {
+			if (memcmp(s->text + i, "\xef\xb8\x8f", 3)) {
+				i++;
+				continue;
 			}
+			memmove(s->text + i, s->text + i + 3, n - i - 3);
+			n -= 3;
+			memset(s->text + n, 0, 3);
 		}
 	} else if (g.mode & (ATTR_WIDE | ATTR_WDUMMY) || g.u < ' ' || g.u == 0x2028 || g.u == 0x2029) {
 		memset(s->text, 0, sizeof(s->text));
@@ -209,6 +214,7 @@ hold(const FrameInfo *fi, int push)
 {
 	uint32_t since, n, r;
 
+	justheld = 0;
 	if (fi->full)
 		nheld = 0, nothingheld = 1;
 	if (!push || fi->alt)
@@ -223,6 +229,7 @@ hold(const FrameInfo *fi, int push)
 		held[nheld].row = r, held[nheld++].left = 0;
 	pushed = term.gone;
 	nothingheld = 0;
+	justheld = since > 0;
 }
 
 /*
@@ -431,13 +438,16 @@ compare(int seed, int nframe, int push, const FrameInfo *fi, int all)
 	cl_size(&cols, &rows);
 	if (cols != term.col || rows != term.row)
 		fail("%s: size %dx%d", when, cols, rows);
+	if (fi->more && justheld)
+		fail("%s: cut while rows were pushed", when);
 	if ((bad = cl_unclean()))
 		fail("%s: %s", when, bad);
 	if (cl_alt() != (IS_SET(MODE_ALTSCREEN) != 0))
 		fail("%s: alternate screen %d", when, cl_alt());
-	for (y = 0; y < term.row; y++)
+	/* (one that was cut has not come so far) */
+	for (y = 0; y < term.row && !fi->more; y++)
 		rowsame(when, "row", y, term.line[y], cl_row(y));
-	for (y = 0; y + 1 < term.row; y++)
+	for (y = 0; y + 1 < term.row && !fi->more; y++)
 		marksame(when, "row", y, term.line[y], cl_row(y));
 	cl_cursor(&cx, &cy);
 	if (cx != term.c.x || cy != term.c.y)
@@ -456,6 +466,8 @@ compare(int seed, int nframe, int push, const FrameInfo *fi, int all)
 			fail("%s: colour %d is %06x, client %06x", when, i, front.palette[from], f->palette[i]);
 	}
 	if (!push)
+		return;
+	if (fi->more)
 		return;
 	if (cl_histn() != MIN(nheld, HISTSIZE))
 		fail("%s: %d rows in the client's scrollback, not %d", when, cl_histn(), nheld);
@@ -597,7 +609,19 @@ findcheck(int seed)
 		a -= len - 1;
 	}
 	i = 1 + pick(LEN(hits));
-	found = frame_find(text, o - text, matchcase, hits, i, &total);
+	if (pick(2)) {
+		found = frame_find(text, o - text, matchcase, hits, i, &total);
+	} else {
+		/* in pieces */
+		const Hit *h;
+		Find *f = find_new(text, o - text, matchcase, i);
+
+		while (!find_go(f, 1 + pick(2000)))
+			;
+		found = find_hits(f, &h, &total);
+		memcpy(hits, h, found * sizeof(*h));
+		find_free(f);
+	}
 	if (total != all || found != MIN(nwant, i))
 		fail("seed %d: \"%.*s\" found %d of %u times, not %u", seed, (int)(o - text), text, found, total, all);
 	for (i = 0; i < found; i++) {
@@ -702,18 +726,206 @@ feed(const char *s, int n)
 		w = twrite(s + k, n - k, 0);
 }
 
+/* One frame, and all that is checked of it. nframe counts in this session. */
+static void
+oneframe(Shadow *s, int seed, int *nframe, int push, int ended)
+{
+	const char *bad;
+	FrameInfo fi;
+	size_t at;
+	int k, n;
+
+again:
+	out.n = 0;
+	k = frame_make(s, push, &out, &fi);
+	++*nframe;
+	if (fi.cols != term.col || fi.rows != term.row || fi.alt != (IS_SET(MODE_ALTSCREEN) != 0))
+		fail("seed %d frame %d: its header", seed, *nframe);
+	if (fi.epoch != term.epoch || fi.top != term.gone)
+		fail("seed %d frame %d: numbers in its header", seed, *nframe);
+	if (!k && out.n)
+		fail("seed %d frame %d: text, but nothing differs", seed, *nframe);
+	buf_add(&out, "", 1);
+	out.n--;
+	if ((bad = notallowed(out.p, out.n, &at)))
+		fail("seed %d frame %d: at %zu of %zu: %s", seed, *nframe, at, out.n, bad);
+	hold(&fi, push);
+	frames++;
+	cut += fi.more;
+	bytes += out.n;
+	if (dump) {
+		dumpframe(seed, *nframe, push, &fi);
+		return;
+	}
+	if (k && fi.full)
+		cl_new(fi.cols, fi.rows);
+	if ((n = cl_write((char *)out.p, out.n)) != (int)out.n)
+		fail("seed %d frame %d: ends in the middle of a character", seed, *nframe);
+	if (getenv("SHOW"))
+		fprintf(stderr, "frame %d: %dx%d gone %u histn %d epoch %u alt %d full %d, held %d, client %d\n",
+		        *nframe, term.col, term.row, term.gone, term.histn, term.epoch, fi.alt, fi.full, nheld, cl_histn());
+	compare(seed, *nframe, push, &fi, ended);
+	/* the rest at once, or some time later */
+	if (fi.more && (ended || pick(2)))
+		goto again;
+}
+
+/* A new session. (tnew is not made to be called twice: hline would take rows
+ * of the one before for its own, were it not for histgen.) */
+static void
+begin(int cols, int rows)
+{
+	unsigned gen = term.histgen;
+
+	tnew(cols, rows);
+	term.histgen = gen + 1;
+	frontreset();
+}
+
+/* Output made up from pieces, and a size that changes. */
+static void
+random_(int seed)
+{
+	static char buf[1 << 16];
+	int i, k, n, len, steps, push, nframe = 0, ended;
+	const char *p;
+	Shadow *s;
+
+	rs = 88172645463325252ULL ^ (seed * 0x9e3779b97f4a7c15ULL);
+	for (i = 0; i < 8; i++)
+		rnd();
+	begin(2 + pick(seed % 3 ? 120 : 12), 1 + pick(seed % 5 ? 40 : 6));
+	framemost = seed % 4 || dump ? 0 : 1 + pick(3000);
+	push = seed % 2 ? 0 : 1 + pick(60);
+	s = shadow_new();
+	steps = 20 + pick(60);
+	for (i = 0; i < steps; i++) {
+		/* some output */
+		for (len = 0, n = 1 + pick(pick(8) ? 6 : 200); n > 0 && len < 60000; n--) {
+			k = pick(100);
+			if (k < 25) {
+				for (k = 1 + pick(pick(3) ? 12 : 120); k > 0; k--)
+					buf[len++] = 0x20 + pick(pick(4) ? 95 : 1);
+				continue;
+			}
+			p = k < 60 ? pieces[pick(LEN(pieces))] : k < 80 ? others[pick(LEN(others))] :
+			    k < 95 ? more[pick(LEN(more))] : "\r\n";
+			memcpy(buf + len, p, strlen(p));
+			len += strlen(p);
+		}
+		feed(buf, len);
+		fed += len;
+		if (!pick(12))
+			tresize(2 + pick(120), 1 + pick(40));
+		ended = i + 1 == steps;
+		if (!pick(3) || ended)
+			oneframe(s, seed, &nframe, push, ended);
+	}
+	for (i = 0; i < 5 && !dump; i++) {
+		rowscheck(seed);
+		findcheck(seed);
+	}
+	shadow_free(s);
+}
+
+/* A recording of a real program (bench/recordings), cut anywhere. */
+static void
+recording(const char *name, int seed)
+{
+	static char buf[1 << 20];
+	int cols, rows, kind, i, k, nframe = 0, push;
+	Shadow *s = shadow_new();
+	FILE *f = fopen(name, "rb");
+	unsigned long long before = bytes;
+	uint64_t us, sofar = 0;
+	uint32_t n;
+
+	if (!f || fscanf(f, "utrec 1 %d %d", &cols, &rows) != 2 || fgetc(f) != '\n')
+		fail("%s: no recording", name);
+	rs = 88172645463325252ULL ^ (seed * 0x9e3779b97f4a7c15ULL);
+	for (i = 0; i < 8; i++)
+		rnd();
+	push = seed % 2 ? 0 : 1 + pick(200);
+	framemost = 0;
+	begin(cols, rows);
+	while ((kind = fgetc(f)) != EOF && fread(&us, 8, 1, f) && fread(&n, 4, 1, f)) {
+		if (n > sizeof(buf) || fread(buf, 1, n, f) != n)
+			fail("%s: ends too early", name);
+		if (kind != 'o')
+			continue;
+		fed += n;
+		sofar += n;
+		/* (a long one gets fewer frames) */
+		for (i = 0; i < (int)n; i += k) {
+			k = pick(2) ? (int)n - i : 1 + pick(n - i);
+			feed(buf + i, k);
+			if (!pick(sofar > 1000000 ? 200 : 3))
+				oneframe(s, seed, &nframe, push, 0);
+		}
+	}
+	fclose(f);
+	oneframe(s, seed, &nframe, push, !dump);
+	for (i = 0; i < 5 && !dump; i++) {
+		rowscheck(seed);
+		findcheck(seed);
+	}
+	shadow_free(s);
+	if (!dump)
+		printf("%s: %d frames, %llu bytes, push %d: ok\n", name, nframe, bytes - before, push);
+}
+
+/*
+ * A history that is too large for one frame: rows for a client's own
+ * scrollback are left out, the oldest first, and it is said how many.
+ * kind 0: each cell in a colour of its own; 1: long links; 2: clusters
+ */
+static void
+toolarge(int kind)
+{
+	char s[8192], link[3000];
+	int x, y, n, shown;
+	unsigned left;
+	FrameInfo fi;
+	Shadow *sh = shadow_new();
+
+	begin(172, 43);
+	memset(link, 'a', sizeof(link));
+	for (y = 0; y < HISTSIZE + 43; y++) {
+		for (x = n = 0; x < 160; x++) {
+			if (!kind)
+				n += sprintf(s + n, "\033[38;2;%d;%d;200m\342\226\200", x + 90, y % 156 + 100);
+			else if (kind == 1 && x % 40 == 0)
+				n += sprintf(s + n, "\033]8;;http://%.*s/%d/%d\033\\x\033]8;;\033\\", 1500, link, x, y);
+			else if (kind == 2)
+				n += sprintf(s + n, "e\314\201\314\202\314\203\314\204\314\205\314\206\314\207\314\210");
+		}
+		n += sprintf(s + n, "\r\n");
+		feed(s, n);
+	}
+	out.n = 0;
+	frame_make(sh, INT_MAX, &out, &fi);
+	if (out.n > (4 << 20) + 43 * 30000 || out.n < 3 << 20)
+		fail("a large history (%d): a frame of %zu bytes", kind, out.n);
+	cl_new(172, 43);
+	if (cl_write((char *)out.p, out.n) != (int)out.n)
+		fail("a large history (%d): not taken", kind);
+	shown = cl_histn();
+	for (x = 0; x < 40; x++) /* the first row: ··· n rows not shown here ··· */
+		s[x] = cl_row(-shown)[x].u;
+	s[x] = 0;
+	if (sscanf(s + 4, "%u rows not shown here", &left) != 1 || left + shown - 1 != term.gone)
+		fail("a large history (%d): %d rows, \"%s\", of %u", kind, shown, s + 4, term.gone);
+	for (y = 1; y < shown; y++)
+		rowsame("a large history", "scrollback", -y, HLINE(-y), cl_row(-y));
+	printf("a large history (%s): %d of %u rows in %zu bytes\n", kind ? kind == 1 ? "links" : "clusters" : "colours",
+	       shown - 1, term.gone, out.n);
+	shadow_free(sh);
+}
+
 int
 main(int argc, char **argv)
 {
-	int streams = argc > 1 ? atoi(argv[1]) : 1000, first = argc > 2 ? atoi(argv[2]) : 1;
-	int seed, i, k, n, len, steps, push, nframe, ended;
-	const char *bad;
-	size_t at;
-	unsigned long long frames = 0, bytes = 0, fed = 0;
-	static char buf[1 << 16];
-	const char *p;
-	Shadow *s;
-	FrameInfo fi;
+	int n = argc > 1 ? atoi(argv[1]) : 1000, first = argc > 2 ? atoi(argv[2]) : 1, i;
 
 	if (!setlocale(LC_CTYPE, "C.UTF-8")) {
 		fprintf(stderr, "no UTF-8 locale\n");
@@ -723,75 +935,17 @@ main(int argc, char **argv)
 		return 1;
 	selinit();
 	dump = argc > 3 && !strcmp(argv[3], "dump");
-	for (seed = first; seed < first + streams; seed++) {
-		rs = 88172645463325252ULL ^ (seed * 0x9e3779b97f4a7c15ULL);
-		for (i = 0; i < 8; i++)
-			rnd();
-		tnew(2 + pick(seed % 3 ? 120 : 12), 1 + pick(seed % 5 ? 40 : 6));
-		term.histgen = (seed - first) << 12; /* (hline knows rows of the terminal before by it) */
-		frontreset();
-		push = seed % 2 ? 0 : 1 + pick(60);
-		s = shadow_new();
-		nframe = 0;
-		steps = 20 + pick(60);
-		for (i = 0; i < steps; i++) {
-			/* some output */
-			for (len = 0, n = 1 + pick(pick(8) ? 6 : 200); n > 0 && len < 60000; n--) {
-				k = pick(100);
-				if (k < 25) {
-					for (k = 1 + pick(pick(3) ? 12 : 120); k > 0; k--)
-						buf[len++] = 0x20 + pick(pick(4) ? 95 : 1);
-					continue;
-				}
-				p = k < 60 ? pieces[pick(LEN(pieces))] : k < 80 ? others[pick(LEN(others))] :
-				    k < 95 ? more[pick(LEN(more))] : "\r\n";
-				memcpy(buf + len, p, strlen(p));
-				len += strlen(p);
-			}
-			feed(buf, len);
-			fed += len;
-			if (!pick(12))
-				tresize(2 + pick(120), 1 + pick(40));
-			ended = i + 1 == steps;
-			if (pick(3) && !ended)
-				continue;
-			out.n = 0;
-			k = frame_make(s, push, &out, &fi);
-			nframe++;
-			if (fi.cols != term.col || fi.rows != term.row || fi.alt != (IS_SET(MODE_ALTSCREEN) != 0))
-				fail("seed %d frame %d: its header", seed, nframe);
-			if (!k && out.n)
-				fail("seed %d frame %d: text, but nothing differs", seed, nframe);
-			buf_add(&out, "", 1);
-			out.n--;
-			if ((bad = notallowed(out.p, out.n, &at)))
-				fail("seed %d frame %d: at %zu of %zu: %s", seed, nframe, at, out.n, bad);
-			if (fi.epoch != term.epoch || fi.top != term.gone)
-				fail("seed %d frame %d: numbers in its header", seed, nframe);
-			hold(&fi, push);
-			frames++;
-			bytes += out.n;
-			if (dump) {
-				dumpframe(seed, nframe, push, &fi);
-				continue;
-			}
-			if (k && fi.full)
-				cl_new(fi.cols, fi.rows);
-			if ((n = cl_write((char *)out.p, out.n)) != (int)out.n)
-				fail("seed %d frame %d: ends in the middle of a character", seed, nframe);
-			if (getenv("SHOW"))
-				fprintf(stderr, "frame %d: %dx%d gone %u histn %d epoch %u alt %d full %d, held %d, client %d\n", nframe,
-				        term.col, term.row, term.gone, term.histn, term.epoch, fi.alt, fi.full, nheld, cl_histn());
-			compare(seed, nframe, push, &fi, ended);
-		}
-		for (i = 0; i < 5 && !dump; i++) {
-			rowscheck(seed);
-			findcheck(seed);
-		}
-		shadow_free(s);
+	for (i = 0; i < 3 && argc <= 3; i++)
+		toolarge(i);
+	for (i = 0; i < n; i++) {
+		if (argc > 4)
+			recording(argv[4 + i % (argc - 4)], first + i);
+		else
+			random_(first + i);
 	}
 	buf_free(&out);
-	if (!dump) printf("frame-oracle: %d streams, %llu frames, %llu bytes of output, %llu of frames\n",
-	       streams, frames, fed, bytes);
+	if (!dump)
+		printf("frame-oracle: %d streams, %llu frames (%llu cut), %llu bytes of output, %llu of frames\n",
+		       n, frames, cut, fed, bytes);
 	return 0;
 }

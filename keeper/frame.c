@@ -30,6 +30,9 @@
 /* gstore.c: image cell x of a row as a client gets it, or a blank cell */
 void gr_clientcell(const Glyph *line, int x, Glyph *g);
 
+/* rows for a client's own scrollback in one frame, bytes */
+#define PUSHBYTES (4 << 20)
+
 /* what can be seen of a cell's mode; what can be seen of a blank cell */
 #define LOOKS (ATTR_BOLD | ATTR_FAINT | ATTR_ITALIC | ATTR_UNDERLINE | \
 		ATTR_BLINK | ATTR_REVERSE | ATTR_INVISIBLE | ATTR_STRUCK)
@@ -81,6 +84,8 @@ typedef struct {
 	uint look;
 	uint32_t fg, bg, decor, link;
 } Pen;
+
+size_t framemost;
 
 /* What the client is to get: rows of the scrollback it has not got, before
  * them one that says how many it will not get, and then the screen. */
@@ -1014,9 +1019,10 @@ goeson(const Row *w, const Cell *c)
 }
 
 /* The first rows of the way take the place of those the client shows. Then
- * its screen is full, and each row more moves it up. */
-static void
-putrows(Pen *p, Shadow *s, const Way *q, int notop)
+ * its screen is full, and each row more moves it up. Returns whether it ended
+ * before all was done. */
+static int
+putrows(Pen *p, Shadow *s, const Way *q, int notop, size_t most)
 {
 	int cols = s->cols, rows = s->rows, y, i, on, new, carry = 0, before, clear;
 	Row *r, *w, *next = NULL, **want = work.want, t;
@@ -1045,6 +1051,8 @@ putrows(Pen *p, Shadow *s, const Way *q, int notop)
 	/* does the row above the screen go on in it? (nobody asks without a scrollback) */
 	before = !notop || (!q->left && q->history < term.histn && HLINE(-q->history - 1)[cols-1].mode & ATTR_WRAP);
 	for (y = 0; y < rows; y++, before = on) {
+		if (p->b->n > most && !carry && !q->history)
+			return 1;
 		r = &s->row[y];
 		w = want[y] ? want[y] : r;
 		on = 0;
@@ -1086,6 +1094,53 @@ putrows(Pen *p, Shadow *s, const Way *q, int notop)
 			r->hash = 0;
 		carry = putrow(p, r, w, rows - 1, carry, next ? goeson(w, next->c) : 0, 1, 1);
 	}
+	return 0;
+}
+
+/* All cells of a row, for somebody who has nothing yet. */
+static void
+wholerow(Pen *p, const Row *w)
+{
+	int x, end = p->cols - (w->on == 2);
+
+	while (!w->on && end > 0 && empty(&w->c[end-1]) && w->c[end-1].bg == defaultbg)
+		end--;
+	for (x = 0; x < end; x++) {
+		if (!(w->c[x].look & ATTR_WDUMMY))
+			putcell(p, &w->c[x]);
+	}
+	plain(p);
+}
+
+/* How many of the newest n rows of the scrollback go into PUSHBYTES. */
+static int
+mostrows(int n)
+{
+	static Buf b;
+	Pen p = { .b = &b, .fg = defaultfg, .bg = defaultbg, .decor = DECOR_DEFAULT_COLOR, .cols = term.col };
+	size_t sum = 0;
+	int i, numbers = lastlink != 0;
+	PRow *h;
+
+#if CLUSTERS
+	numbers |= clusters.n > 0;
+#endif
+	/* A byte of a packed row is 16 here at most; not so for links and
+	 * clusters, which are only numbers there. */
+	for (i = 1; i <= n; i++) {
+		h = term.hist[(term.histi + 1 - i + HISTSIZE) % HISTSIZE];
+		sum += 16 * (1 + (h ? h->nbytes : 0));
+	}
+	if (sum < PUSHBYTES && !numbers)
+		return n;
+	for (i = 1, sum = 0; i <= n; i++) {
+		b.n = 0;
+		makerow(&work.spare[0], HLINE(-i), term.col);
+		wholerow(&p, &work.spare[0]);
+		if ((sum += b.n + 16) > PUSHBYTES)
+			return i - 1;
+	}
+	return n;
 }
 
 Shadow *
@@ -1153,13 +1208,13 @@ frame_make(Shadow *s, int push, Buf *out, FrameInfo *fi)
 	}
 	if (push > 0 && !alt) {
 		since = s->first ? term.gone : term.gone - s->pushed;
-		q.history = MIN(since, (uint32_t)MIN(push, term.histn));
+		q.history = mostrows(MIN(since, (uint32_t)MIN(push, term.histn)));
 		q.left = since - q.history;
 		q.history += q.left != 0;
 		s->pushed = term.gone;
 		s->first = 0;
 	}
-	putrows(&p, s, &q, push > 0 && !alt);
+	fi->more = putrows(&p, s, &q, push > 0 && !alt, framemost ? begin + framemost : SIZE_MAX);
 	plain(&p);
 	putmodes(s, out);
 	moveto(&p, term.c.y, term.c.x);
@@ -1190,10 +1245,8 @@ numbered(uint32_t y)
 int
 frame_rows(uint32_t epoch, uint32_t first, uint32_t count, Buf *out)
 {
-	Row *w = &work.spare[0];
 	const Glyph *l;
 	uint32_t n;
-	int x, end;
 
 	if (epoch != term.epoch)
 		return -1;
@@ -1203,18 +1256,32 @@ frame_rows(uint32_t epoch, uint32_t first, uint32_t count, Buf *out)
 
 		if (!(l = numbered(first + n)))
 			continue;
-		makerow(w, l, term.col);
-		end = term.col - (w->on == 2);
-		while (!w->on && end > 0 && empty(&w->c[end-1]) && w->c[end-1].bg == defaultbg)
-			end--;
-		for (x = 0; x < end; x++) {
-			if (!(w->c[x].look & ATTR_WDUMMY))
-				putcell(&p, &w->c[x]);
-		}
-		plain(&p);
-		putstr(out, w->on ? "\v" : "\n");
+		makerow(&work.spare[0], l, term.col);
+		wholerow(&p, &work.spare[0]);
+		putstr(out, work.spare[0].on ? "\v" : "\n");
 	}
 	return 0;
+}
+
+/* The same row, and how many cells of it there are: the rest is blank, and
+ * not filled in (most rows are short). */
+static int
+cellsof(uint32_t y, const Glyph **l)
+{
+	static Glyph *line;
+	static int cols;
+	int back = term.gone - y;
+	PRow *h;
+
+	if (back < 1 || back > term.histn) {
+		*l = numbered(y);
+		return term.col;
+	}
+	if (cols != term.col)
+		line = xrealloc(line, (cols = term.col) * sizeof(Glyph));
+	*l = line;
+	h = term.hist[(term.histi + 1 - back + HISTSIZE) % HISTSIZE];
+	return h ? hunpack(h, line, MIN(h->len, cols)) : 0;
 }
 
 /* What is compared of a character: without its marks, and small if the case
@@ -1231,65 +1298,138 @@ bare(Rune u, int matchcase)
 /*
  * Newest first: backwards through all rows, looking for the text from its
  * end on. As Knuth, Morris and Pratt did it: no cell is looked at twice, and
- * a line that goes on in many rows needs no copy.
+ * a line that goes on in many rows needs no copy. It can be done in pieces,
+ * as a long scrollback takes longer than anybody else should have to wait.
  */
+struct Find {
+	Rune *want;              /* the text, its end first */
+	int *back;               /* so much of it still fits when the next does not */
+	struct { uint32_t row; int end; } *seen; /* the last cells, a ring */
+	int len, matchcase, max;
+	/* how far it is: row y and all after it are done */
+	uint32_t epoch, y, total;
+	int have, at, blanks, found;
+	Hit hits[];
+};
+
+static void
+findbegin(Find *f)
+{
+	f->epoch = term.epoch;
+	f->y = term.gone + term.row;
+	f->have = f->at = f->blanks = f->found = 0;
+	f->total = 0;
+}
+
+Find *
+find_new(const char *text, size_t n, int matchcase, int max)
+{
+	Find *f = xmalloc(sizeof(*f) + max * sizeof(*f->hits));
+	int i, k;
+	Rune u;
+
+	memset(f, 0, sizeof(*f));
+	f->want = xmalloc((n + 1) * sizeof(*f->want));
+	f->back = xmalloc((n + 1) * sizeof(*f->back));
+	f->seen = xmalloc((n + 1) * sizeof(*f->seen));
+	f->matchcase = matchcase;
+	f->max = max;
+	for (; n > 0 && (i = utf8decode(text, &u, n)); text += i, n -= i) {
+		if (widthbits(u) & 3)
+			f->want[f->len++] = bare(u, matchcase);
+	}
+	for (i = 0, k = f->len - 1; i < k; i++, k--)
+		u = f->want[i], f->want[i] = f->want[k], f->want[k] = u;
+	for (f->back[0] = 0, i = 1, k = 0; i < f->len; i++) {
+		while (k > 0 && f->want[i] != f->want[k])
+			k = f->back[k-1];
+		k += f->want[i] == f->want[k];
+		f->back[i] = k;
+	}
+	findbegin(f);
+	return f;
+}
+
+void
+find_free(Find *f)
+{
+	if (!f)
+		return;
+	free(f->want);
+	free(f->back);
+	free(f->seen);
+	free(f);
+}
+
+int
+find_go(Find *f, int cells)
+{
+	const Glyph *l;
+	int i, x, cols = term.col;
+	Rune u;
+
+	if (f->epoch != term.epoch) /* the rows have other numbers now */
+		findbegin(f);
+	/* (every row costs something, an empty one too) */
+	for (; f->len > 0 && (int32_t)(f->y - (term.gone - term.histn)) > 0; cells -= 16) {
+		if (cells <= 0)
+			return 0;
+		x = cellsof(--f->y, &l);
+		if (!l) /* the screen has become smaller */
+			continue;
+		cells -= x;
+		/* (a row that goes on has all its cells; at the end of a line there are no blanks) */
+		if (x < cols || !(l[cols-1].mode & ATTR_WRAP))
+			f->have = 0, f->blanks = 1;
+		while (--x >= 0) {
+			if (l[x].mode & (ATTR_WDUMMY | ATTR_WPAD))
+				continue;
+			u = l[x].mode & ATTR_IMAGE ? ' ' : bare(l[x].u, f->matchcase);
+			if (f->blanks && u == ' ')
+				continue;
+			f->blanks = 0;
+			while (f->have > 0 && u != f->want[f->have])
+				f->have = f->back[f->have-1];
+			if (u != f->want[f->have])
+				continue;
+			f->at = f->at + 1 < f->len ? f->at + 1 : 0;
+			f->seen[f->at].row = f->y;
+			f->seen[f->at].end = x + 1 + ((l[x].mode & ATTR_WIDE) != 0);
+			if (++f->have < f->len)
+				continue;
+			/* all of it: the cell seen first is the one after this in the ring */
+			i = f->at + 1 < f->len ? f->at + 1 : 0;
+			if (f->found < f->max) {
+				f->hits[f->found].row = f->y;
+				f->hits[f->found].col = x;
+				f->hits[f->found++].cells = MIN((uint64_t)(f->seen[i].row - f->y) * cols + f->seen[i].end - x, 65535);
+			}
+			f->total++;
+			f->have = 0;
+		}
+	}
+	return 1;
+}
+
+int
+find_hits(const Find *f, const Hit **hits, uint32_t *total)
+{
+	*hits = f->hits;
+	*total = f->total;
+	return f->found;
+}
+
 int
 frame_find(const char *text, size_t n, int matchcase, Hit *hits, int max, uint32_t *total)
 {
-	Rune u, *want = xmalloc((n + 1) * sizeof(*want));
-	int *back = xmalloc((n + 1) * sizeof(*back));  /* so much of it still fits when the next does not */
-	struct { uint32_t row; int end; } *seen = xmalloc((n + 1) * sizeof(*seen)); /* the last cells, a ring */
-	int len = 0, found = 0, have = 0, at = 0, i, k, x, cols = term.col;
-	int blanks = 0; /* at the end of a line there are none */
-	uint32_t y = term.gone + term.row, oldest = term.gone - term.histn;
-	const Glyph *l;
+	Find *f = find_new(text, n, matchcase, max);
+	const Hit *all;
+	int found;
 
-	*total = 0;
-	for (; n > 0 && (i = utf8decode(text, &u, n)); text += i, n -= i) {
-		if (widthbits(u) & 3)
-			want[len++] = bare(u, matchcase);
-	}
-	for (i = 0, k = len - 1; i < k; i++, k--)
-		u = want[i], want[i] = want[k], want[k] = u;
-	for (back[0] = 0, i = 1, k = 0; i < len; i++) {
-		while (k > 0 && want[i] != want[k])
-			k = back[k-1];
-		k += want[i] == want[k];
-		back[i] = k;
-	}
-	while (len > 0 && y != oldest) {
-		l = numbered(--y);
-		if (!(l[cols-1].mode & ATTR_WRAP))
-			have = 0, blanks = 1;
-		for (x = cols - 1; x >= 0; x--) {
-			if (l[x].mode & (ATTR_WDUMMY | ATTR_WPAD))
-				continue;
-			u = l[x].mode & ATTR_IMAGE ? ' ' : bare(l[x].u, matchcase);
-			if (blanks && u == ' ')
-				continue;
-			blanks = 0;
-			while (have > 0 && u != want[have])
-				have = back[have-1];
-			if (u != want[have])
-				continue;
-			at = at + 1 < len ? at + 1 : 0;
-			seen[at].row = y;
-			seen[at].end = x + 1 + ((l[x].mode & ATTR_WIDE) != 0);
-			if (++have < len)
-				continue;
-			/* all of it: the cell seen first is the one after this in the ring */
-			i = at + 1 < len ? at + 1 : 0;
-			if (found < max) {
-				hits[found].row = y;
-				hits[found].col = x;
-				hits[found++].cells = MIN((uint64_t)(seen[i].row - y) * cols + seen[i].end - x, 65535);
-			}
-			++*total;
-			have = 0;
-		}
-	}
-	free(want);
-	free(back);
-	free(seen);
+	while (!find_go(f, INT_MAX))
+		;
+	found = find_hits(f, &all, total);
+	memcpy(hits, all, found * sizeof(*hits));
+	find_free(f);
 	return found;
 }

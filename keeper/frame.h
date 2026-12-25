@@ -16,6 +16,7 @@ typedef struct {
 	uint16_t cols, rows;
 	uint8_t  alt;             /* the alternate screen is shown */
 	uint8_t  full;            /* made from nothing: the client resets first */
+	uint8_t  more;            /* it was cut (framemost): make another one, though nothing new happened */
 } FrameInfo;
 
 /* What the functions of win.h keep instead of drawing. core.c has the one instance and fills it in, frame.c reads it
@@ -42,8 +43,23 @@ int frame_rows(uint32_t epoch, uint32_t first, uint32_t count, Buf *out);
 /* Where a text occurs in the scrollback and the main screen, newest first. Returns how many hits are in hits. */
 typedef struct { uint32_t row; uint16_t col, cells; } Hit;
 int frame_find(const char *text, size_t n, int matchcase, Hit *hits, int max, uint32_t *total);
+/*
+ * The same in pieces, so that nobody waits for a long scrollback: find_go looks at about so many cells and says whether
+ * it is done. Between two calls the session goes on, and what was found keeps its number (when it does not, the search
+ * begins anew by itself).
+ */
+typedef struct Find Find;
+Find *find_new(const char *text, size_t n, int matchcase, int max);
+int find_go(Find *, int cells);
+int find_hits(const Find *, const Hit **hits, uint32_t *total);     /* how many there are in hits; so far */
+void find_free(Find *);
 
 /* ---- besides the contract ---- */
+
+/* A frame ends after the row with which it has this many bytes, the next one goes on from there with what is on the
+ * screen by then. So on a slow line a large picture does not hold up what comes after it. 0: frames have no such end.
+ * (Rows for a scrollback of the client's own are not cut; of those one frame has 4 MiB at most, the others are left out.) */
+extern size_t framemost;
 
 void buf_add(Buf *, const void *, size_t);
 void buf_free(Buf *);
