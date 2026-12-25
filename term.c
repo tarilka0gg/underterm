@@ -2965,6 +2965,24 @@ tsetchar(Rune u, const Glyph *attr, int x, int y)
 	}
 }
 
+/*
+ * Cells x-1 and x of a row go separate ways: one is cleared, moved or cut off.
+ * A wide character in both of them goes, as in other terminals. Its half left
+ * alone took the cell before it along when it was written over.
+ */
+static void
+tpart(Line l, int x)
+{
+	if (x > 0 && x < term.col && (l[x].mode & ATTR_WDUMMY) && (l[x-1].mode & ATTR_WIDE)) {
+		ushort wrap = l[x].mode & ATTR_WRAP;
+
+		l[x-1].u = ' ';
+		l[x-1].mode &= ~ATTR_WIDE;
+		l[x] = l[x-1];
+		l[x].mode = (l[x].mode & ~ATTR_PROMPT) | wrap;
+	}
+}
+
 void
 tclearregion(int x1, int y1, int x2, int y2)
 {
@@ -3009,6 +3027,8 @@ tclearregion(int x1, int y1, int x2, int y2)
 				}
 			}
 		}
+		tpart(term.line[y], x1);
+		tpart(term.line[y], x2 + 1);
 		gp = term.line[y] + x1;
 		/* the shell clears the row of its prompt as it draws it:
 		 * the mark of the prompt stays */
@@ -3062,6 +3082,8 @@ void tcreateimgplaceholder(uint32_t image_id, uint32_t placement_id, int cols,
 		int y = term.c.y;
 		term.dirty[y] |= 1;
 		USED(y, term.col);
+		tpart(term.line[y], term.c.x);
+		tpart(term.line[y], term.c.x + cols);
 		for (int col = 0; col < cols; ++col) {
 			int x = term.c.x + col;
 			if (x >= term.col)
@@ -3313,6 +3335,8 @@ tdeletechar(int n)
 	size = term.col - src;
 	line = term.line[term.c.y];
 	USED(term.c.y, term.col);
+	tpart(line, dst);
+	tpart(line, src);
 
 	memmove(&line[dst], &line[src], size * sizeof(Glyph));
 	tclearregion(term.col-n, term.c.y, term.col-1, term.c.y);
@@ -3331,6 +3355,8 @@ tinsertblank(int n)
 	size = term.col - dst;
 	line = term.line[term.c.y];
 	USED(term.c.y, term.col);
+	tpart(line, src);
+	tpart(line, term.col - n);
 
 	memmove(&line[dst], &line[src], size * sizeof(Glyph));
 	tclearregion(src, term.c.y, dst - 1, term.c.y);
@@ -4822,6 +4848,8 @@ check_control_code:
 	}
 
 	if (IS_SET(MODE_INSERT) && term.c.x+width < term.col) {
+		tpart(term.line[term.c.y], term.c.x);
+		tpart(term.line[term.c.y], term.col - width);
 		memmove(gp+width, gp, (term.col - term.c.x - width) * sizeof(Glyph));
 		gp->mode &= ~ATTR_WIDE;
 		USED(term.c.y, term.col);
@@ -5380,6 +5408,10 @@ treflow(Line *scr, int col, int row, TCursor *c)
 				d->g[i] = l[i];
 				d->g[i].mode &= ~ATTR_WRAP;
 			}
+			if (i < len && (l[i].mode & ATTR_WDUMMY)) {
+				d->g[i-1].u = ' ';
+				d->g[i-1].mode &= ~ATTR_WIDE;
+			}
 			d->len = i;
 			if (k == cy) {
 				ncy = n-1;
@@ -5566,6 +5598,8 @@ tresize(int col, int row)
 		free(scnd[i]);
 	scnd = xrealloc(scnd, row * sizeof(Line));
 	for (i = 0; i < row; i++) {
+		if (i < minrow && col < term.col)
+			tpart(scnd[i], col);
 		scnd[i] = i < minrow ? xrealloc(scnd[i], col * sizeof(Glyph))
 				     : xmalloc(col * sizeof(Glyph));
 		for (x = i < minrow ? mincol : 0; x < col; x++) {

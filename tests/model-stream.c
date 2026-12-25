@@ -63,6 +63,12 @@ static void dump(unsigned long long *h) {
 	for (y = 0; y < term.row; y++) for (x = term.used[y]; x < term.col; x++) { Glyph *g = &term.line[y][x];
 		if (g->u != ' ' || g->mode || g->bg != defaultbg) { fprintf(stderr, "used %d but cell %d,%d is u %x mode %x\n", term.used[y], x, y, g->u, g->mode); abort(); } }
 #endif
+	/* no half of a wide character stands alone */
+	for (y = 0; y < term.row; y++) for (x = 0; x < term.col; x++) {
+		int second = x + 1 < term.col && (term.line[y][x+1].mode & ATTR_WDUMMY);
+		if (!(term.line[y][x].mode & ATTR_WIDE) != !second || (!x && (term.line[y][0].mode & ATTR_WDUMMY))) {
+			fprintf(stderr, "half a wide character at %d,%d\n", x, y); exit(1); }
+	}
 	for (y = 0; y < term.row; y++) {
 		MIX(term.dirty[y] != 0);
 		for (x = 0; x < term.col; x++) {
