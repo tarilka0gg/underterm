@@ -112,6 +112,10 @@ main(void)
 	expect("found, marks or not", sel.ob.x != -1);
 	tfind(0);
 
+	tnew(2, 2);
+	put("\U0001f600\u200d");
+	expect("a mark where the first character fills the row", has(0, 0, "\U0001f600\u200d"));
+
 	/* through the scrollback and back, at another width */
 	tnew(20, 3);
 	for (i = 0; i < 30; i++)

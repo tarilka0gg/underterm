@@ -4766,14 +4766,14 @@ check_control_code:
 
 		// It's probably a combining char. It joins the cell before
 		// (tjoin), or denotes the row and column of an image character.
-		if (term.c.y <= 0 && term.c.x <= 0)
-			return;
-		else if (term.c.x == 0)
-			gp = &term.line[term.c.y-1][term.col-1];
-		else if (term.c.state & CURSOR_WRAPNEXT)
+		if (term.c.state & CURSOR_WRAPNEXT)
 			gp = &term.line[term.c.y][term.c.x];
-		else
+		else if (term.c.x > 0)
 			gp = &term.line[term.c.y][term.c.x-1];
+		else if (term.c.y > 0)
+			gp = &term.line[term.c.y-1][term.col-1];
+		else
+			return;
 		if (num && (gp->mode & ATTR_IMAGE)) {
 			unsigned diaccount = tgetimgdiacriticcount(gp);
 			if (diaccount == 0)
