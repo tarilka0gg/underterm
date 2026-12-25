@@ -38,7 +38,7 @@ const own = {
 };
 
 let t, colours;
-const seen = { frames: 0, streams: 0, disputed: 0, bytes: 0, joints: 0, lost: 0, links: 0 };
+const seen = { frames: 0, streams: 0, disputed: 0, bytes: 0, joints: 0, lost: 0, links: 0, cut: 0 };
 
 function fail(f, what) {
 	console.error(`seed ${f.seed} frame ${f.frame} (${f.cols}x${f.rows}, push ${f.push}): ${what}`);
@@ -172,7 +172,8 @@ for await (const text of createInterface({ input: process.stdin, crlfDelay: Infi
 		fail(f, `the screen is ${buf.type}`);
 	if (buf.baseY !== (f.alt ? 0 : f.held))
 		fail(f, `${buf.baseY} rows in the scrollback, not ${f.held}`);
-	for (let y = 0; y < f.rows; y++)
+	seen.cut += f.more;
+	for (let y = 0; y < f.rows && !f.more; y++) /* (one that ended early has not all rows) */
 		row(f, 'row', y, buf.getLine(buf.baseY + y), f.screen[y], y + 1 < f.rows && buf.getLine(buf.baseY + y + 1));
 	const main = t.buffer.normal;
 	f.scrollback.forEach((r, i) => {
@@ -203,7 +204,7 @@ for await (const text of createInterface({ input: process.stdin, crlfDelay: Infi
 	if (c !== want)
 		fail(f, `colours ${c}, not ${want}`);
 }
-console.log(`frame-xterm (${table}): ${seen.streams} streams, ${seen.frames} frames, ${seen.bytes} bytes, ` +
+console.log(`frame-xterm (${table}): ${seen.streams} streams, ${seen.frames} frames (${seen.cut} cut), ${seen.bytes} bytes, ` +
 	`${seen.disputed} cells not compared as xterm.js counts them otherwise, ` +
 	`${seen.lost} of ${seen.joints} marks of lines that go on are lost, and ${seen.links} links`);
 process.exit(seen.frames ? 0 : 1);

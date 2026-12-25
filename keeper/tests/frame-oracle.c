@@ -691,10 +691,10 @@ dumpframe(int seed, int nframe, int push, const FrameInfo *fi)
 	size_t i;
 	int y, k;
 
-	printf("{\"seed\":%d,\"frame\":%d,\"push\":%d,\"full\":%d,\"alt\":%d,\"cols\":%d,\"rows\":%d,"
+	printf("{\"seed\":%d,\"frame\":%d,\"push\":%d,\"full\":%d,\"more\":%d,\"alt\":%d,\"cols\":%d,\"rows\":%d,"
 	       "\"x\":%d,\"y\":%d,\"kbd\":%d,\"shape\":%d,\"modes\":{\"appcursor\":%s,\"appkeypad\":%s,"
 	       "\"paste\":%s,\"focus\":%s,\"mouse\":\"%s\",\"sgr\":%s,\"hidden\":%s},\"hex\":\"",
-	       seed, nframe, push, fi->full, fi->alt, fi->cols, fi->rows, term.c.x, term.c.y,
+	       seed, nframe, push, fi->full, fi->more, fi->alt, fi->cols, fi->rows, term.c.x, term.c.y,
 	       tkbdflags(), front.cursorshape, YES(MODE_APPCURSOR), YES(MODE_APPKEYPAD), YES(MODE_BRCKTPASTE),
 	       YES(MODE_FOCUS), front.mode & MODE_MOUSEX10 ? "x10" : front.mode & MODE_MOUSEBTN ? "vt200" :
 	       front.mode & MODE_MOUSEMOTION ? "drag" : front.mode & MODE_MOUSEMANY ? "any" : "none",
@@ -767,7 +767,7 @@ again:
 	bytes += out.n;
 	if (dump) {
 		dumpframe(seed, *nframe, push, &fi);
-		return;
+		goto shown;
 	}
 	if (k && fi.full)
 		cl_new(fi.cols, fi.rows);
@@ -777,6 +777,7 @@ again:
 		fprintf(stderr, "frame %d: %dx%d gone %u histn %d epoch %u alt %d full %d, held %d, client %d\n",
 		        *nframe, term.col, term.row, term.gone, term.histn, term.epoch, fi.alt, fi.full, nheld, cl_histn());
 	compare(seed, *nframe, push, &fi, ended && !fi.more);
+shown:
 	/* the rest at once, or some time later */
 	if (fi.more && (ended || pick(2))) {
 		if (++cuts > 3 * term.row + term.histn + 10)
@@ -810,7 +811,7 @@ random_(int seed)
 	for (i = 0; i < 8; i++)
 		rnd();
 	begin(2 + pick(seed % 3 ? 120 : 12), 1 + pick(seed % 5 ? 40 : 6));
-	framemost = seed % 4 > 1 || dump ? 0 : 1 + pick(3000);
+	framemost = seed % 4 > 1 ? 0 : 1 + pick(3000);
 	push = seed % 2 ? 0 : 1 + pick(60);
 	s = shadow_new();
 	steps = 20 + pick(60);
@@ -862,7 +863,7 @@ recording(const char *name, int seed)
 	for (i = 0; i < 8; i++)
 		rnd();
 	push = seed % 2 ? 0 : 1 + pick(200);
-	framemost = seed % 4 > 1 || dump ? 0 : 1 + pick(60000);
+	framemost = seed % 4 > 1 ? 0 : 1 + pick(60000);
 	if (hostile)
 		hostile = 1 << (2 + pick(12));
 	begin(cols, rows);
