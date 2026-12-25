@@ -25,7 +25,9 @@ enum {
 
 uint16_t diacritic_to_num(uint32_t code); /* ../rowcolumn_diacritics_helpers.c */
 
-enum { NARROW, LEFT, RIGHT };    /* a cell, or which half of a wide character */
+/* A cell, or which half of a wide character. LOST: the other half was written over, and what a terminal shows there
+ * then is its own idea. */
+enum { NARROW, LEFT, RIGHT, LOST };
 
 typedef struct {
 	uint32_t text;           /* a character, or TEXTS + n; 0 in a right half */
@@ -51,7 +53,8 @@ typedef struct {
 typedef struct {
 	int alt;                 /* the alternate screen is shown */
 	unsigned modes;          /* 1 << the place in passed[] */
-	int cursor, keypad, keyboard, shape;
+	int cursor, keypad, shape;
+	int keyboard[2];         /* the flags for keys: each of the two screens has its own */
 	int32_t colour[260];     /* NOCOLOUR, or 0xRRGGBB; 256 the cursor, 258 text, 259 background */
 } State;
 
@@ -237,7 +240,7 @@ scroll(Grid *g, int a, int b, int n)
 		g->row[b - MAX(n, 0)].wraps = 0;
 }
 
-/* Half of a wide character is overwritten: the other half is blank. */
+/* Half of a wide character is overwritten: in a frame the other half is blank then, */
 static void
 split(Row *r, int x, int cols)
 {
@@ -245,6 +248,16 @@ split(Row *r, int x, int cols)
 		clearcells(&r->c[x-1], 1, r->c[x-1].bg);
 	if (r->c[x].half == LEFT && x + 1 < cols)
 		clearcells(&r->c[x+1], 1, r->c[x+1].bg);
+}
+
+/* ... and in the terminal it is not known, so it is written anew. */
+static void
+splitshown(Row *r, int x)
+{
+	if (r->c[x].half == RIGHT && x > 0)
+		r->c[x-1].half = LOST;
+	if (r->c[x].half == LEFT && x + 1 < shown.cols)
+		r->c[x+1].half = LOST;
 }
 
 /* ---- to the terminal ---- */
@@ -402,6 +415,8 @@ wrapshere(int y)
 
 	if (grid.cols != shown.cols || y + 1 >= shown.rows || y + oy + 1 >= grid.rows || !r->wraps)
 		return 0;
+	if (r->wraps == 2 && r[1].c[0].half != LEFT)
+		return 0; /* another one is there now, which would fit */
 	return agreed(&r->c[grid.cols-1]) && agreed(&r[1].c[0]) &&
 		(r->c[grid.cols-1].half != RIGHT || agreed(&r->c[grid.cols-2])) ? r->wraps : 0;
 }
@@ -416,10 +431,10 @@ writecell(int x, int y, const Cell *c, int here)
 		moveto(x, y);
 	ink_(c);
 	saytext(c->text);
-	split(r, x, shown.cols);
+	splitshown(r, x);
 	r->c[x] = *c;
 	if (c->half == LEFT) {
-		split(r, x + 1, shown.cols);
+		splitshown(r, x + 1);
 		r->c[x+1] = *c;
 		r->c[x+1].half = RIGHT;
 		r->c[x+1].text = 0;
@@ -440,7 +455,7 @@ erase(int x, int y, int32_t bg)
 	moveto(x, y);
 	ink_(&c);
 	say("\033[K");
-	split(&shown.row[y], x, shown.cols);
+	splitshown(&shown.row[y], x);
 	clearcells(&shown.row[y].c[x], shown.cols - x, bg);
 	shown.row[y].wraps = 0;
 }
@@ -523,17 +538,20 @@ tellcolours(void)
 static void
 tellmodes(void)
 {
-	int i;
+	int i, on;
 
-	for (i = 0; i < LEN(passed); i++) {
-		if ((state.modes ^ told.modes) >> i & 1)
-			buf_printf(out, "\033[?%d%c", passed[i], state.modes >> i & 1 ? 'h' : 'l');
+	/* off first: any of the mouse's turns all of them off */
+	for (on = 0; on < 2; on++) {
+		for (i = 0; i < LEN(passed); i++) {
+			if ((state.modes ^ told.modes) >> i & 1 && (int)(state.modes >> i & 1) == on)
+				buf_printf(out, "\033[?%d%c", passed[i], on ? 'h' : 'l');
+		}
 	}
 	told.modes = state.modes;
 	if (state.keypad != told.keypad)
 		say((told.keypad = state.keypad) ? "\033=" : "\033>");
-	if (state.keyboard != told.keyboard)
-		buf_printf(out, "\033[=%d;1u", told.keyboard = state.keyboard);
+	if (state.keyboard[state.alt] != told.keyboard[state.alt])
+		buf_printf(out, "\033[=%d;1u", told.keyboard[state.alt] = state.keyboard[state.alt]);
 	if (state.shape != told.shape)
 		buf_printf(out, "\033[%d q", told.shape = state.shape);
 }
@@ -545,10 +563,11 @@ follow(void)
 	if (told.alt == state.alt)
 		return;
 	plain();
-	/* (flags of the keyboard belong to a screen) */
-	if (told.keyboard)
+	/* nothing stays on a screen that is left */
+	if (told.alt != NOWHERE && told.keyboard[told.alt]) {
 		say("\033[=0;1u");
-	told.keyboard = 0;
+		told.keyboard[told.alt] = 0;
+	}
 	say(state.alt ? "\033[?1049h\033[H\033[J" : "\033[?1049l\033[H\033[J");
 	told.alt = view_left->alt = state.alt;
 	cleargrid(&shown);
@@ -746,7 +765,7 @@ csi(const char *p, const char *e, int final)
 	if (private) {
 		if (p != e || final != 'u' || m != 1 || n > 31)
 			return -1;
-		state.keyboard = n;
+		state.keyboard[state.alt] = n;
 		return 0;
 	}
 	if (final == 'q') {
@@ -1149,7 +1168,7 @@ view_repaint(int foreign, Buf *b)
 	int i;
 
 	if (foreign) {
-		told.alt = told.keypad = told.keyboard = told.shape = NOWHERE;
+		told.alt = told.keypad = told.keyboard[0] = told.keyboard[1] = told.shape = NOWHERE;
 		told.modes = ~state.modes & ((1u << LEN(passed)) - 1);
 		for (i = 0; i < LEN(told.colour) && view_left->colours; i++)
 			told.colour[i] = NOWHERE - 1;

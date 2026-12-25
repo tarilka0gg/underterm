@@ -2,6 +2,7 @@
 what is on it; or a bare one, where every byte that ut-attach writes can be looked at."""
 
 import fcntl
+import itertools
 import json
 import os
 import pty
@@ -145,6 +146,51 @@ class Attached(unittest.TestCase):
                 if length == 694:  # (the longer ones are none in this terminal, which has the same limit)
                     n.same(inside)
                 n.outside.until(lambda c: c.screen.text() == inside.screen.text())
+
+    def test_from_one_way_of_the_mouse_to_another(self):
+        """At most one of these modes is on, and in terminals the end of any is the end of all."""
+        with Session(size="80x24") as s, Nested(s) as n:
+            inside = s.client(80, 24)
+            for one, other in itertools.permutations((9, 1000, 1002, 1003), 2):
+                s.program.said("\033[?%dh" % one)
+                inside.until(lambda c: one in c.screen.modes)
+                n.same(inside)
+                s.program.said("\033[?%dh" % other)
+                inside.until(lambda c: other in c.screen.modes)
+                n.same(inside)
+
+    def test_flags_for_keys_belong_to_a_screen(self):
+        """An editor asks for more keys on its screen and leaves: what the shell gets is as before, and the other way round."""
+        with Session(size="80x24") as s, Nested(s) as n:
+            inside = s.client(80, 24)
+            for on in ("\033[?1049h\033[=5u", "\033[?1049l", "\033[?1049h", "\033[=0u\033[?1049l", "\033[=7u", "\033[?1049h", "\033[=3u",
+                       "\033[?1049l", "\033[=0u"):
+                s.program.said(on)
+                inside.quiet(0.05)
+                n.same(inside)
+
+    def test_a_narrow_character_where_a_wide_one_did_not_fit(self):
+        """The wide one went to the next row, and that is where the other one comes, too."""
+        with Session(size="20x5") as s, Nested(s, size="20x5") as n:
+            inside = s.client(20, 5)
+            for text in ("x" * 19 + "漢", "\rn", "\r漢", "\033[2;2Hn"):
+                s.program.said(text)
+                inside.quiet(0.05)
+                n.same(inside)
+
+    def test_half_of_a_wide_character(self):
+        """What is left of one that is written over is not the same in all terminals."""
+        with Session(size="40x5") as s, Nested(s, size="40x5") as n:
+            inside = s.client(40, 5)
+            end = "\033]8;;\033\\\033[m"
+            for wide, looks in itertools.product(("漢", "\u2764\ufe0f"), ("\033[4m", "\033[44m", "\033]8;;http://a\033\\")):
+                for over in " " * 40, looks + " " * 40 + end, "x " * 20, "x\033[2C" * 13:
+                    s.program.said("\033[H" + looks + wide * 20 + end)
+                    inside.quiet(0.03)
+                    n.same(inside)
+                    s.program.said("\033[H" + over)
+                    inside.quiet(0.03)
+                    n.same(inside)
 
     def test_a_thousand_marks_on_a_letter(self):
         with Session(size="80x24") as s, Nested(s) as n:
