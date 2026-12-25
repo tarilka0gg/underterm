@@ -951,7 +951,7 @@ class Far(unittest.TestCase):
                 self.shows(n, "here it is")
                 n.outside.type(b"typed")
                 self.assertEqual(s.program.hears(b"typed"), b"typed")
-                n.outside.until(lambda _: [program(p) for p in processes(n.workers()[0])] == ["ut-attach"] * 2)  # and is not in the way
+                n.outside.until(lambda _: processes(n.workers()[0]) == n.workers())  # the one that passed it on is gone and collected
 
     def test_no_way_there(self):
         for command, said, code in (("echo no such host >&2; exit 3", ["no such host", "ended with status 3"], 255), ("kill -9 $$", ["ended with signal 9"], 255),
