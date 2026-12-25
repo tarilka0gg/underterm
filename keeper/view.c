@@ -89,6 +89,10 @@ static size_t began, body;       /* where in it this frame begins, and what it w
 static void need(uint32_t number);
 static int pictures;
 
+/* what lies over the picture, and is not the session's */
+static Cell *note;               /* a line that says something about the connection, a cell for each column */
+static int notey = NOWHERE;      /* the terminal's row it is in */
+
 /* ---- texts: what does not fit in a number ---- */
 
 static struct { char *s; uint32_t len, next; int used; } *texts;
@@ -389,6 +393,8 @@ wanted(int x, int y)
 	Cell c = blank;
 	uint32_t number;
 
+	if (y == notey)
+		return note[x];
 	x += ox;
 	y += oy;
 	if (x >= grid.cols || y >= grid.rows)
@@ -454,6 +460,8 @@ wrapshere(int y)
 	/* another one is there now, which would fit; or something in the cell that a wide one left free */
 	c.bg = r->c[grid.cols-1].bg;
 	if (r->wraps == 2 && (r[1].c[0].half != LEFT || !same(&r->c[grid.cols-1], &c)))
+		return 0;
+	if (notey != NOWHERE && (y == notey || y + 1 == notey))
 		return 0;
 	return agreed(&r->c[grid.cols-1]) && agreed(&r[1].c[0]) &&
 		(r->c[grid.cols-1].half != RIGHT || agreed(&r->c[grid.cols-2])) ? r->wraps : 0;
@@ -1043,6 +1051,7 @@ view_frame(const unsigned char *p, size_t n, int reset, int cols, int rows, int 
 	int i;
 
 	begin(b);
+	notey = NOWHERE; /* (nothing of it goes into the scrollback) */
 	pushes = push;
 	if (reset) {
 		if (cols != grid.cols || rows != grid.rows)
@@ -1143,6 +1152,17 @@ picturesroom(size_t bytes)
 	}
 }
 
+void
+view_asknew(void)
+{
+	int i;
+
+	for (i = nknown - 1; i >= 0; i--) {
+		if (!known[i].there)
+			droppicture(&known[i]);
+	}
+}
+
 static void
 need(uint32_t number)
 {
@@ -1212,6 +1232,7 @@ view_size(int cols, int rows)
 	static int again;
 
 	setsize(&shown, cols, rows);
+	notey = NOWHERE;
 	if (!again++) {
 		/* as terminals are, and as the program that was here before should have left this one */
 		memset(told.colour, 0xff, sizeof(told.colour)); /* NOCOLOUR */
@@ -1219,6 +1240,40 @@ view_size(int cols, int rows)
 	}
 	inked = 0;
 	atx = aty = NOWHERE;
+}
+
+void
+view_note(const char *text, Buf *b)
+{
+	const unsigned char *p = (const unsigned char *)text;
+	size_t n = text ? strlen(text) : 0, len;
+	uint32_t u;
+	int x;
+
+	if (!text && notey == NOWHERE)
+		return;
+	begin(b);
+	if (text) {
+		if (!(note = realloc(note, shown.cols * sizeof(Cell))))
+			abort();
+		/* where the cursor is not */
+		if (notey == NOWHERE)
+			notey = cy - oy ? 0 : shown.rows - 1;
+		for (x = 0; x < shown.cols; x++) {
+			note[x] = blank;
+			note[x].looks = 1 << 7;
+		}
+		for (x = 1; x < shown.cols - 1 && n > 0; p += len, n -= len) {
+			if (!(len = utf8_rune(p, n, &u)))
+				len = 1;
+			else if (u >= ' ' && u != 0x7f && !(u >= 0x80 && u < 0xa0) && (widthbits(u) & 15) == 1)
+				note[x++].text = u;
+		}
+	} else {
+		notey = NOWHERE;
+	}
+	paint();
+	finish();
 }
 
 void
@@ -1265,6 +1320,7 @@ view_leave(Buf *b)
 	/* (after a frame that was refused the cursor may be out of sight) */
 	int i, x, y, used = MAX(MIN(cy - oy, shown.rows - 1), NOWHERE);
 
+	view_note(NULL, b);
 	out = b;
 	inked = 0;
 	plain();

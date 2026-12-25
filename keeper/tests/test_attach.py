@@ -52,8 +52,9 @@ class Nested:
     def __init__(self, session, size="80x24", options="", path=None, wait="", attach=ATTACH):
         self.session = session
         self.cols, self.rows = map(int, size.split("x"))
-        line = "echo '%s'; stty -a > \"$0\"; %s %s '%s'; code=$?; stty -a | cmp - \"$0\" && echo \"%s: $code\"; %s; read x" % (
-            BEFORE, attach, options, path or session.path, AFTER, wait or ":")
+        where = "'%s'" % (path or session.path) if path != "" else ""
+        line = "echo '%s'; stty -a > \"$0\"; %s %s %s; code=$?; stty -a | cmp - \"$0\" && echo \"%s: $code\"; %s; read x" % (
+            BEFORE, attach, options, where, AFTER, wait or ":")
         self.settings = os.path.join(session.folder, "stty")
         self.terminal = Session(["sh", "-c", line, self.settings], size=size)
         self.outside = self.terminal.client(self.cols, self.rows)
@@ -609,14 +610,31 @@ class Tty:
 class Keeper:
     """A keeper that says what the test wants it to."""
 
-    def __init__(self, **more):
+    def __init__(self, way="--fd", **more):
         self.mine, its = socket.socketpair()
-        self.tty = Tty("--fd", its.fileno(), **more)
+        self.way = None
+        if way == "--from":
+            self.way, theirs = socket.socketpair()
+            socket.send_fds(self.way, [b"K"], [its.fileno()])
+            its.close()
+            its = theirs
+        self.tty = Tty(way, its.fileno(), **more)
         its.close()
+        self.greet()
+
+    def greet(self):
         self.number = 0
         self.mine.settimeout(5)
         self.hello = self.hears()
         self.says(WELCOME, {"v": 1, "id": "0123", "name": "fake", "write": True, "client": 1, "got": 0})
+
+    def anew(self):
+        """The connection breaks, and there is another one."""
+        self.mine.close()
+        self.mine, its = socket.socketpair()
+        socket.send_fds(self.way, [b"K"], [its.fileno()])
+        its.close()
+        self.greet()
 
     def hears(self):
         head = b""
@@ -843,6 +861,221 @@ class Terminals(unittest.TestCase):
                 self.assertEqual(terminal.cells[0][:11], ["\U0001f468" + joiner, "", "\U0001f469" + joiner, "", "\U0001f467", "", *", all"], name)
             finally:
                 k.close()
+
+
+class Far(unittest.TestCase):
+    """The session is on another machine: --via a command, or --from a program that makes the connections."""
+
+    PASS = ("import socket, sys; s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); "
+            "socket.send_fds(socket.socket(fileno=0), [b'K'], [s.fileno()])")  # what `rig session attach --fd 0` does
+
+    def carriers(self, path):
+        """The processes that carry the session at this path."""
+        found = []
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                with open("/proc/%s/cmdline" % pid, "rb") as f:
+                    words = f.read().split(b"\0")
+            except OSError:
+                continue
+            if b"--stdio" in words and path.encode() in words:
+                found.append(int(pid))
+        return found
+
+    def nested(self, s, command=None, **more):
+        command = command or "exec %s --stdio %s" % (ATTACH, s.path)
+        script = os.path.join(s.folder, "via")
+        with open(script, "w") as f:
+            f.write(command)
+        return Nested(s, options='--via "sh %s"' % script, path="", **more)
+
+    def breaks(self, s):
+        for pid in self.carriers(s.path):
+            os.kill(pid, signal.SIGKILL)
+
+    def shows(self, n, *what, timeout=8):
+        n.outside.until(lambda c: all(any(w in row for row in c.screen.text()) for w in what), timeout, "%r is not there" % (what,))
+
+    def test_as_if_it_were_here(self):
+        with Session(size="80x24") as s, self.nested(s) as n:
+            inside = s.client(80, 24)
+            n.same(inside)
+            s.program.said("\033[31mred\033[0m \033[5;5H漢字")
+            inside.quiet(0.05)
+            n.same(inside)
+            n.outside.type(b"typed")
+            self.assertEqual(s.program.hears(b"typed"), b"typed")
+        with Session("read x; exit 7", size="80x24") as s, self.nested(s) as n:
+            n.outside.until(lambda c: 1004 in c.screen.modes)
+            n.outside.type(b"\r")
+            self.assertEqual(n.over(), 7)
+            self.clean(n)
+
+    def test_before_the_session(self):
+        """A greeting on the way, also one that looks a little like a message, and a question for the person."""
+        script = ("echo Welcome to host; printf '\\001\\000\\000\\000\\204\\005\\000'; printf 'password: ' > /dev/tty; stty -echo < /dev/tty; read x < /dev/tty; "
+                  "stty echo < /dev/tty; echo \"$x\" > %s/secret; exec %s --stdio %s")
+        with Session(size="80x24") as s, self.nested(s, script % (s.folder, ATTACH, s.path)) as n:
+            self.shows(n, "password:")
+            n.outside.type(b"pass word\n")
+            s.program.said("\r\nthe session")
+            self.shows(n, "the session")
+            self.assertFalse(any("Welcome" in row or "pass word" in row for row in n.outside.screen.text()))
+            with open(os.path.join(s.folder, "secret")) as f:
+                self.assertEqual(f.read(), "pass word\n")
+            n.outside.type(b"x\x1cd")
+            self.assertEqual(n.over(), 0)
+            self.assertEqual(s.program.hears(b"x"), b"x")
+
+    def test_a_connection_passed_on(self):
+        with Session(size="80x24") as s:
+            with open(os.path.join(s.folder, "pass.py"), "w") as f:
+                f.write(self.PASS)
+            with self.nested(s, "exec python3 -I %s/pass.py %s" % (s.folder, s.path)) as n:
+                s.program.said("here it is")
+                self.shows(n, "here it is")
+                n.outside.type(b"typed")
+                self.assertEqual(s.program.hears(b"typed"), b"typed")
+                n.outside.until(lambda _: [program(p) for p in processes(n.workers()[0])] == ["ut-attach"] * 2)  # and is not in the way
+
+    def test_no_way_there(self):
+        for command, said, code in (("echo no such host >&2; exit 3", ["no such host", "ended with status 3"], 255), ("kill -9 $$", ["ended with signal 9"], 255),
+                                    ("yes", ["it is no session"], 255), ("exec %s --stdio /nowhere/s" % ATTACH, ["/nowhere/s: No such file", "ended with status 1"], 255)):
+            with Session(size="80x24") as s, self.nested(s, command) as n:
+                self.assertEqual(n.over(), code, command)
+                self.shows(n, BEFORE, *said)
+                self.clean(n)
+
+    clean = Attached.clean
+
+    def test_line_breaks(self):
+        """Killed again and again while somebody types and the program writes: every key arrives once, each row is in the
+        scrollback once."""
+        with Session(size="80x24") as s, self.nested(s) as n:
+            s.program.said("ready\r\n")
+            self.shows(n, "ready")
+            typed = b""
+            for i in range(150):
+                key = b"%03d," % i
+                typed += key
+                n.outside.type(key)
+                s.program.print("row %03d\r\n" % i)
+                n.outside.step(0.01)
+                if i % 15 == 7:
+                    self.breaks(s)
+            self.shows(n, "row 149", timeout=15)
+            heard = s.program.hears(b"149,", 10)
+            self.assertEqual(heard, typed)
+            n.outside.quiet(0.3)
+            rows = [re.sub("\033\\[[0-9;]*m", "", row).strip() for row in n.outside.rows(0, 2000)[2]]
+            rows = [row for row in rows if row.startswith("row ")]
+            self.assertEqual(rows, ["row %03d" % i for i in range(150)])
+
+    def test_line_is_dead(self):
+        """Nobody says that it is: the carrier takes nothing and gives nothing."""
+        with Session(size="80x24") as s, self.nested(s) as n:
+            s.program.said("ready\r\n")
+            self.shows(n, "ready")
+            old, = self.carriers(s.path)
+            os.kill(old, signal.SIGSTOP)
+            try:
+                t = time.monotonic()
+                n.outside.type(b"lost?")
+                self.assertEqual(s.program.hears(b"?", 8), b"lost?")
+                self.assertLess(time.monotonic() - t, 4)
+                self.assertGreater(time.monotonic() - t, 1)
+                s.program.said("found")
+                self.shows(n, "found")
+            finally:
+                os.kill(old, signal.SIGKILL)
+            self.assertNotIn(old, self.carriers(s.path))
+
+    def test_what_it_says(self):
+        """A line on the screen says that nothing goes, why, and is gone when it does."""
+        with Session(size="80x24") as s:
+            gate = os.path.join(s.folder, "closed")
+            with self.nested(s, "[ -e %s ] && { echo host is down >&2; exit 1; }; exec %s --stdio %s" % (gate, ATTACH, s.path)) as n:
+                s.program.said("\033[2J\033[Hfirst\r\n" + "\r\n".join("row %d" % i for i in range(22)))
+                self.shows(n, "first", "row 21")
+                inside = s.client(80, 24)
+                inside.quiet(0.1)
+                n.same(inside)
+                open(gate, "w").close()
+                self.breaks(s)
+                n.outside.type(b"meanwhile")
+                self.shows(n, "no answer for", "trying again (host is down)", "ctrl-\\ d leaves")
+                self.shows(n, "no answer for 3 s")
+                self.assertNotIn("first", n.outside.screen.text()[0])
+                os.unlink(gate)
+                self.assertEqual(s.program.hears(b"while"), b"meanwhile")
+                n.same(inside)
+                open(gate, "w").close()
+                self.breaks(s)
+                self.shows(n, "no answer for")
+                n.outside.type(b"lost\x1cd")
+                self.assertEqual(n.over(), 0)
+                self.shows(n, "goes on, but what was typed last did not arrive")
+                self.clean(n)
+
+    def test_from_a_program(self):
+        """The connections come one after the other from somebody who makes them, as an app does."""
+        def connection():
+            c = socket.socket(socket.AF_UNIX)
+            c.connect(s.path)
+            return c
+
+        with Session(size="80x24") as s:
+            ours, theirs = socket.socketpair()
+            t = Tty("--from", theirs.fileno())
+            theirs.close()
+            lines = []
+            try:
+                t.reads(b"no answer for 0 s")
+                for i in range(4):
+                    lines.append(connection())
+                    if i == 2:  # a new one while the old one is still there
+                        lines.append(connection())
+                        socket.send_fds(ours, [b"K"], [lines[-2].fileno()])
+                    socket.send_fds(ours, [b"K"], [lines[-1].fileno()])
+                    s.program.print("line%d " % i)
+                    t.reads(b"line%d" % i)
+                    os.write(t.master, b"%d," % i)
+                    self.assertEqual(s.program.hears(b"%d," % i), (b"typed meanwhile," if i else b"") + b"%d," % i)
+                    if i < 3:
+                        lines[-1].shutdown(socket.SHUT_RDWR)
+                        t.reads(b"no answer for 0 s")
+                        os.write(t.master, b"typed meanwhile,")
+                self.assertEqual(s.program.heard, b"")
+                ours.close()
+                time.sleep(0.2)
+                self.assertIsNone(t.process.poll())  # none will come any more, but there is one
+                lines[-1].shutdown(socket.SHUT_RDWR)
+                t.reads()
+                self.assertEqual(t.process.returncode, 255)
+                self.assertEqual(termios.tcgetattr(t.slave), t.before)
+            finally:
+                t.close()
+
+    def test_picture_asked_for_again(self):
+        """The line broke while a picture was on its way: it comes by the next one."""
+        k = Keeper("--from")
+        try:
+            cell = "\033[1;1H\033[0;38;2;0;0;7m\U0010eeee\u0305\u0305\033[0m".encode()
+            k.frame(cell)
+            while True:
+                kind, data = k.hears()
+                if kind == 9:
+                    break
+            self.assertEqual(data, struct.pack("<I", 7))
+            k.anew()
+            k.frame(cell)
+            while True:
+                kind, data = k.hears()
+                if kind == 9:
+                    break
+            self.assertEqual(data, struct.pack("<I", 7))
+        finally:
+            k.close()
 
 
 class Start(unittest.TestCase):

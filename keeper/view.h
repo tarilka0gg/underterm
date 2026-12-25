@@ -33,6 +33,10 @@ void view_pictures(void (*want)(uint32_t number));
 int view_frame(const unsigned char *p, size_t n, int reset, int cols, int rows, int push, Buf *out);
 /* A PICTURE message, without its kind. */
 int view_picture(const unsigned char *p, size_t n, Buf *out);
+/* Another connection: what was asked for in the old one and did not come is asked for once more. */
+void view_asknew(void);
+/* A line about the connection over the picture, or (NULL) none any more. The next frame takes it away as well. */
+void view_note(const char *text, Buf *out);
 /* Everything again: the terminal has another size now, or (foreign) another program was at it. */
 void view_repaint(int foreign, Buf *out);
 /* Everything as it was, the cursor in a free row. */

@@ -3,6 +3,17 @@
  *
  *   ut-attach [options] [ID|NAME|PATH]
  *   ut-attach [options] --fd N        the connection is descriptor N already
+ *   ut-attach [options] --via COMMAND the session is on another machine, and the command leads there:
+ *                                       ssh host ut-attach --stdio ID
+ *                                       ssh host rig session attach NAME SESSION --stdio
+ *                                       rig session attach NAME SESSION --fd 0
+ *   ut-attach [options] --from N      for a program that makes the connections itself (an app on a phone)
+ *   ut-attach --stdio [ID|NAME|PATH]  the other end of such a line: no terminal, the session goes to stdout and
+ *                                     comes from stdin
+ *
+ * A line to another machine breaks, and often nobody says so. With --via and --from this is looked after: another
+ * connection is made for as long as it takes, what is typed meanwhile arrives then, once, and the screen says what is
+ * going on.
  *
  * Ctrl-\ and then d leaves it, and it goes on; Ctrl-\ twice types one.
  *
@@ -54,15 +65,26 @@ enum {
 #define ESCTIME 25              /* after an ESC, for the rest of a key */
 #define STRINGTIME 500          /* for the rest of an answer that came late */
 #define LEAVETIME 2000          /* for the terminal to take the last bytes */
+/* on a line to another machine */
+#define QUIET 5000              /* nothing was heard for so long: ask whether anybody is there */
+#define SILENT 2000             /* an answer is due for so long, or for 6 times the way there and back: the line is dead */
+#define ANSWER 10000            /* ... for so long in any case */
+#define MEASURE 10000           /* how old the time there and back may be, when something is typed */
+#define TELL 700                /* a break that is over sooner is not worth a word */
+#define TELLDUE 3000            /* nor is an answer that comes sooner */
+#define NOISE (64 << 10)        /* what a command may say before the session does */
 
 static struct {
 	const char *path;        /* NULL: there is only the descriptor */
+	const char *via;         /* a command that leads there: its input and output, or a descriptor that it passes on */
+	int from;                /* a socket on which each connection comes as a descriptor; -1: none */
+	int stdio;               /* no terminal: only carry the session's bytes */
 	int fd;
 	int view, clipboard;
 	int push;
 	int pictures;            /* -1: find out */
 	const char *name;
-} opt = { .fd = -1, .push = 1000, .pictures = -1 };
+} opt = { .from = -1, .fd = -1, .push = 1000, .pictures = -1 };
 
 static int tty = -1;
 static struct termios saved;
@@ -78,7 +100,21 @@ static struct {
 	uint32_t ack;            /* a frame to be acknowledged when the terminal has taken it */
 	int tries;
 	double again;            /* when to try once more; 0: it is there */
-} con = { .fd = -1 };
+	/* for a line to another machine */
+	pid_t pid;               /* the command that carries it; 0: none */
+	int err;                 /* what the command says besides */
+	int alone;               /* it is a session of its own, without this terminal */
+	double began;            /* when this attempt began */
+	double took;             /* how long one took that worked */
+	double heard;            /* when anything came last */
+	double due;              /* since when an answer is; 0: none */
+	double pinged;           /* when the PING was sent that waits for its answer; 0: none does */
+	double measured, rtt;    /* the way there and back, and when that was found out */
+	int hasty;               /* how often it was taken for dead since the last answer to a PING */
+	double lost;             /* since when there is none; 0: there is one */
+	char why[160];           /* the last that the command said */
+} con = { .fd = -1, .err = -1 };
+static int begun;                /* the terminal is ours, and shows the session */
 static char cid[33];
 static Buf unsure;               /* INPUT and PASTE messages not known to have arrived */
 static uint32_t serial;
@@ -185,6 +221,13 @@ saysafe(const char *s)
 	}
 }
 
+/* Whether there is a connection, and nothing says that it may be dead. */
+static int
+well(void)
+{
+	return con.ready && (!con.due || now() - con.due < SILENT / 2);
+}
+
 /* What the worker turned on besides what view.c knows of. */
 #define ON "\033[>0u\033[22;2t\033[?1004h\033[?2004h"
 #define OFF "\033[?2004l\033[?1004l\033[23;2t\033[<1u"
@@ -196,8 +239,13 @@ leave(const char *what, const char *more, int code)
 	/* the rest of a sequence that was cut off would be in the way */
 	flushtty(LEAVETIME);
 	ttyoff = ttyout.n = 0;
-	view_leave(&ttyout);
-	buf_printf(&ttyout, OFF);
+	/* (a command whose line is well ends by itself, after what was typed last is through) */
+	if (con.pid > 0 && !well())
+		kill(con.alone ? -con.pid : con.pid, SIGTERM);
+	if (begun) {
+		view_leave(&ttyout);
+		buf_printf(&ttyout, OFF);
+	}
 	if (what) {
 		buf_printf(&ttyout, "[");
 		saysafe(what);
@@ -223,6 +271,26 @@ tell(int kind, const void *p, size_t n)
 	msg_end(&con.out, at);
 }
 
+/* Whether the session is on another machine, for all we know. */
+static int
+far(void)
+{
+	return opt.via || opt.from >= 0;
+}
+
+static void
+ping(void)
+{
+	static uint32_t n;
+	unsigned char b[4];
+
+	put32(b, ++n);
+	tell(M_PING, b, 4);
+	con.pinged = now();
+	if (!con.due)
+		con.due = con.pinged;
+}
+
 /* Input: kept until a frame says that it arrived. */
 static void
 tellinput(int kind, const unsigned char *p, size_t n)
@@ -237,8 +305,15 @@ tellinput(int kind, const unsigned char *p, size_t n)
 	add(&unsure, head, 4);
 	add(&unsure, p, n);
 	msg_end(&unsure, at);
-	if (con.ready)
-		add(&con.out, unsure.p + at, unsure.n - at);
+	if (!con.ready)
+		return;
+	add(&con.out, unsure.p + at, unsure.n - at);
+	if (!far())
+		return;
+	if (!con.due)
+		con.due = now();
+	if (!con.pinged && now() - con.measured > MEASURE)
+		ping();
 }
 
 /* Everything up to this serial did. */
@@ -258,6 +333,24 @@ sendtyped(void)
 {
 	tellinput(M_INPUT, typed.p, typed.n);
 	typed.n = 0;
+}
+
+static void sendout(void);
+
+/* The person leaves: what they typed before that is still for the program. */
+static void
+goaway(void)
+{
+	struct pollfd p = { con.fd, POLLOUT, 0 };
+	double end = now() + LEAVETIME;
+	char why[80] = "goes on";
+
+	sendtyped();
+	for (sendout(); con.ready && con.off < con.out.n && now() < end; sendout())
+		poll(&p, 1, end - now() + 1);
+	if (unsure.n && (!well() || con.off < con.out.n))
+		strcat(why, ", but what was typed last did not arrive");
+	leave(session[0] ? session : "the session", why, 0);
 }
 
 static void
@@ -369,6 +462,10 @@ welcome(const News *n)
 		leave("this is the session itself", NULL, LOST);
 	con.ready = con.first = 1;
 	con.tries = 0;
+	con.took = now() - con.began;
+	con.lost = 0;
+	con.why[0] = '\0';
+	view_asknew();
 	writing = n->write;
 	snprintf(session, sizeof(session), "%s", n->name[0] ? n->name : n->id);
 	if (n->got > 0 && n->got <= serial)
@@ -452,6 +549,11 @@ message(int kind, const unsigned char *p, size_t n)
 		return frame(p, n);
 	if (kind == K_PICTURE)
 		return view_picture(p, n, &ttyout);
+	if (kind == K_PONG && con.pinged) {
+		con.measured = now();
+		con.rtt = con.rtt ? con.rtt * 0.8 + (con.measured - con.pinged) * 0.2 : con.measured - con.pinged;
+		con.pinged = con.due = con.hasty = 0;
+	}
 	if (kind == K_PONG || kind == K_ROWS || kind == K_FOUND)
 		return 0;
 	if (json_read(p, n, newsmember, &news)) {
@@ -483,24 +585,111 @@ message(int kind, const unsigned char *p, size_t n)
 	return r;
 }
 
-static void
-disconnect(void)
-{
-	static const int waits[] = { 0, 250, 500, 1000, 2000 };
+/* ---- the way there ---- */
 
-	close(con.fd);
-	con.fd = -1;
-	con.ready = con.ack = 0;
-	con.in.n = con.out.n = con.off = 0;
-	if (!opt.path || con.tries >= LEN(waits))
-		leave("the connection is lost", session, LOST);
-	con.again = now() + waits[con.tries++];
+/* The command that leads there, begun: it has a socket to us as its input and output. first: it may ask the person
+ * something (ssh does), so it has the terminal as well. Later the terminal is ours, and it has to do without. */
+static void
+carry(int first)
+{
+	int s[2], e[2] = { -1, -1 };
+	sigset_t none;
+
+	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, s) || (!first && pipe2(e, O_CLOEXEC | O_NONBLOCK)) ||
+	    (con.pid = fork()) < 0)
+		leave(opt.via, strerror(errno), LOST);
+	if (!con.pid) {
+		sigemptyset(&none);
+		sigprocmask(SIG_SETMASK, &none, NULL);
+		signal(SIGPIPE, SIG_DFL);
+		signal(SIGTSTP, SIG_DFL);
+		if (!first) {
+			setsid();
+			setenv("SSH_ASKPASS_REQUIRE", "never", 1);
+			dup2(e[1], 2);
+		}
+		dup2(s[1], 0);
+		dup2(s[1], 1);
+		execl("/bin/sh", "sh", "-c", opt.via, (char *)NULL);
+		_exit(127);
+	}
+	close(s[1]);
+	if (e[1] >= 0)
+		close(e[1]);
+	con.fd = s[0];
+	con.err = e[0];
+	con.alone = !first;
+}
+
+/* What the command says besides: its last line is kept, it may be the reason. */
+static void
+complaint(void)
+{
+	char b[512], *line, *e;
+	ssize_t r;
+
+	while (con.err >= 0 && (r = read(con.err, b, sizeof(b) - 1)) != 0) {
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			return;
+		}
+		for (b[r] = '\0', line = b; *line; line = e + strspn(e, "\r\n")) {
+			e = line + strcspn(line, "\r\n");
+			if (e > line)
+				snprintf(con.why, sizeof(con.why), "%.*s", (int)(e - line), line);
+		}
+	}
+	if (con.err >= 0)
+		close(con.err);
+	con.err = -1;
 }
 
 static void
+disconnect(void)
+{
+	static const int waits[] = { 0, 250, 500, 1000, 2000, 4000 };
+	double t = now();
+	char why[80];
+	int st, i;
+
+	close(con.fd);
+	con.fd = -1;
+	complaint();
+	if (con.pid > 0 && !begun) {
+		/* there never was a connection. What the command has to say about it is on the terminal */
+		for (i = 0; i < 100 && waitpid(con.pid, &st, WNOHANG) == 0; i++)
+			poll(NULL, 0, 10);
+		if (i < 100) {
+			con.pid = 0;
+			snprintf(why, sizeof(why), "ended with %s %d", WIFSIGNALED(st) ? "signal" : "status",
+			         WIFSIGNALED(st) ? WTERMSIG(st) : WEXITSTATUS(st));
+			leave(opt.via, why, LOST);
+		}
+	}
+	if (con.pid > 0)
+		kill(con.alone ? -con.pid : con.pid, SIGTERM);
+	con.pid = 0;
+	con.ready = con.ack = 0;
+	con.in.n = con.out.n = con.off = 0;
+	con.due = con.pinged = 0;
+	if (!con.lost)
+		con.lost = t;
+	if (!far() && (!opt.path || con.tries >= LEN(waits) - 1))
+		leave("the connection is lost", session, LOST);
+	/* (an attempt that took its time has waited already) */
+	con.again = MAX(t + waits[MIN(con.tries, LEN(waits) - 1)] - (far() ? t - con.began : 0), t);
+	con.tries++;
+}
+
+/* Another connection. With --from somebody else makes it. */
+static void
 connectagain(void)
 {
-	if ((con.fd = where_connect(opt.path)) < 0) {
+	con.began = con.heard = now();
+	if (opt.via)
+		carry(!begun);
+	else if ((con.fd = where_connect(opt.path)) < 0) {
 		disconnect();
 		return;
 	}
@@ -508,23 +697,89 @@ connectagain(void)
 	say_hello();
 }
 
+/* A connection that came as a descriptor is the one from now on. */
 static void
-hearkeeper(void)
+connected(int fd)
 {
-	static unsigned char buf[READSIZE];
-	ssize_t r = recv(con.fd, buf, sizeof(buf), MSG_DONTWAIT);
+	if (con.fd >= 0)
+		close(con.fd);
+	con.fd = fd;
+	con.ready = con.ack = 0;
+	con.in.n = con.out.n = con.off = 0;
+	con.due = con.pinged = 0;
+	con.again = 0;
+	if (opt.from >= 0)
+		con.began = con.heard = now();
+	say_hello();
+}
+
+/* recv(), and the descriptor that came along, or -1. */
+static ssize_t
+receive(int from, void *buf, size_t size, int *fd)
+{
+	char control[CMSG_SPACE(sizeof(int))];
+	struct iovec v = { buf, size };
+	struct msghdr m = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control) };
+	struct cmsghdr *h;
+	ssize_t r = recvmsg(from, &m, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+
+	*fd = -1;
+	if (r > 0 && (h = CMSG_FIRSTHDR(&m)) && h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS &&
+	    h->cmsg_len == CMSG_LEN(sizeof(int)))
+		memcpy(fd, CMSG_DATA(h), sizeof(int));
+	return r;
+}
+
+/* With --from: the one who makes the connections has another one, or will have none any more. */
+static void
+another(void)
+{
+	char b;
+	int fd;
+	ssize_t r = receive(opt.from, &b, 1, &fd);
+
+	if (fd >= 0) {
+		connected(fd);
+	} else if (!r || (r < 0 && errno != EAGAIN && errno != EINTR)) {
+		if (con.fd < 0)
+			leave("the connection is lost", session, LOST);
+		close(opt.from);
+		opt.from = -1; /* the one there is was the last one */
+	}
+}
+
+/* A shell on the way may greet before it starts the command. All before the session's first message is no part of it. */
+static void
+skipnoise(void)
+{
+	static const char *const begins[] = { "\201{\"v\":", "\217{\"error\":" };
+	unsigned char *at;
+	int i;
+
+	for (i = 0; i < LEN(begins); i++) {
+		if (con.in.n > 4 && (at = memmem(con.in.p + 4, con.in.n - 4, begins[i], strlen(begins[i])))) {
+			cut(&con.in, at - 4 - con.in.p);
+			return;
+		}
+	}
+	if (con.in.n > NOISE)
+		leave(opt.via, "says something, but it is no session", LOST);
+}
+
+/* The messages that came. */
+static void
+understandkeeper(void)
+{
 	size_t done = 0;
 	uint32_t len;
+	int hadready = con.ready;
 
-	if (r < 0 && (errno == EAGAIN || errno == EINTR))
-		return;
-	if (r <= 0) {
-		disconnect();
-		return;
-	}
-	add(&con.in, buf, r);
+	if (opt.via && !con.ready)
+		skipnoise();
 	while (con.in.n - done >= 4) {
 		len = get32(con.in.p + done);
+		if (opt.via && !con.ready && (con.in.n - done < 5 || (con.in.p[done+4] != K_WELCOME && con.in.p[done+4] != K_ERROR)))
+			break; /* noise still */
 		if (len < 1 || len > KEEPERMSG)
 			leave("the keeper said something strange", session, LOST);
 		if (con.in.n - done - 4 < len)
@@ -532,11 +787,128 @@ hearkeeper(void)
 		if (message(con.in.p[done + 4], con.in.p + done + 5, len - 1))
 			leave("the keeper said something strange", session, LOST);
 		done += 4 + len;
+		if (!begun && con.ready && !hadready)
+			break; /* the terminal has to be made ready first */
 	}
 	cut(&con.in, done);
 	if (!con.in.n && con.in.cap > 1 << 20) {
 		free(con.in.p);
 		memset(&con.in, 0, sizeof(con.in));
+	}
+}
+
+static void
+hearkeeper(void)
+{
+	static unsigned char buf[READSIZE];
+	int fd;
+	ssize_t r = receive(con.fd, buf, sizeof(buf), &fd);
+
+	if (fd >= 0 && opt.via && !con.ready) {
+		connected(fd); /* the command only made it */
+		return;
+	}
+	if (fd >= 0)
+		close(fd);
+	if (r < 0 && (errno == EAGAIN || errno == EINTR))
+		return;
+	if (r <= 0) {
+		disconnect();
+		return;
+	}
+	con.heard = now();
+	con.due = con.pinged ? con.heard : 0;
+	add(&con.in, buf, r);
+	understandkeeper();
+}
+
+/* Nobody says that a line is dead. This looks, and returns how long there is nothing to do; -1: until something comes. */
+static double
+watchline(double t)
+{
+	static const int opening[] = { 1000, 1000, 2000, 4000, 4000, 8000, 8000, 15000 };
+	double silent, until;
+
+	if (!far() || con.fd < 0)
+		return -1;
+	if (!con.ready) {
+		if (!begun)
+			return -1; /* (somebody may be typing a password) */
+		until = con.began + MAX(opening[MIN(con.tries, LEN(opening) - 1)], 3 * con.took);
+	} else {
+		silent = MIN(MAX(SILENT, 6 * con.rtt) * (1 << MIN(con.hasty, 4)), ANSWER);
+		if (!con.due)
+			until = con.heard + QUIET;
+		else if (!con.pinged)
+			until = con.due + silent / 4; /* the program may not answer. The keeper always does */
+		else
+			until = con.due + silent;
+	}
+	if (t < until)
+		return until - t;
+	if (con.ready && !con.pinged) {
+		ping();
+	} else {
+		con.hasty += con.ready;
+		disconnect();
+	}
+	return 0;
+}
+
+/* Why nothing happens. Returns how long what it says stays true; -1: until something else happens. */
+static double
+notice(double t)
+{
+	static char had[400];
+	char text[400] = "";
+	double since = con.lost ? con.lost + TELL : con.ready && con.due ? con.due + TELLDUE : 0;
+	int s = (t - con.heard) / 1000;
+
+	if (!far() || !begun)
+		return -1;
+	if (since && t >= since) {
+		snprintf(text, sizeof(text), "[ no answer for %d s%s%s%s%s   ctrl-\\ d leaves, the session goes on ]", s,
+		         con.lost ? ", trying again" : "", con.why[0] ? " (" : "", con.why, con.why[0] ? ")" : "");
+	}
+	if (strcmp(text, had)) {
+		view_note(text[0] ? text : NULL, &ttyout);
+		strcpy(had, text);
+	}
+	return text[0] ? con.heard + 1000 * (s + 1) - t : since ? since - t : -1;
+}
+
+/* ---- without a terminal ---- */
+
+/* The other end of --via: what comes goes on, both ways, until one of the two ends. */
+static int
+stdio(void)
+{
+	static unsigned char b[2][READSIZE];
+	size_t n[2] = { 0, 0 }, off[2] = { 0, 0 };
+	int from[2] = { 0, opt.fd }, to[2] = { opt.fd, 1 }, i;
+	struct pollfd p[4];
+	ssize_t r;
+
+	signal(SIGPIPE, SIG_IGN);
+	for (;;) {
+		for (i = 0; i < 2; i++) {
+			p[2*i] = (struct pollfd){ n[i] ? -1 : from[i], POLLIN, 0 };
+			p[2*i+1] = (struct pollfd){ n[i] ? to[i] : -1, POLLOUT, 0 };
+		}
+		if (poll(p, 4, -1) < 0 && errno != EINTR)
+			return LOST;
+		for (i = 0; i < 2; i++) {
+			if (n[i] && p[2*i+1].revents) {
+				if ((r = write(to[i], b[i] + off[i], n[i] - off[i])) < 0 && errno != EINTR && errno != EAGAIN)
+					return 0;
+				if (r > 0 && (off[i] += r) == n[i])
+					off[i] = n[i] = 0;
+			} else if (!n[i] && p[2*i].revents) {
+				if ((r = read(from[i], b[i], sizeof(b[i]))) == 0 || (r < 0 && errno != EINTR && errno != EAGAIN))
+					return 0;
+				n[i] = MAX(r, 0);
+			}
+		}
 	}
 }
 
@@ -637,7 +1009,7 @@ type(const unsigned char *p, size_t n)
 		return;
 	}
 	if (what == DKEY)
-		leave(session[0] ? session : "the session", "goes on", 0);
+		goaway();
 	if (what == NOKEY) {
 		add(&held, p, n);
 		return;
@@ -871,6 +1243,7 @@ takescreen(void)
 	for (; n > 0; n--)
 		add(&ttyout, "\n", 1);
 	buf_printf(&ttyout, "\033[H\033[J" ON);
+	begun = 1;
 }
 
 static void
@@ -886,7 +1259,7 @@ resized(void)
 	put16(b + 6, ch);
 	if (con.ready)
 		tell(M_RESIZE, b, 8);
-	if (cols != hadcols || rows != hadrows) {
+	if (begun && (cols != hadcols || rows != hadrows)) {
 		view_size(cols, rows);
 		view_repaint(0, &ttyout);
 	}
@@ -898,6 +1271,7 @@ static void
 signalled(int fd)
 {
 	struct signalfd_siginfo si;
+	pid_t pid;
 
 	while (read(fd, &si, sizeof(si)) == sizeof(si)) {
 		if (si.ssi_signo == SIGWINCH) {
@@ -907,7 +1281,11 @@ signalled(int fd)
 			raw();
 			buf_printf(&ttyout, ON);
 			view_repaint(1, &ttyout);
-		} else if (si.ssi_signo != SIGCHLD) {
+		} else if (si.ssi_signo == SIGCHLD) {
+			/* (that the connection is over, the connection says; at the beginning it also looks at the status) */
+			while (begun && (pid = waitpid(-1, NULL, WNOHANG)) > 0)
+				con.pid = pid == con.pid ? 0 : con.pid;
+		} else {
 			leave(session[0] ? session : "the session", "goes on", 128 + si.ssi_signo);
 		}
 	}
@@ -926,39 +1304,83 @@ keywait(double t)
 }
 
 static void
+sooner(double *wait, double ms)
+{
+	if (ms >= 0 && (*wait < 0 || ms < *wait))
+		*wait = ms;
+}
+
+/* The first connection of --via: until somebody answers the terminal is as it was, for ssh's questions and complaints. */
+static void
+firstanswer(int signals)
+{
+	struct pollfd p[2];
+
+	tcsetattr(tty, TCSANOW, &saved);
+	connectagain();
+	while (!con.ready) {
+		sendout();
+		p[0] = (struct pollfd){ con.fd, POLLIN | (con.off < con.out.n ? POLLOUT : 0), 0 };
+		p[1] = (struct pollfd){ signals, POLLIN, 0 };
+		if (poll(p, 2, -1) < 0 && errno != EINTR)
+			leave("poll", strerror(errno), LOST);
+		if (p[1].revents)
+			signalled(signals);
+		if (p[0].revents & ~POLLOUT)
+			hearkeeper();
+	}
+	if (con.pid > 0 && waitpid(con.pid, NULL, WNOHANG) == con.pid)
+		con.pid = 0; /* it had only to make the connection */
+	raw();
+}
+
+static void
 work(int signals)
 {
-	struct pollfd p[3];
+	struct pollfd p[5];
 	unsigned char b[4];
 	double t, wait;
 
 	raw();
 	getsize();
 	ask();
+	writing = !opt.view;
+	if (opt.via)
+		firstanswer(signals);
 	view_size(cols, rows);
 	if (opt.pictures)
 		view_pictures(want);
 	takescreen();
-	con.fd = opt.fd;
-	writing = !opt.view;
-	say_hello();
+	if (opt.via) {
+		understandkeeper(); /* what came with its first word */
+	} else if (opt.from >= 0) {
+		con.lost = con.heard = now();
+		con.again = 0;
+	} else {
+		con.fd = opt.fd;
+		say_hello();
+	}
 	for (;;) {
+		t = now();
+		wait = notice(t);
 		flushtty(0);
 		if (con.ack && ttyoff == ttyout.n && con.ready) {
 			put32(b, con.ack);
 			tell(M_ACK, b, 4);
 			con.ack = 0;
 		}
+		sooner(&wait, watchline(t));
 		sendout();
-		t = now();
-		wait = keywait(t);
-		if (con.fd < 0)
-			wait = wait < 0 ? MAX(con.again - t, 0) : MIN(wait, MAX(con.again - t, 0));
+		sooner(&wait, keywait(t));
+		if (con.fd < 0 && opt.from < 0)
+			sooner(&wait, MAX(con.again - t, 0));
 		p[0] = (struct pollfd){ tty, (unsure.n < UNSUREFULL ? POLLIN : 0) | (ttyoff < ttyout.n ? POLLOUT : 0), 0 };
 		p[1] = (struct pollfd){ con.fd, (ttyout.n - ttyoff < TTYFULL ? POLLIN : 0) |
 			(con.off < con.out.n ? POLLOUT : 0), 0 };
 		p[2] = (struct pollfd){ signals, POLLIN, 0 };
-		if (poll(p, 3, wait < 0 ? -1 : (int)wait + 1) < 0 && errno != EINTR)
+		p[3] = (struct pollfd){ opt.from, POLLIN, 0 };
+		p[4] = (struct pollfd){ con.err, POLLIN, 0 };
+		if (poll(p, 5, wait < 0 ? -1 : (int)wait + 1) < 0 && errno != EINTR)
 			leave("poll", strerror(errno), LOST);
 		if (p[2].revents)
 			signalled(signals);
@@ -969,10 +1391,14 @@ work(int signals)
 		} else if (keywait(now()) == 0) {
 			understand(1);
 		}
-		if (con.fd >= 0 && p[1].revents & ~POLLOUT)
+		if (p[4].revents)
+			complaint();
+		if (con.fd >= 0 && p[1].fd == con.fd && p[1].revents & ~POLLOUT)
 			hearkeeper();
-		else if (con.fd < 0 && now() >= con.again)
+		else if (con.fd < 0 && opt.from < 0 && now() >= con.again)
 			connectagain();
+		if (p[3].revents)
+			another();
 	}
 }
 
@@ -1028,7 +1454,11 @@ usage(void)
 	        "         --pictures yes|no\n"
 	        "         --clipboard     programs may set this terminal's clipboard, if the session allows it\n"
 	        "         --name N        what the others see\n"
-	        "         --fd N          a connection somebody else made\n");
+	        "         --fd N          a connection somebody else made\n"
+	        "         --via COMMAND   a session on another machine: the command's input and output lead there\n"
+	        "                         (ssh host ut-attach --stdio NAME). When the line breaks it is started again\n"
+	        "         --from N        ... with the connections that come over the socket N\n"
+	        "         --stdio         no terminal: only carry the session, for --via\n");
 	exit(2);
 }
 
@@ -1094,11 +1524,18 @@ options(int argc, char **argv)
 		} else if (!strcmp(a, "--clipboard")) {
 			opt.clipboard = 1;
 			continue;
+		} else if (!strcmp(a, "--stdio")) {
+			opt.stdio = 1;
+			continue;
 		}
 		if (!v)
 			usage();
 		if (!strcmp(a, "--fd"))
 			opt.fd = atoi(v);
+		else if (!strcmp(a, "--from"))
+			opt.from = atoi(v);
+		else if (!strcmp(a, "--via"))
+			opt.via = v;
 		else if (!strcmp(a, "--push"))
 			opt.push = MAX(atoi(v), 0);
 		else if (!strcmp(a, "--name"))
@@ -1109,9 +1546,9 @@ options(int argc, char **argv)
 			usage();
 		i++;
 	}
-	if (argc - i > 1 || (argc - i && opt.fd >= 0))
+	if (argc - i > 1 || (argc - i > 0) + (opt.fd >= 0) + (opt.from >= 0) + (opt.via != NULL) > 1 || (opt.stdio && far()))
 		usage();
-	if (opt.fd < 0)
+	if (opt.fd < 0 && !far())
 		opt.path = find(argv[i]);
 }
 
@@ -1125,6 +1562,13 @@ main(int argc, char **argv)
 	pid_t p;
 
 	options(argc, argv);
+	if (opt.stdio) {
+		if (opt.path && (opt.fd = where_connect(opt.path)) < 0) {
+			fprintf(stderr, "ut-attach: %s: %s\n", opt.path, strerror(errno));
+			return 1;
+		}
+		return stdio();
+	}
 	if ((tty = open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK)) < 0 || tcgetattr(tty, &saved)) {
 		fprintf(stderr, "ut-attach: this is for a terminal\n");
 		return 1;
@@ -1133,7 +1577,10 @@ main(int argc, char **argv)
 		fprintf(stderr, "ut-attach: %s: %s\n", opt.path, strerror(errno));
 		return 1;
 	}
-	fcntl(opt.fd, F_SETFD, FD_CLOEXEC);
+	if (opt.fd >= 0)
+		fcntl(opt.fd, F_SETFD, FD_CLOEXEC);
+	if (opt.from >= 0)
+		fcntl(opt.from, F_SETFD, FD_CLOEXEC);
 	if (getrandom(random, sizeof(random), 0) != sizeof(random))
 		return 1;
 	for (i = 0; i < 16; i++)
