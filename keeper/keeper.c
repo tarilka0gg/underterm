@@ -76,7 +76,10 @@ enum {
 #define AFTERTIME 5000          /* after the end, for a client that asks for rows still */
 #define MODETIME 30             /* after output, to look if the terminal shows what is typed */
 #define NOBODYTIME 2000         /* at most, between looks if somebody opened the terminal again */
-#define REDRAWTIME 100          /* for a program to see that it has another size (opt.again) */
+/* After a keeper that died (opt.again) the terminal has a row more */
+#define REDRAWLEAST 100         /* ... for so long at least, */
+#define REDRAWREST 50           /* until the program has drawn and paused so long, */
+#define REDRAWMOST 1000         /* or for so long, if it draws nothing */
 
 /* Who types: kept when the connection is lost, so that it can go on. */
 typedef struct {
@@ -153,8 +156,9 @@ static unsigned long actions;    /* counts what clients do, to know who was last
 /* the size's owner left: it stays until then, unless somebody else acts */
 static double sizeuntil;
 static unsigned long sizeacted;
-/* there was a keeper before this one: until then the terminal has a row more, */
+/* there was a keeper before this one: since then the terminal has a row more */
 static double redraw;
+static double wrote;             /* when the program printed something last */
 
 static struct {
 	Buf in, out;
@@ -1291,8 +1295,12 @@ fit(double t, double *wait)
 	int cols, rows;
 
 	if (redraw) {
-		if (t < redraw) {
-			*wait = least(*wait, redraw - t);
+		double until = redraw + REDRAWMOST;
+
+		if (wrote > redraw)
+			until = MAX(redraw + REDRAWLEAST, MIN(until, wrote + REDRAWREST));
+		if (t < until) {
+			*wait = least(*wait, until - t);
 			return;
 		}
 		redraw = 0;
@@ -1500,7 +1508,8 @@ loop(void)
 			if (r > 0) {
 				everybody(0);
 				looksecret();
-				secretat = ms() + MODETIME;
+				wrote = ms();
+				secretat = wrote + MODETIME;
 			}
 			/* nobody there: the parent will say that the program
 			 * ended, but it may also open its terminal again */
@@ -1598,10 +1607,10 @@ keeper_run(const struct keeper_options *o)
 	if (opt.again) {
 		/* another size for a moment: a program that fills the screen
 		 * draws it anew when told so (SIGWINCH). Many look first, and
-		 * do nothing if the size is what it was: so it has to stay
-		 * until they have looked */
+		 * do nothing if the size is what it was, or miss the second
+		 * change while they draw for the first: fit() waits for that */
 		core_resize(opt.cols, opt.rows + 1, 9, 18);
-		redraw = ms() + REDRAWTIME;
+		redraw = ms();
 	}
 	r = sandbox_enter(opt.master, opt.parent, opt.sandbox, opt.selftest);
 	if (opt.selftest || r < 0)
