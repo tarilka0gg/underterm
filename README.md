@@ -57,7 +57,7 @@ What each has, as shipped:
 
 Measured on 2026-12-25, all on one machine. Lower is better; the best of each row is bold, and so is what the spread of the runs does not tell from it:
 
-| | underterm 1.3.1 | foot 1.29.0 | Alacritty 0.17.0 | kitty 0.51.1 | Ghostty 1.3.1 | st 0.9.3 | xterm 414 |
+| | underterm 1.3.2 | foot 1.29.0 | Alacritty 0.17.0 | kitty 0.51.1 | Ghostty 1.3.1 | st 0.9.3 | xterm 414 |
 |---|---|---|---|---|---|---|---|
 | Key press to changed picture | **4.8 ms** | 5.5 ms | 5.4 ms | 8.9 ms | 16 ms | 9.6 ms | 5.2 ms |
 | Start, until a program inside has its first answer | **2 ms** | 9 ms | 41 ms | 113 ms | 166 ms | 16 ms | 22 ms |
@@ -83,7 +83,7 @@ Read these with their conditions in mind:
 - Memory is each program's own share (PSS), processor time that of all its threads. The GPU's memory and work are not in them. A library that other programs use too counts only in part, and Ghostty, on the host system, shared some with the desktop. So the same program differs by about 1 MB from one hour to the next; underterm, st, foot and xterm were measured in turns in one go. Alacritty, kitty and Ghostty were measured before that, and change by tens of MB from run to run.
 - st and xterm ran through Xwayland, whose own time and memory are not counted.
 - `underterm-x11`, measured the same way through Xwayland, reads text as fast as the Wayland program and takes 18 ms instead of 13 for the full-screen redraws. From key to picture it takes 5.1 ms, xterm 5.2, Alacritty on X11 7.4 and st 9.6.
-- underterm is the program from the 1.3.1 release, in the rows on memory the one after it; kitty its own release; foot, Alacritty, st and xterm are Debian sid's builds. These ran in one container, Ghostty on the host system, where underterm was as fast as in the container.
+- The rows on memory are from underterm 1.3.2, the others from 1.3.1, which in turns with 1.3.2 was as fast; kitty its own release; foot, Alacritty, st and xterm are Debian sid's builds. These ran in one container, Ghostty on the host system, where underterm was as fast as in the container.
 
 **Video:** with [`yt`](https://github.com/tarilka0gg/ytcli) and its GPU helper, a video at 60 frames a second filling a 2560x1440 window takes about 1 % of one core in underterm, because the compositor shows the frames itself; `yt` and its helper take 3 to 4 % more.
 
@@ -92,8 +92,8 @@ Read these with their conditions in mind:
 For Linux x86_64 there is an archive with both programs on the [releases page](https://github.com/tarilka0gg/underterm/releases/latest):
 
 ```sh
-tar xf underterm-1.3.1-linux-x86_64.tar.xz
-underterm-1.3.1-linux-x86_64/install.sh      # into ~/.local: programs, terminal description, menu entry, icon, list of the settings
+tar xf underterm-1.3.2-linux-x86_64.tar.xz
+underterm-1.3.2-linux-x86_64/install.sh      # into ~/.local: programs, terminal description, menu entry, icon, list of the settings
 ```
 
 It needs glibc 2.38 or newer (Ubuntu 24.04, Debian 13, Fedora 39 and later) and the usual desktop libraries: Wayland, xkbcommon, pixman, fontconfig, freetype, HarfBuzz and libpng for `underterm`; Xlib, Xft, HarfBuzz and imlib2 for `underterm-x11`.
