@@ -1,6 +1,6 @@
 """What a keeper costs: memory, wake-ups, and the time it puts between a program and who looks at it.
 
-    python3 measure.py -o FILE [-t TEXT] [-r ROUNDS] [memory] [idle] [keys] [flood] [start] [rewrap]
+    python3 measure.py -o FILE [-t TEXT] [-r ROUNDS] [memory] [idle] [keys] [flood] [interrupt] [start] [rewrap]
 
 Prints a line for each thing measured (the median of the rounds, and the smallest and largest), and adds every single number
 to FILE as JSON lines. TEXT is some 100 MB of text; the first lines of it fill the scrollbacks too. Needs `speed` (made by
@@ -10,9 +10,11 @@ with UT_USER=NAME, then only one child stays root, to read /proc/PID/smaps_rollu
 import argparse
 import json
 import os
+import pty
 import pwd
 import random
 import re
+import select
 import shutil
 import socket
 import statistics
@@ -231,6 +233,61 @@ class Measure:
         for name in results:
             self.say("%d MB printed by cat: %s" % (size // 1000000, name), results[name], "s", 2)
 
+    # ---- Ctrl-C while it pours
+
+    def interrupt(self):
+        """A program prints as fast as it can: the time from Ctrl-C until the shell's next prompt, on a bare pty whose
+        reader throws everything away, and on a client's screen."""
+        os.environ["PS1"] = "ready> "
+        shell = ["bash", "--norc", "--noprofile", "-i"]
+        pour = "yes 'the quick brown fox jumps over the lazy dog'\r"
+        rand = random.Random(1)
+        results = {"bare pty": [], "a client's screen": []}
+
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.execvp(shell[0], shell)
+
+        def read(seconds, until=None):
+            tail, end = b"", time.monotonic() + seconds
+            while time.monotonic() < end:
+                if select.select([fd], [], [], 0.05)[0]:
+                    tail = tail[-10:] + os.read(fd, 65536)
+                    if until and until in tail:
+                        return
+            if until:
+                raise AssertionError("no prompt came")
+
+        def prompt(c):
+            rows = [row for row in c.screen.text() if row.strip()]
+            return rows and rows[-1].strip() == "ready>"
+
+        read(10, b"ready> ")
+        with Session(shell, size="120x40") as s:
+            c = s.client(120, 40)
+            c.until(prompt, 10)
+            for _ in range(self.args.r * 4):
+                os.write(fd, pour.encode())
+                read(0.3 + rand.random() / 2)
+                at = time.monotonic()
+                os.write(fd, b"\x03")
+                read(20, b"ready> ")
+                results["bare pty"].append((time.monotonic() - at) * 1e3)
+
+                c.type(pour)
+                end = time.monotonic() + 0.3 + rand.random() / 2
+                while time.monotonic() < end:
+                    c.step(0.05)
+                at = time.monotonic()
+                c.type("\x03")
+                c.until(prompt, 20)
+                results["a client's screen"].append((time.monotonic() - at) * 1e3)
+        os.close(fd)
+        os.waitpid(pid, 0)
+        for name in results:
+            self.note("interrupt: " + name, ms=results[name])
+            self.say("Ctrl-C during a flood until the prompt: " + name, results[name], "ms")
+
     # ---- the beginning
 
     def start(self):
@@ -290,7 +347,7 @@ def main():
     p.add_argument("-o")
     p.add_argument("-t", default="/var/tmp/ctp-work/utweb/bench/meter/corpora/plain100")
     p.add_argument("-r", type=int, default=5)
-    p.add_argument("what", nargs="*", default=["memory", "idle", "keys", "flood", "start", "rewrap"])
+    p.add_argument("what", nargs="*", default=["memory", "idle", "keys", "flood", "interrupt", "start", "rewrap"])
     args = p.parse_args()
     file = open(args.o, "a") if args.o else None  # (as root, if we are: the folder may be somebody else's)
     look = looker() if os.geteuid() == 0 else None
