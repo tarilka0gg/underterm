@@ -9,7 +9,7 @@
  *   ut-keeper new [options] -- COMMAND ...
  *   ut-keeper list [--json]
  *   ut-keeper end ID
- *   ut-keeper selftest
+ *   ut-keeper selftest [LEVEL]
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -428,11 +428,12 @@ usage(void)
 	        "         --pace N,MS,P      frames on the way at most, ms between them, or P %% of the round trip (2,8,50)\n"
 	        "         --cut BYTES        a frame ends after so many, the next one goes on (0: never)\n"
 	        "         --term NAME        TERM for the program (xterm-256color)\n"
-	        "         --sandbox full|weak|off\n"
+	        "         --sandbox full|nolandlock|weak|off\n"
+	        "                            nolandlock: full, but a kernel may be without Landlock\n"
 	        "         --foreground       stay, and end as the program did\n"
 	        "       ut-keeper list [--json]\n"
 	        "       ut-keeper end ID\n"
-	        "       ut-keeper selftest                          try to break out of the sandbox\n");
+	        "       ut-keeper selftest [full|nolandlock|weak]   try to break out of the sandbox\n");
 	exit(2);
 }
 
@@ -445,6 +446,22 @@ count(const char *t)
 	if (!t || !*t || *e || n < 0)
 		usage();
 	return n;
+}
+
+static int
+sandboxlevel(const char *t)
+{
+	static const struct { const char *name; int level; } l[] = {
+		{ "full", KEEPER_SANDBOX }, { "nolandlock", KEEPER_SANDBOX_NO_LANDLOCK },
+		{ "weak", KEEPER_SANDBOX_WEAK }, { "off", KEEPER_SANDBOX_OFF },
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(l) / sizeof(*l) && strcmp(t, l[i].name); i++)
+		;
+	if (i == sizeof(l) / sizeof(*l))
+		usage();
+	return l[i].level;
 }
 
 /* SIGCHLD and the signals to end by, as something to poll. */
@@ -543,12 +560,8 @@ new(int argc, char **argv)
 			;
 		else if (!strcmp(a, "--term"))
 			term = v;
-		else if (!strcmp(a, "--sandbox") && !strcmp(v, "full"))
-			opt.sandbox = KEEPER_SANDBOX;
-		else if (!strcmp(a, "--sandbox") && !strcmp(v, "weak"))
-			opt.sandbox = KEEPER_SANDBOX_WEAK;
-		else if (!strcmp(a, "--sandbox") && !strcmp(v, "off"))
-			opt.sandbox = KEEPER_SANDBOX_OFF;
+		else if (!strcmp(a, "--sandbox"))
+			opt.sandbox = sandboxlevel(v);
 		else
 			usage();
 		i++;
@@ -761,7 +774,7 @@ lookin(pid_t p)
 }
 
 static int
-selftest(void)
+selftest(int level)
 {
 	static char *cat[] = { "cat", NULL };
 	struct sockaddr_un a = { .sun_family = AF_UNIX };
@@ -775,6 +788,7 @@ selftest(void)
 	opt.rows = 24;
 	startprogram(cat, "dumb");
 	opt.selftest = 1;
+	opt.sandbox = level;
 	startkeeper();
 	waitpid(s.keeper, &st, 0);
 	bad = !WIFEXITED(st) || WEXITSTATUS(st);
@@ -812,8 +826,8 @@ main(int argc, char **argv)
 	}
 	if (argc == 3 && !strcmp(argv[1], "end"))
 		return endone(argv[2]);
-	if (argc == 2 && !strcmp(argv[1], "selftest"))
-		return selftest();
+	if ((argc == 2 || argc == 3) && !strcmp(argv[1], "selftest"))
+		return selftest(argc == 3 ? sandboxlevel(argv[2]) : KEEPER_SANDBOX);
 	usage();
 	return 2;
 }

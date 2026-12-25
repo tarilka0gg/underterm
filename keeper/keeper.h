@@ -21,7 +21,10 @@ extern "C" {
 enum {
 	KEEPER_SANDBOX,         /* all of it, or keeper_run fails before it reads a byte */
 	KEEPER_SANDBOX_WEAK,    /* what this kernel lets it have, but the filter of system calls */
-	KEEPER_SANDBOX_OFF      /* none: for a debugger or a sanitizer */
+	KEEPER_SANDBOX_OFF,     /* none: for a debugger or a sanitizer */
+	/* All of it, but a kernel that has no Landlock may be without. (Proxmox' has it built in and not switched on.)
+	 * The other walls let nothing through either, as far as the self-test can say; it is one wall less */
+	KEEPER_SANDBOX_NO_LANDLOCK
 };
 
 /* A field that is 0 (or NULL) means its default. */

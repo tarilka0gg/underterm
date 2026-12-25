@@ -154,6 +154,8 @@ emptyroot(void)
 
 /* ---- 3. Landlock ---- */
 
+static int none;                /* this kernel has none, or it is not switched on */
+
 /* What this kernel's version of it knows, all of it refused. The numbers are
  * written out: the header may be older than the kernel. */
 static int
@@ -164,8 +166,10 @@ landlock(void)
 	int abi, set, r;
 
 	abi = syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
-	if (abi < 1)
+	if (abi < 1) {
+		none = errno == ENOSYS || errno == EOPNOTSUPP;
 		return fail("Landlock");
+	}
 	/* files: execute ... make_sym, then refer, truncate, ioctl_dev */
 	a.fs = (1 << 13) - 1;
 	a.fs |= abi >= 2 ? 1 << 13 : 0;
@@ -398,7 +402,7 @@ int
 sandbox_enter(int master, int parent, int level, int selftest)
 {
 	pid_t up = getppid();
-	int root = -1, weak = level != KEEPER_SANDBOX;
+	int root = -1, weak = level == KEEPER_SANDBOX_WEAK;
 
 	/* (the self-test keeps a directory open, as if one had been forgotten) */
 	onlythese(master, parent);
@@ -416,10 +420,10 @@ sandbox_enter(int master, int parent, int level, int selftest)
 		breakoutchild("after namespaces and an empty root (it is the master of what is in them):", master, root, up);
 	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
 		return fail("no_new_privs");
-	if (landlock() && !weak)
+	if (landlock() && !weak && !(none && level == KEEPER_SANDBOX_NO_LANDLOCK))
 		return -1;
 	if (selftest)
-		breakoutchild("after Landlock:", master, root, up);
+		breakoutchild(none ? "after Landlock, which this kernel does not have:" : "after Landlock:", master, root, up);
 	limits();
 	if (nopowers() || systemcalls())
 		return -1;
