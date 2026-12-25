@@ -133,6 +133,10 @@ startprogram(char **args, const char *term)
 
 /* ---- the keeper ---- */
 
+/* Where the first keeper of a session in the background says why it cannot
+ * start; -1: on stderr. */
+static int complaints = -1;
+
 static void
 startkeeper(void)
 {
@@ -147,6 +151,8 @@ startkeeper(void)
 
 		sigemptyset(&none);
 		sigprocmask(SIG_SETMASK, &none, NULL);
+		if (complaints >= 0)
+			dup2(complaints, 2);
 		opt.master = s.master;
 		opt.parent = pair[1];
 		_exit(keeper_run(&opt));
@@ -538,8 +544,8 @@ new(int argc, char **argv)
 	const char *term = "xterm-256color", *dir;
 	unsigned char random[4];
 	char line[32];
-	int i, foreground = 0, sigfd, out = 1, fd;
-	size_t n;
+	int i, foreground = 0, sigfd, out = 1, fd, pair[2];
+	ssize_t n;
 
 	opt.linger = 10;
 	opt.cols = 120;
@@ -628,16 +634,28 @@ new(int argc, char **argv)
 	atexit(unlinkall);
 	sigfd = signals();
 	startprogram(argv, term);
+	/* A keeper in the background must not hold the stderr of whoever started
+	 * it: who reads that to its end would wait for the end of the session.
+	 * So it has a pipe, and nobody reads that any more when it runs. */
+	if (!foreground && !pipe2(pair, O_CLOEXEC | O_NONBLOCK))
+		complaints = pair[1];
 	startkeeper();
 	/* its first word, or its end */
 	poll(&(struct pollfd){ s.fd, POLLIN, 0 }, 1, 5000);
 	hearkeeper();
+	if (complaints >= 0) {
+		while ((n = read(pair[0], line, sizeof(line))) > 0)
+			fwrite(line, n, 1, stderr);
+		close(pair[0]);
+		close(pair[1]);
+		complaints = -1;
+	}
 	if (s.fd < 0) {
 		signalto(s.program, 1, SIGKILL);
 		return 1;
 	}
 	n = snprintf(line, sizeof(line), "%s\n", s.id);
-	if (write(out, line, n) != (ssize_t)n)
+	if (write(out, line, n) != n)
 		quit("write");
 	if (!foreground) {
 		close(out);

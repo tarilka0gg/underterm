@@ -973,6 +973,108 @@ def needs(program):
     return unittest.skipUnless(shutil.which(program), "there is no %s here" % program)
 
 
+class Standalone(unittest.TestCase):
+    """ut-keeper as a command: new, list and end, as people and the gateway use it."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp(prefix="utk-")
+        self.env = dict(os.environ, XDG_RUNTIME_DIR=self.folder)
+
+    def tearDown(self):
+        for session in self.list():
+            self.run_("end", session)
+        shutil.rmtree(self.folder)
+
+    def run_(self, *args, **env):
+        return subprocess.run([KEEPER, *args], env=dict(self.env, **env), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+
+    def new(self, *args, **env):
+        r = self.run_("new", *os.environ.get("UT_KEEPER_OPTIONS", "").split(), *args, **env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stdout, r"\A[0-9a-f]{8}\n\Z")
+        return r.stdout.strip()
+
+    def list(self):
+        r = self.run_("list", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return {s["id"]: s for s in json.loads(r.stdout)}
+
+    def files(self):
+        return sorted(os.listdir(os.path.join(self.folder, "underterm")))
+
+    def test_new_list_end(self):
+        self.assertEqual(self.list(), {})
+        one = self.new("--name", "one", "--size", "90x20", "--", "sh", "-c", "echo 'here it is'; exec cat")
+        two = self.new("--", "cat")
+        # it is there as soon as the command has ended
+        c = Client(os.path.join(self.folder, "underterm", one + ".sock"), 90, 20)
+        self.addCleanup(c.close)
+        c.shows("here it is")
+        time.sleep(0.2)  # the parent is told at most every 50 ms
+        found = self.list()
+        self.assertEqual(set(found), {one, two})
+        about = found[one]
+        self.assertEqual((about["name"], about["rows"], about["columns"], about["clients"]), ("one", 20, 90, 1))
+        self.assertEqual(about["command"], ["sh", "-c", "echo 'here it is'; exec cat"])
+        self.assertLess(abs(about["created"] - time.time()), 60)
+        self.assertNotIn("ended", about)
+        with open("/proc/%d/comm" % about["pid"]) as f:
+            self.assertEqual(f.read(), "cat\n")
+        self.assertRegex(self.run_("list").stdout, r"(?m)^%s\b.*\bone\b" % one)
+        self.assertEqual({name.split(".")[0] for name in self.files()}, {one, two})
+        for path in self.files():
+            self.assertEqual(os.stat(os.path.join(self.folder, "underterm", path)).st_mode & 0o777, 0o600)
+        self.assertEqual(self.run_("end", one).returncode, 0)
+        c.until(lambda c: c.closed)
+        self.assertEqual(set(self.list()), {two})
+        r = self.run_("end", one)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("no such session", r.stderr)
+        self.assertEqual(self.run_("end", two).returncode, 0)
+        self.assertEqual((self.list(), self.files()), ({}, []))
+
+    def test_dead_and_slow_ones(self):
+        """What a session leaves that was killed is taken away when somebody looks; one that only does not answer stays."""
+        slow, dead = self.new("--", "cat"), self.new("--", "cat")
+
+        def parent(session):
+            with open("/proc/%d/stat" % self.list()[session]["pid"]) as f:
+                return int(f.read().rpartition(")")[2].split()[1])
+
+        parents = parent(slow), parent(dead)
+        os.kill(parents[0], signal.SIGSTOP)
+        os.kill(parents[1], signal.SIGKILL)
+        try:
+            self.assertEqual(self.list(), {})
+            self.assertEqual({name.split(".")[0] for name in self.files()}, {slow})
+        finally:
+            os.kill(parents[0], signal.SIGCONT)
+        self.assertEqual(set(self.list()), {slow})
+
+    @needs("cc")
+    @unittest.skipIf(SANITIZED, "the sanitizer wants to be the first library")
+    def test_list_while_one_starts(self):
+        """A session is not taken for a dead one before it listens."""
+        code = "#include <unistd.h>\n#include <sys/syscall.h>\nint listen(int fd, int n) { usleep(200000); return syscall(SYS_listen, fd, n); }\n"
+        slow = os.path.join(self.folder, "slow.so")
+        subprocess.run(["cc", "-D_GNU_SOURCE", "-shared", "-fPIC", "-x", "c", "-o", slow, "-"], input=code, text=True, check=True)
+        looking = threading.Event()
+
+        def look():
+            while not looking.wait(0.05):
+                self.run_("list")
+
+        thread = threading.Thread(target=look)
+        thread.start()
+        try:
+            session = self.new("--", "cat", LD_PRELOAD=slow)
+        finally:
+            looking.set()
+            thread.join()
+        self.assertEqual(set(self.list()), {session})
+        self.assertEqual(self.files(), [session + ".ctl", session + ".sock"])
+
+
 class Programs(unittest.TestCase):
     """Real programs. A client that was there all the time, one with frames in between that it never got, and one that
     comes at the end show the same."""

@@ -101,12 +101,18 @@ where_connect(const char *path)
 	return fd;
 }
 
+/*
+ * A socket that serves, at a path. A name that nobody listens to is what a
+ * dead session leaves, and where_each() takes it away: so it is made under
+ * another one, and gets its own when it can be connected to.
+ */
 int
 where_listen(const char *path)
 {
 	struct sockaddr_un a;
 	struct stat st;
-	int fd, folder;
+	char early[600];
+	int fd, folder, bad, e;
 	mode_t mask;
 
 	/* one that is there: is anybody listening? */
@@ -123,17 +129,21 @@ where_listen(const char *path)
 		if (errno == ECONNREFUSED)
 			unlink(path);
 	}
-	if (address(path, &a, &folder))
+	snprintf(early, sizeof(early), "%s.%d", path, (int)getpid());
+	if (address(early, &a, &folder))
 		return -1;
 	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 	mask = umask(0177);
-	if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) || listen(fd, 16)) {
-		umask(mask);
-		return closeboth(fd, folder);
-	}
+	bad = fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a));
 	umask(mask);
-	closeboth(-1, folder);
-	return fd;
+	if (bad)
+		return closeboth(fd, folder);
+	bad = listen(fd, 16) || link(early, path);
+	e = errno;
+	unlink(early);
+	errno = e;
+	closeboth(bad ? fd : -1, folder);
+	return bad ? -1 : fd;
 }
 
 /* All who have no number in a user namespace are shown as the same user. */
