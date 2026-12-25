@@ -559,6 +559,10 @@ new(int argc, char **argv)
 		usage();
 	/* nothing of whoever starts this goes on into the session */
 	close_range(3, ~0U, 0);
+	if (!where_known()) {
+		fprintf(stderr, "ut-keeper: this user has no number in here: anybody could come in as this user\n");
+		return 1;
+	}
 	if (!(dir = where_dir()))
 		return 1;
 	if (getrandom(random, sizeof(random), 0) != sizeof(random))

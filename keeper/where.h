@@ -11,6 +11,8 @@ const char *where_dir(void);
 int where_connect(const char *path);
 /* Makes one that only this user can open, instead of one nobody listens at any more. */
 int where_listen(const char *path);
+/* Whether this user can be told from others at all: not in a user namespace that has no number for it. */
+int where_known(void);
 /* The user at the other end of a connection. (uid_t)-1: not known. */
 uid_t where_peer(int fd);
 /* Asks a session (by its .ctl): 'L' how it is, 'Z' to end. The answer, a JSON text to be freed, or NULL. */

@@ -7,6 +7,7 @@ import re
 import signal
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 import unittest
@@ -355,6 +356,16 @@ class Clients(unittest.TestCase):
             self.assertEqual(old.error["code"], "again")
             new.type("n")
             s.program.hears(b"n")
+
+    def test_user_without_a_number(self):
+        """In a user namespace all who have no number there look like the same one. If the keeper is one of them it cannot
+        tell its user from anybody else, and does not start."""
+        with tempfile.TemporaryDirectory(prefix="utk-") as folder:
+            r = subprocess.run(["unshare", "-U", KEEPER, "new", "--foreground", "--sandbox", "off", "--listen", folder + "/s", "--", "true"],
+                               capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL, env=dict(os.environ, XDG_RUNTIME_DIR=folder))
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("has no number", r.stderr)
+            self.assertFalse(os.path.exists(folder + "/s"))
 
     def test_too_many(self):
         with Session(size="80x24") as s:

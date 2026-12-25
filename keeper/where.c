@@ -134,6 +134,29 @@ where_listen(const char *path)
 	return fd;
 }
 
+/* All who have no number in a user namespace are shown as the same user. */
+int
+where_known(void)
+{
+	unsigned long nobody = 65534, count = 0;
+	FILE *f;
+
+	if ((f = fopen("/proc/sys/kernel/overflowuid", "re"))) {
+		if (fscanf(f, "%lu", &nobody) != 1)
+			nobody = 65534;
+		fclose(f);
+	}
+	if (geteuid() != nobody)
+		return 1;
+	/* where everybody has one, outside of all containers, it is a user like any other */
+	if ((f = fopen("/proc/self/uid_map", "re"))) {
+		if (fscanf(f, "%*u %*u %lu", &count) != 1)
+			count = 0;
+		fclose(f);
+	}
+	return count == 4294967295;
+}
+
 uid_t
 where_peer(int fd)
 {
