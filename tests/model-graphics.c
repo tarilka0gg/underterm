@@ -29,6 +29,13 @@ gr_for_each_image_cell(int (*callback)(void *, Glyph *), void *data)
 		if (cells[i].mode & ATTR_IMAGE)
 			callback(data, &cells[i]);
 }
+static int shown; /* placement 1/1 is on the screen */
+void
+gr_for_each_shown_image(void (*callback)(uint32_t, uint32_t))
+{
+	if (shown)
+		callback(1, 1);
+}
 int grwl_pending(int y, int *a, int *b, uint32_t *c) { return 0; }
 
 static int fails;
@@ -87,6 +94,17 @@ file(const char *dir, const char *name, size_t n)
 	return b;
 }
 
+/* The first 8 x 8 pixels. */
+static void
+pixels(Pixmap p, uint32_t *to)
+{
+	int x, y, s = pixman_image_get_stride(p) / 4;
+
+	for (y = 0; y < MIN(pixman_image_get_height(p), 8); y++)
+		for (x = 0; x < MIN(pixman_image_get_width(p), 8); x++)
+			to[y * 8 + x] = pixman_image_get_data(p)[y * s + x];
+}
+
 int
 main(void)
 {
@@ -96,6 +114,7 @@ main(void)
 	uint32_t cell;
 
 	gr_init(NULL, NULL, 0);
+	is("no folder without a picture", !*cache_dir);
 	current_cw = 8, current_ch = 16;
 
 	OK("a picture", "Gi=1,f=24,s=1,v=1,a=t;AAAA");
@@ -176,6 +195,65 @@ main(void)
 	say("Ga=a,i=1,s=3,v=1,r=2,z=2147483647,c=2");
 	say("Ga=d,d=I,i=1");
 	say("Ga=d,d=A");
+
+	/* what is let go when a window is quiet, and made again as it was */
+	gr_delete_all_images();
+	is("nothing is left", images_ram_size == 0);
+	{
+		static const uint32_t ids[] = { 1, 2 };
+		static uint32_t before[2][64];
+		Pixmap p;
+		ImagePlacement *pl[2];
+		int i;
+
+		/* 2 x 2 pixels in one cell of 8 x 16, from a file */
+		for (i = 0; i < 2; i++) {
+			OK("a picture to rest", "Ga=T,i=%d,p=1,f=100,t=d,c=1,r=1;"
+			   "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGNgiNpy"
+			   "InE3g1zUlmeJuwEmiAYhs/x9HgAAAABJRU5ErkJggg==", (int)ids[i]);
+			pl[i] = gr_find_image_and_placement(ids[i], 1);
+			p = pl[i] ? gr_load_pixmap(pl[i], 1, 8, 16) : 0;
+			is("it has pixels", p != 0);
+			if (!p)
+				return 1;
+			pixels(p, before[i]);
+			pl[i]->atime -= 5000;
+			pl[i]->image->first_frame.atime -= 5000;
+		}
+		gr_rest(1000, LONG_MAX);
+		is("the decoded picture goes", !pl[0]->image->first_frame.imlib_object);
+		is("what is drawn stays", pl[0]->first_pixmap && pl[1]->first_pixmap);
+		shown = 1;
+		gr_rest(1000, 0);
+		is("so it does when it is on the screen", pl[0]->first_pixmap != 0);
+		is("out of sight it goes", !pl[1]->first_pixmap);
+		is("all is counted", images_ram_size ==
+		   gr_placement_current_ram_size(pl[0]));
+		p = gr_load_pixmap(pl[1], 1, 8, 16);
+		is("and comes back", p != 0);
+		if (p)
+			pixels(p, before[0]);
+		is("the same as before", !memcmp(before[0], before[1], sizeof(before[0])) &&
+		   before[0][0] != before[0][1]);
+		/* without its file it is kept */
+		gr_delete_imagefile(&pl[1]->image->first_frame);
+		pl[1]->atime -= 5000;
+		pl[1]->image->first_frame.atime -= 5000;
+		gr_rest(1000, 0);
+		is("one that could not come back stays", pl[1]->first_pixmap &&
+		   pl[1]->image->first_frame.imlib_object);
+	}
+
+	/* the folder for the files: made with the first picture, gone in the end */
+	snprintf(path, sizeof(path), "%s", cache_dir);
+	is("there is a folder", *path && !access(path, F_OK));
+	gr_remove_cache_dir();
+	is("and then none", access(path, F_OK));
+	OK("another picture", "Gi=6,f=24,s=1,v=1,a=t;AAAA");
+	snprintf(path, sizeof(path), "%s", cache_dir);
+	is("made again for the next", *path && !access(path, F_OK));
+	gr_deinit();
+	is("and gone", access(path, F_OK));
 
 	if (!fails)
 		printf("model-graphics: ok\n");

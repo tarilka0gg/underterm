@@ -3,6 +3,9 @@
 #include <errno.h>
 #include <math.h>
 #include <limits.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <locale.h>
 #include <signal.h>
 #include <stdio.h>
@@ -3821,6 +3824,37 @@ xuserfiles(void)
 	redraw();
 }
 
+/* the first step of rest() comes after so many ms of quiet, then the second */
+#ifndef QUIETMS
+#define QUIETMS 2000
+#endif
+#ifndef RESTMS
+#define RESTMS 20000
+#endif
+
+/*
+ * What a window does not need at the moment goes back to the system: decoded
+ * pictures, pictures long out of sight, and the freed memory malloc keeps (of
+ * a long scrollback, of a large picture). Step 1 is after a moment of quiet,
+ * 2 after a longer one; 0 is now and then while things move, where only much
+ * is worth the work.
+ */
+static void
+rest(int step)
+{
+	if (step)
+		trest();
+	gr_rest(RESTMS, step == 1 ? LONG_MAX : 4 << 20);
+#ifdef __GLIBC__
+#if __GLIBC_PREREQ(2, 33)
+	if (step || mallinfo2().fordblks > 8 << 20)
+#else
+	if (step)
+#endif
+		malloc_trim(0);
+#endif
+}
+
 void
 run(void)
 {
@@ -3832,6 +3866,8 @@ run(void)
 	struct timespec seltv, *tv, now, lastblink, trigger;
 	double timeout;
 	unsigned long flushed = 0;
+	int n, trim, quiet = 0;  /* steps of rest() made since the last drawing */
+	struct timespec rested = {0};
 
 	/* Waiting for window mapping */
 	do {
@@ -3884,16 +3920,28 @@ run(void)
 					      : MIN(timeout,
 						    graphics_next_redraw_delay);
 
+		trim = timeout < 0 && quiet < 2 ? quiet + 1 : 0;
+		if (trim)
+			timeout = trim == 1 ? QUIETMS : RESTMS;
+
 		seltv.tv_sec = timeout / 1E3;
 		seltv.tv_nsec = 1E6 * (timeout - 1E3 * seltv.tv_sec);
 		tv = timeout >= 0 ? &seltv : NULL;
 
-		if (pselect(MAX(MAX(xfd, ttyfd), userwatch)+1, &rfd, &wset, NULL, tv, NULL) < 0) {
+		n = pselect(MAX(MAX(xfd, ttyfd), userwatch)+1, &rfd, &wset, NULL, tv, NULL);
+		if (trim)
+			timeout = -1;
+		if (n < 0) {
 			if (errno == EINTR)
 				continue;
 			die("select failed: %s\n", strerror(errno));
 		}
 		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (trim && n == 0) {
+			rest(quiet = trim);
+			rested = now;
+			continue;
+		}
 
 		if (FD_ISSET(ttyfd, &wset))
 			ttyflush();
@@ -3969,6 +4017,11 @@ run(void)
 		XFlush(xw.dpy);
 		drawing = 0;
 		got = 0;
+		quiet = 0;
+		if (TIMEDIFF(now, rested) > 30000) {
+			rest(0);
+			rested = now;
+		}
 	}
 }
 

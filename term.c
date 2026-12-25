@@ -228,6 +228,7 @@ typedef struct {
 	int *tabs;
 	Rune lastc;   /* last printed char outside of sequence, 0 if control */
 	PRow **hist;  /* rows scrolled off the top of the main screen: a ring */
+	int histold;  /* it still holds rows of a cleared scrollback (trest) */
 	unsigned histgen; /* changes with every change to it */
 	int histi;    /* the newest row's slot */
 	int histn;    /* rows kept */
@@ -910,6 +911,7 @@ sigchld(int a)
 		return;
 	}
 
+	gr_remove_cache_dir();
 	if (WIFEXITED(stat) && WEXITSTATUS(stat))
 		die("child exited with status %d\n", WEXITSTATUS(stat));
 	else if (WIFSIGNALED(stat))
@@ -1544,8 +1546,28 @@ tclearhist(void)
 	selclear();
 	if (term.scr)
 		tfulldirt();
+	term.histold |= term.histn > 0;
 	term.scr = term.histn = 0;
 	term.histgen++;
+}
+
+/*
+ * The rows of a cleared scrollback stay for those to come: clearing takes no
+ * time, however long it was. When nothing happens they are let go.
+ */
+void
+trest(void)
+{
+	int i, k;
+
+	if (!term.histold)
+		return;
+	for (i = term.histn; i < histsize; i++) {
+		k = hslot(term.histi - i);
+		free(term.hist[k]);
+		term.hist[k] = NULL;
+	}
+	term.histold = 0;
 }
 
 /* All the text of the scrollback and the screen, as a selection of it. */
@@ -2993,6 +3015,27 @@ void gr_for_each_image_cell(int (*callback)(void *data, Glyph *gp),
 
 /* an empty row for the layer under the text where the view shows scrollback */
 static Line noimages;
+
+void gr_for_each_shown_image(void (*callback)(uint32_t image_id,
+					      uint32_t placement_id)) {
+	uint32_t img = 0, plc = 0;
+
+	for (int y = 0; y < term.row; y++) {
+		Line rows[2] = { TLINE(y), tunderline(y) };
+		for (int i = 0; i < 2; i++) {
+			for (int x = 0; rows[i] && x < term.col; x++) {
+				Glyph *gp = &rows[i][x];
+				if (!(gp->mode & ATTR_IMAGE) ||
+				    (tgetimgid(gp) == img &&
+				     tgetimgplacementid(gp) == plc))
+					continue;
+				img = tgetimgid(gp);
+				plc = tgetimgplacementid(gp);
+				callback(img, plc);
+			}
+		}
+	}
+}
 
 Line tunderline(int y) {
 	return y < term.scr ? noimages : term.under[y - term.scr];

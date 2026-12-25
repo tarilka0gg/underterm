@@ -86,6 +86,21 @@ void gr_dump_state();
 /// Unloads images to reduce RAM usage.
 void gr_unload_images_to_reduce_ram();
 
+/// Lets go of the pixels nobody looks at: of what the pictures were decoded to
+/// (what is drawn is a scaled copy), and of the copies not on the screen for
+/// `unseen_ms` as far as all of them are more than `keep` bytes. Both are made
+/// again from the picture's file when they are needed.
+void gr_rest(int unseen_ms, long keep);
+
+/// Calls `callback` for the first cell of every run of cells with the same
+/// picture on the screen, as it is scrolled now. Implemented in `term.c`.
+void gr_for_each_shown_image(void (*callback)(uint32_t image_id,
+					      uint32_t placement_id));
+
+/// Removes the files of the pictures and their directory. Safe in a signal
+/// handler.
+void gr_remove_cache_dir(void);
+
 /// Executes `callback` for each image cell. The callback should return 1 if it
 /// changed the glyph. This function is implemented in `term.c`.
 void gr_for_each_image_cell(int (*callback)(void *data, Glyph *gp),

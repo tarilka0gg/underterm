@@ -78,6 +78,10 @@ int madvise(void *addr, size_t length, int advice);
 /// nothing. Senders ask first (`a=q,f=132`); underlay/yt do.
 #define GR_FORMAT_PREMUL 132
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+long syscall(long number, ...); // (_XOPEN_SOURCE hides it)
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -477,6 +481,8 @@ static int debug_loaded_pixmaps_counter = 0;
 
 /// The directory where the cache files are stored.
 static char cache_dir[MAX_FILENAME_SIZE - 16];
+/// The process that made it.
+static pid_t cache_dir_owner;
 
 /// The table used for color inversion.
 static unsigned char reverse_table[256];
@@ -1540,6 +1546,61 @@ void gr_unload_images_to_reduce_ram() {
 		});
 		gr_unload_all_frames(img);
 	});
+}
+
+/// Whether the pixels of the frame can be made again: from its file, or from the
+/// sender's shared memory.
+static int gr_frame_is_reloadable(ImageFrame *frame) {
+	return !frame->open_file && (frame->disk_size || frame->shm_pixels) &&
+	       frame->status >= STATUS_UPLOADING_SUCCESS;
+}
+
+static void gr_touch_shown(uint32_t image_id, uint32_t placement_id) {
+	ImagePlacement *placement =
+		gr_find_image_and_placement(image_id, placement_id);
+	if (placement)
+		gr_touch_placement(placement);
+}
+
+void gr_rest(int unseen_ms, long keep) {
+	if (!images || kh_size(images) == 0 || images_ram_size == 0)
+		return;
+	Milliseconds now = gr_now_ms();
+	Image *img = NULL;
+	kh_foreach_value(images, img, {
+		// (an animation needs them again soon)
+		Milliseconds recent = now - gr_recency_threshold(img);
+		foreach_frame(*img, frame, {
+			if (frame->imlib_object && frame->atime < recent &&
+			    gr_frame_is_reloadable(frame))
+				gr_unload_frame(frame);
+		});
+	});
+	if (images_ram_size <= keep)
+		return;
+	// What is on the screen counts as seen now.
+	gr_for_each_shown_image(gr_touch_shown);
+	ImagePlacementVec placements = gr_get_placements_sorted_by_atime();
+	for (size_t i = 0; i < kv_size(placements); i++) {
+		ImagePlacement *placement = kv_A(placements, i);
+		if (images_ram_size <= keep ||
+		    placement->atime > now - unseen_ms)
+			break;
+		int reloadable = !placement->protected_frame;
+		foreach_frame(*placement->image, frame, {
+			if (gr_get_frame_pixmap(placement, frame->index) &&
+			    !gr_frame_is_reloadable(frame))
+				reloadable = 0;
+		});
+		if (reloadable && gr_placement_current_ram_size(placement))
+			gr_unload_placement(placement);
+	}
+	kv_destroy(placements);
+	// a replaced video frame's pixmap, kept for the next one
+	if (spare_pixmap) {
+		XFreePixmap(imlib_context_get_display(), spare_pixmap);
+		spare_pixmap = 0;
+	}
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2944,38 +3005,76 @@ Pixmap gr_load_pixmap(ImagePlacement *placement, int frameidx, int cw, int ch) {
 
 /// Creates a temporary directory.
 static int gr_create_cache_dir() {
-	strncpy(cache_dir, graphics_cache_dir_template, sizeof(cache_dir));
+	strncpy(cache_dir, graphics_cache_dir_template, sizeof(cache_dir) - 1);
 	if (!mkdtemp(cache_dir)) {
 		complain(
 			"error: could not create temporary dir from template "
 			"%s\n",
 			sanitized_filename(cache_dir));
+		cache_dir[0] = 0;
 		return 0;
 	}
+	cache_dir_owner = getpid();
 	complain("Graphics cache directory: %s\n", cache_dir);
 	return 1;
 }
 
-/// Checks whether `tmp_dir` exists and recreates it if it doesn't.
+/// Creates the directory for the files of the pictures when the first one comes
+/// (most windows never show any), and again if it is gone.
 static void gr_make_sure_tmpdir_exists() {
 	struct stat st;
-	if (stat(cache_dir, &st) == 0 && S_ISDIR(st.st_mode))
-		return;
-	complain(
-		"error: %s is not a directory, will need to create a new "
-		"graphics cache directory\n",
-		sanitized_filename(cache_dir));
+	if (cache_dir[0]) {
+		if (stat(cache_dir, &st) == 0 && S_ISDIR(st.st_mode))
+			return;
+		complain(
+			"error: %s is not a directory, will need to create a "
+			"new graphics cache directory\n",
+			sanitized_filename(cache_dir));
+	}
 	gr_create_cache_dir();
+}
+
+void gr_remove_cache_dir(void) {
+	// (a forked child that could not start its program has none)
+	if (!cache_dir[0] || getpid() != cache_dir_owner)
+		return;
+#ifdef __linux__
+	// Only system calls: the terminal ends in the handler of SIGCHLD, where
+	// opendir (malloc) may hang.
+	int fd = open(cache_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd >= 0) {
+		uint64_t space[512]; // (aligned as the entries are)
+		char *buf = (char *)space;
+		long n;
+		int removed;
+		do {
+			removed = 0;
+			while ((n = syscall(SYS_getdents64, fd, space,
+					    sizeof(space))) > 0) {
+				for (long i = 0; i < n;) {
+					// u64 inode, u64 offset, u16 size of
+					// this entry, u8 type, the name
+					unsigned short len;
+					memcpy(&len, buf + i + 16, sizeof(len));
+					if (buf[i + 19] != '.' &&
+					    unlinkat(fd, buf + i + 19, 0) == 0)
+						removed = 1;
+					i += len;
+				}
+			}
+			// (what is removed while it is read may hide the rest)
+		} while (removed && lseek(fd, 0, SEEK_SET) == 0);
+		close(fd);
+	}
+#endif
+	rmdir(cache_dir);
+	cache_dir[0] = 0;
 }
 
 /// Initialize the graphics module.
 void gr_init(Display *disp, Visual *vis, Colormap cm) {
 	// Set the initialization time.
 	clock_gettime(CLOCK_MONOTONIC, &initialization_time);
-
-	// Create the temporary dir.
-	if (!gr_create_cache_dir())
-		abort();
 
 	// Initialize imlib.
 	imlib_context_set_display(disp);
@@ -3007,9 +3106,8 @@ void gr_init(Display *disp, Visual *vis, Colormap cm) {
 
 /// Deinitialize the graphics module.
 void gr_deinit() {
-	// Remove the cache dir.
-	remove(cache_dir);
 	kv_destroy(next_redraw_times);
+	kv_init(next_redraw_times);
 	if (images) {
 		// Delete all images.
 		gr_delete_all_images();
@@ -3018,6 +3116,7 @@ void gr_deinit() {
 		images = NULL;
 	}
 	gr_shm_forget(0);
+	gr_remove_cache_dir();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -3298,6 +3397,7 @@ void gr_show_image_info(uint32_t image_id, uint32_t placement_id,
 			char is_classic_placeholder, int32_t diacritic_count,
 			char *st_executable) {
 	char filename[MAX_FILENAME_SIZE];
+	gr_make_sure_tmpdir_exists();
 	snprintf(filename, sizeof(filename), "%s/info-%u", cache_dir, image_id);
 	FILE *file = fopen(filename, "w");
 	if (!file) {

@@ -74,6 +74,7 @@ void xsettitle(char *a) {}
 int xstartdraw(void) { return 0; }
 void xximspot(int a, int b) {}
 int gr_parse_command(char *a, size_t b) { return 0; }
+void gr_remove_cache_dir(void) {}
 int gr_image_count(void) { return 0; }
 void xscroll(int a, int b, int c) {}
 Glyph *gr_get_glyph_underneath_image(uint32_t a, uint32_t b, int c, int d) { return NULL; }

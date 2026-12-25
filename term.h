@@ -239,6 +239,7 @@ static inline void tsetimgplacementid(Glyph *g, uint32_t id) {
 
 /* The layer of image cells under the text (placements with z < 0). */
 Line tunderline(int y);
+void trest(void);
 int tunderspan(int, int *, int *, uint32_t *, uint32_t *, int *);
 int selectedrow(int);
 

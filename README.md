@@ -29,7 +29,7 @@ What it does:
 - **Input methods** for other scripts: text-input-v3 on Wayland (fcitx5, IBus), XIM on X11.
 - **Settings read again when they change**: edit the settings or colour file and the open windows follow.
 - **True colour**, 256 colours, bold, faint, italic, underline styles and colours, wide and combining characters, colour emoji (a text-style character such as ❤ followed by U+FE0F is an emoji, two cells wide).
-- **Quiet when idle:** nothing is drawn and nothing wakes up while the screen does not change; a spare buffer is given back after two seconds. On Wayland a window without the keyboard gives back its own picture too after 20 quiet seconds, if the compositor keeps a copy (sway does, niri does not): about 3 MB are left of it until something changes.
+- **Quiet when idle:** nothing is drawn and nothing wakes up while the screen does not change; a spare buffer is given back after two seconds. On Wayland a window without the keyboard gives back its own picture too after 20 quiet seconds, if the compositor keeps a copy (sway does, niri does not): about 3 MB are left of it until something changes. Memory goes back to the system too: the decoded form of a picture once it is drawn, pictures out of sight (their files bring them back), a cleared scrollback.
 - On Wayland: fractional scaling, Braille and block characters drawn by the terminal itself (no gaps in art), Ctrl shortcuts that work on non-Latin keyboard layouts, primary selection and clipboard.
 
 In process lists (`ps`, `btop`) both programs appear under the short name `undtrm`.

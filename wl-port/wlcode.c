@@ -948,10 +948,6 @@ wlspare(int free_them)
 	return n;
 }
 
-#ifndef RESTMS
-#define RESTMS 20000
-#endif
-
 /*
  * A window nobody types in and where nothing has changed for a while needs
  * no picture of itself: the compositor has its own once it gave the buffer
@@ -972,7 +968,6 @@ wlrest(int free_it)
 		xw.buf = NULL;
 		xw.front = NULL;
 		xw.resting = 1;
-		malloc_trim(0);
 	}
 	return 1;
 }
@@ -2176,9 +2171,9 @@ run(void)
 	fd_set rfd, wset;
 	int wfd = wl_display_get_fd(xw.dpy), ttyfd, xev, drawing, maxfd, n, trim,
 	    infd, ttyin;
-	int echo = 0;
+	int echo = 0, quiet = 0;  /* steps of rest() made since the last drawing */
 	size_t got = 0;
-	struct timespec seltv, *tv, now, lastblink, trigger;
+	struct timespec seltv, *tv, now, lastblink, trigger, rested = {0};
 	double timeout;
 	uint64_t expired;
 
@@ -2222,10 +2217,12 @@ run(void)
 						    graphics_next_redraw_delay);
 
 		/* nothing to wait for: spare buffers go after a while, and
-		 * then the picture of a window without the keyboard */
-		trim = timeout >= 0 ? 0 : wlspare(0) ? 1 : wlrest(0) ? 2 : 0;
+		 * then the picture of a window without the keyboard, and with
+		 * each what else is not needed (rest) */
+		trim = timeout >= 0 ? 0 : quiet < 1 || wlspare(0) ? 1 :
+		       quiet < 2 || wlrest(0) ? 2 : 0;
 		if (trim)
-			timeout = trim == 1 ? 2000 : RESTMS;
+			timeout = trim == 1 ? QUIETMS : RESTMS;
 
 		seltv.tv_sec = timeout / 1E3;
 		seltv.tv_nsec = 1E6 * (timeout - 1E3 * seltv.tv_sec);
@@ -2252,6 +2249,9 @@ run(void)
 					wlspare(1);
 				else
 					wlrest(1);
+				rest(trim);
+				quiet = MAX(quiet, trim);
+				rested = now;
 				continue;
 			}
 		}
@@ -2344,6 +2344,11 @@ run(void)
 			draw();
 		drawing = 0;
 		got = 0;
+		quiet = 0;
+		if (TIMEDIFF(now, rested) > 30000) {
+			rest(0);
+			rested = now;
+		}
 	}
 }
 

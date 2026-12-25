@@ -74,6 +74,19 @@ int main(int argc, char **argv) {
 	feed("x\r\n", 3); if (term.scr != term.histn) FAIL("view kept %d %d", term.scr, term.histn);
 	kscroll(-100000); if (term.scr) FAIL("view bottom");
 	feed("\033[3J", 4); if (term.histn) FAIL("3J");
+	/* a cleared one is let go, in the middle of the ring too, and fills again */
+	for (r = 0; r < 60; r++) {
+		int old = rnd() % 3000, more = 24 + rnd() % 3000, kept = 0;
+		for (i = 0; i < old; i++) feed("old\r\n", 5);
+		feed("\033[3J", 4);
+		for (i = 0; i < more; i++) { n = sprintf(buf, "new %d\r\n", i); feed(buf, n); }
+		if (r % 2) trest();
+		for (i = 0; i < HISTSIZE; i++) kept += term.hist[i] != NULL;
+		if (r % 2 && kept != term.histn) FAIL("%d rows kept for %d", kept, term.histn);
+		for (i = 0; i < term.histn && i < more - 24; i++) { sprintf(buf, "new %d", more - 24 - i); for (k = 0; buf[k]; k++) if (HLINE(-1 - i)[k].u != (Rune)buf[k]) FAIL("round %d: row %d is not %s", r, i, buf); }
+		if (r % 7 == 0) { feed("\033[3J", 4); trest(); for (i = 0; i < HISTSIZE; i++) if (term.hist[i]) FAIL("not empty"); }
+	}
+	feed("\033[3J", 4); trest();
 	/* ring wraps */
 	for (i = 0; i < HISTSIZE + 700; i++) { n = sprintf(buf, "L%d\r\n", i); feed(buf, n); }
 	if (term.histn != HISTSIZE) FAIL("ring");
@@ -124,6 +137,7 @@ int main(int argc, char **argv) {
 			if (t < 45) { n = 1 + rnd() % 200; for (k = 0; k < n; k++) buf[m++] = 0x20 + rnd() % 95; feed(buf, m); }
 			else if (t < 80) { const char *p = pieces[rnd() % (sizeof(pieces) / sizeof(*pieces))]; feed(p, strlen(p)); }
 			else if (t < 84) tresize(1 + rnd() % 150, 1 + rnd() % 50);
+			else if (t < 86) trest();
 			else if (t < 89) kscroll((int)(rnd() % 80) - 40);
 			else if (t < 93) selstart(rnd() % term.col, rnd() % term.row, rnd() % 3);
 			else if (t < 97) selextend(rnd() % term.col, rnd() % term.row, 1 + rnd() % 2, rnd() % 2);
