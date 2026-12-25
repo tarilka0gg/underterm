@@ -12,7 +12,8 @@ out=${OUT:-$(mktemp -d /tmp/utk-out-XXXXXX)}
 mkdir -p "$out"
 seconds=15
 [ "$1" = long ] && export UT_LONG=1 && seconds=300
-export PYTHONDONTWRITEBYTECODE=1 ASAN_OPTIONS=detect_leaks=0
+# The sanitizer keeps what was freed, 256 MiB of it if nobody says less: that would look like a keeper that grows.
+export PYTHONDONTWRITEBYTECODE=1 ASAN_OPTIONS=detect_leaks=0:quarantine_size_mb=16
 bad=0
 
 all() {
@@ -47,7 +48,6 @@ once() {
 
 run plain ut-keeper ut-attach "--sandbox full"
 run sanitized ut-keeper-san ut-attach-san "--sandbox off"
-ASAN_OPTIONS=$ASAN_OPTIONS:quarantine_size_mb=16
 once fuzz-view ../obj-san/fuzz-view "$seconds"
 once fuzz python3 fuzz.py "$seconds"
 
