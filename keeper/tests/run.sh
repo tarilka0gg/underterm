@@ -27,7 +27,7 @@ run() {
 	export UT_KEEPER="$PWD/../$2" UT_ATTACH="$PWD/../$3" UT_KEEPER_OPTIONS="$4"
 	all | xargs -P "${JOBS:-4}" -I{} sh -c '
 		if python3 -m unittest {} > "'"$out/$1"'-{}" 2>&1; then
-			echo "ok    '"$1"' {} ($(sed -n "s/^Ran \([0-9]* tests*\).*/\1/p" "'"$out/$1"'-{}"))"
+			echo "ok    '"$1"' {} ($(sed -n "s/^Ran \([0-9]* tests*\).*/\1/p; s/^OK (\(.*\))/\1/p" "'"$out/$1"'-{}" | paste -s -d ,))"
 		else
 			echo "WRONG '"$1"' {}, see '"$out/$1"'-{}"
 			exit 1

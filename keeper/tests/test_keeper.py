@@ -1,10 +1,12 @@
 """The keeper's promises, one by one: what a session does with clients that come, go, stop and lie."""
 
+import ctypes
 import errno
 import json
 import os
 import random
 import re
+import shutil
 import signal
 import struct
 import subprocess
@@ -962,6 +964,10 @@ class Hostile(unittest.TestCase):
             good.ask(PING, b"abcd", PONG)
 
 
+def needs(program):
+    return unittest.skipUnless(shutil.which(program), "there is no %s here" % program)
+
+
 class Programs(unittest.TestCase):
     """Real programs. A client that was there all the time, one with frames in between that it never got, and one that
     comes at the end show the same."""
@@ -1005,10 +1011,12 @@ class Programs(unittest.TestCase):
                    ("printf '\\e[31mred\\e[0m \\u6f22\\u5b57 e\\u0301 \\U1f468\\u200d\\U1f469\\u200d\\U1f467\\n'\r", "red 漢字"),
                    ("echo one two three\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D\x17X", "Xthree"), ("\x03clear\r", None), last="exit 0\r")
 
+    @needs("less")
     def test_less(self):
         self.drive(["less", "-R", os.path.abspath(__file__)], ("", "The keeper's promises"), (" ", None), ("/Hostile\r", "Hostile"),
                    ("G", None), ("g", "The keeper's promises"), ("50j", None), ("30k", None), ("h", "SUMMARY"), ("q", None), last="q")
 
+    @needs("nvim")
     def test_editor(self):
         name = "/tmp/utk-edit-%d" % os.getpid()
         self.addCleanup(lambda: os.path.exists(name) and os.unlink(name))
@@ -1019,6 +1027,7 @@ class Programs(unittest.TestCase):
         with open(name) as f:
             self.assertEqual(f.read(), text.replace("\r", "\n") + "\n")
 
+    @needs("htop")
     def test_htop(self):
         # (it changes all the time: only what it can show and that it leaves cleanly)
         with Session(["htop", "-d", "2"], size="120x40") as s:
@@ -1031,6 +1040,7 @@ class Programs(unittest.TestCase):
             self.assertEqual(c.ends(), {"status": 0})
             self.assertNotIn(1049, c.screen.modes)
 
+    @needs("tmux")
     def test_tmux(self):
         """A terminal in the terminal: what tmux has on its panes is what a client shows of them."""
         socket = "utk-%d" % os.getpid()
@@ -1087,42 +1097,49 @@ class Sandbox(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("good: nothing was possible", r.stdout)
 
-    # Runs what follows on a kernel whose three calls for Landlock answer with this error.
-    LANDLOCK_SAYS = """
+    # Runs what follows on a kernel whose calls from this number to that one answer with this error.
+    KERNEL_SAYS = """
 import ctypes, os, struct, sys
-rules = ((0x20, 0, 0, 0), (0x35, 0, 2, 444), (0x25, 1, 0, 446), (0x06, 0, 0, 0x00050000 | int(sys.argv[1])), (0x06, 0, 0, 0x7fff0000))
+first, last, error = map(int, sys.argv[1:4])
+rules = ((0x20, 0, 0, 0), (0x35, 0, 2, first), (0x25, 1, 0, last), (0x06, 0, 0, 0x00050000 | error), (0x06, 0, 0, 0x7fff0000))
 code = ctypes.create_string_buffer(b"".join(struct.pack("<HBBI", *rule) for rule in rules))
 prog = ctypes.create_string_buffer(struct.pack("@HxxxxxxP", len(rules), ctypes.addressof(code)))
 libc = ctypes.CDLL(None, use_errno=True)
 assert libc.prctl(38, 1, 0, 0, 0) == 0 and libc.prctl(22, 2, prog, 0, 0) == 0, ctypes.get_errno()
-os.execvp(sys.argv[2], sys.argv[2:])
+os.execvp(sys.argv[4], sys.argv[4:])
 """
 
     @unittest.skipIf(SANITIZED, "not with the sanitizers")
     def test_kernel_without_landlock(self):
         """Proxmox' has it built in and not switched on (EOPNOTSUPP), others do not have it at all (ENOSYS). The rest of the
-        sandbox lets nothing through either; a session says which walls it has. Any other error is no excuse."""
+        sandbox lets nothing through either; a session says which walls it has. Any other error is no excuse, and no other
+        wall may be missing."""
+
+        def kernel(first, last, error):
+            return sys.executable, "-c", self.KERNEL_SAYS, str(first), str(last), str(error)
 
         def test(*through):
             return subprocess.run([*through, KEEPER, "selftest"], capture_output=True, text=True, timeout=60)
 
+        # landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION) of the kernel this runs on
+        here = ctypes.CDLL(None).syscall(444, None, 0, 1) > 0
         with Session("exec cat", size="80x24") as s:
-            self.assertEqual(s.state()["walls"], "namespaces landlock syscalls")
+            self.assertEqual(s.state()["walls"], "namespaces landlock syscalls" if here else "namespaces syscalls")
         for error in errno.EOPNOTSUPP, errno.ENOSYS:
-            through = sys.executable, "-c", self.LANDLOCK_SAYS, str(error)
+            through = kernel(444, 446, error)
             r = test(*through)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn("good: nothing was possible", r.stdout)
             self.assertIn("this kernel has no Landlock", r.stderr)
             with Session("exec cat", size="80x24", through=through) as s:
                 self.assertEqual(s.state()["walls"], "namespaces syscalls")
-        r = test(sys.executable, "-c", self.LANDLOCK_SAYS, str(errno.EPERM))
+        r = test(*kernel(444, 446, errno.EPERM))
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("sandbox: Landlock: Operation not permitted", r.stderr)
-        # a user namespace that allows no other in it
-        r = test("unshare", "-Ur", "sh", "-c", 'echo 0 > /proc/sys/user/max_user_namespaces && exec "$0" "$@"')
+        unshare = {"x86_64": 272, "aarch64": 97}[os.uname().machine]
+        r = test(*kernel(unshare, unshare, errno.EPERM))
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("sandbox: namespaces:", r.stderr)
+        self.assertIn("sandbox: namespaces: Operation not permitted", r.stderr)
 
 
 if __name__ == "__main__":
