@@ -50,6 +50,7 @@ enum {
 	INFULL = 2 * CLIENTMSG,  /* ... and so much is kept here, to get at the ACKs behind it */
 	ROWSFULL = 4 << 20,      /* a ROWS message ends here */
 	MOSTROWS = 2000,
+	ROWSCELLS = 400000,      /* ... and as many as these fill: some ms for one answer */
 	MOSTHITS = 1000,
 	MOSTFIND = 1000,         /* bytes of a text that is looked for */
 	FINDCELLS = 200000,      /* looked at in one turn: about 1 ms */
@@ -599,11 +600,13 @@ answerrows(Client *c, uint32_t epoch, uint32_t first, uint32_t count)
 {
 	uint32_t now, oldest, end, n, done = 0;
 	size_t at = msg_begin(&c->out, K_ROWS), head = c->out.n;
+	int cols, rows;
 
 	buf_more(&c->out, 12);
 	core_rows(&now, &oldest, &end);
+	core_size(&cols, &rows);
 	if (epoch == now) {
-		count = MIN(count, MOSTROWS);
+		count = MIN(count, (uint32_t)MIN(MOSTROWS, ROWSCELLS / cols));
 		if (first - oldest > end - oldest) { /* (it may have counted past 2^32) */
 			n = MIN(oldest - first, count);
 			first = oldest;

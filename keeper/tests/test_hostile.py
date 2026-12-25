@@ -94,6 +94,22 @@ class Hostile(unittest.TestCase):
     def test_rows(self):
         self.held_up(8, lambda c: message(ROWS, struct.pack("<3I", c.epoch, max(0, c.top - 2000), 2000)))
 
+    def test_rows_of_a_very_wide_window(self):
+        """An answer is limited in cells too, or one alone would take 40 ms. Who asks goes on where it ended."""
+        with Session("head -c 5000000 /dev/zero | tr '\\0' x | fold -w 1000; echo; echo filled; exec cat", size="1000x50") as s:
+            c = s.client(1000, 50)
+            c.shows("filled", 30)
+            c.quiet(0.3)
+            epoch, first, rows = c.rows(1000, 2000)
+            self.assertEqual((epoch, first), (c.epoch, 1000))
+            self.assertTrue(300 <= len(rows) <= 500, len(rows))
+            got = list(rows)
+            while len(got) < 2000:
+                epoch, first, rows = c.rows(1000 + len(got), 2000 - len(got))
+                self.assertEqual((epoch, first), (c.epoch, 1000 + len(got)))
+                got += rows
+            self.assertEqual({row.rstrip("\n") for row in got}, {"x" * 1000})
+
     def test_all_at_once(self):
         self.held_up(8, lambda c: find(1, b"quick brown cat") + message(ROWS, struct.pack("<3I", c.epoch, 0, 2000)) +
                      message(FOCUS, b"\1") + message(PICTURE, struct.pack("<I", 7)))
