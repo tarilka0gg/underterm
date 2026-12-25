@@ -921,24 +921,28 @@ class Hostile(unittest.TestCase):
 
     def test_never_reads(self):
         """Asks for everything there is, again and again, and reads none of it."""
-        with Session("seq 1 50000; cat", size="80x24") as s:
+        with Session("seq -f %078.0f 1 50000; cat", size="80x24") as s:
             good = s.client(80, 24)
             good.shows("50000", 20)
             keeper = s.keeper()
-            before = status(keeper, "RssAnon")
             c = s.client(80, 24)
             c.until(lambda c: c.number)
             c.sock.setblocking(False)
-            data = struct.pack("<IB3I", 13, ROWS, c.epoch, 0, 2000) * 1000
-            sent = 0
-            for _ in range(100):
+            data = struct.pack("<IB3I", 13, ROWS, c.epoch, 0, 2000) * 1000  # each answer is 160 KB
+            before, most, left, end = status(keeper, "RssAnon"), 0, b"", time.monotonic() + 1.5
+            while time.monotonic() < end:
+                left = left or data
                 try:
-                    sent += c.sock.send(data)
+                    left = left[c.sock.send(left):]
                 except BlockingIOError:
+                    time.sleep(0.005)
+                except ConnectionError:  # so much waited for it that it had to go
                     break
-            time.sleep(1)
-            self.assertLess(status(keeper, "RssAnon") - before, (30 if not SANITIZED else 60) << 20)
+                finally:
+                    most = max(most, status(keeper, "RssAnon"))
+            self.assertLess(most - before, (8 if not SANITIZED else 60) << 20)
             good.ask(PING, b"abcd", PONG)
+            self.assertEqual(s.state()["clients"], 2)  # it may stay: it costs little
 
     def test_a_gigabyte(self):
         """Input without end, from a client that may type, for a program that does not read."""
