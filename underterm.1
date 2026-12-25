@@ -168,11 +168,44 @@ Search the scrollback. The text typed is searched for upward; Enter or Up goes
 to older text, Shift-Enter or Down to newer, Ctrl-c copies what was found and
 Escape ends the search. Upper and lower case are the same unless the text has
 an upper case letter.
-.SH CUSTOMIZATION
-.B underterm
-can be customized by creating a custom config.h and (re)compiling the source
-code. This keeps it fast, secure and simple.
+.PP
+These are the defaults; see
+.B key
+and
+.B mouse
+below.
+.SH SETTINGS
+Two files are read at start and again whenever they change, and windows that
+are open follow. Lines are
+.I name
+=
+.IR value ;
+empty ones and those that begin with # say nothing. A line left out means the
+value underterm was built with. A line that cannot be used is told on stderr and in the
+corner of the window.
+.TP
+.I ~/.config/underterm/config
+Settings and keys. The file
+.I PREFIX/share/underterm/config
+lists all of them with their defaults and says what each does.
+.TP
+.BI "key = " "KEY ACTION"
+Puts an action on a key, such as
+.IR "key = ctrl+shift+k clear-scrollback" .
+.B none
+leaves the key to the program. The last line for a key counts.
+.TP
+.BI "mouse = " "BUTTON ACTION"
+The same for a mouse button: middle, right, back, forward, wheel-up or
+wheel-down, with keys held as before a key.
+.TP
+.I ~/.config/underterm/colors
+Colours, in the syntax of a Ghostty theme: palette = N=#rrggbb, background,
+foreground, cursor-color, cursor-text.
 .SH ENVIRONMENT
+.TP
+.BR UNDERTERM_CONFIG ", " UNDERTERM_COLORS
+Other files instead of the two above.
 .TP
 .B UNDERTERM_DEBUG
 When set, sequences and pictures that programs send and that are not understood

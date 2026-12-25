@@ -101,7 +101,7 @@ void
 ut_paste(const char *s)
 {
 	if (!tfinding())
-		kscroll(-HISTSIZE); /* what is typed is seen where it goes */
+		kscroll(-histsize); /* what is typed is seen where it goes */
 	pastestr(s);
 	xw.need = 1;
 }
@@ -330,7 +330,6 @@ kpress(KeySym ksym, uint state, char *buf, int len)
 {
 	char *customkey;
 	Rune c;
-	Shortcut *bp;
 	int find;
 
 	if (IS_SET(MODE_KBDLOCK))
@@ -340,12 +339,8 @@ kpress(KeySym ksym, uint state, char *buf, int len)
 		return;
 
 	/* 1. shortcuts */
-	for (bp = shortcuts; bp < shortcuts + LEN(shortcuts); bp++) {
-		if (ksym == bp->keysym && match(bp->mod, state)) {
-			bp->func(&(bp->arg));
-			return;
-		}
-	}
+	if (keyshortcut(ksym, xw.kunshifted, xw.kbase, state))
+		return;
 
 	if (find)
 		return;
@@ -405,7 +400,7 @@ ut_text(const char *s, unsigned mods)
 		tfindtext(s, n);
 		return;
 	}
-	kscroll(-HISTSIZE); /* what is typed is seen where it goes */
+	kscroll(-histsize); /* what is typed is seen where it goes */
 	if (!(mods & (ControlMask | Mod1Mask | Mod4Mask)) && !(tkbdflags() & 8)) {
 		ttywrite(s, n, 1);
 		return;
@@ -446,7 +441,7 @@ ut_key(uint32_t ksym, unsigned mods)
 	xw.ktype = 1;
 	/* Shift+PageUp and the like move the view themselves */
 	if (!(mods & ShiftMask) && !tfinding())
-		kscroll(-HISTSIZE);
+		kscroll(-histsize);
 	kpress(ksym, mods, buf, len);
 	xw.need = 1;
 }
@@ -552,7 +547,7 @@ ut_alltext(void)
 void
 ut_scrollbottom(void)
 {
-	kscroll(-HISTSIZE);
+	kscroll(-histsize);
 	xw.need = 1;
 }
 
@@ -578,7 +573,8 @@ ut_init(int tty, int cols, int rows, const char *cachedir)
 	loaduserconfig();
 	padx = padx0;
 	pady = pady0;
-	xsetcursor(cursorshape);
+	cursorthickness = cursorthick0;
+	xsetcursor(0);
 	cols = MAX(cols, 1);
 	rows = MAX(rows, 1);
 	xw.cols = cols;

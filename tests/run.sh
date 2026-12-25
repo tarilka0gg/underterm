@@ -21,6 +21,10 @@ build model-draw
 build model-emoji
 build model-parse
 build pump-check -pthread
+sed -n '/^\/\* types used in config.h/,/^#include "config.h"/p' x.c | grep -v '^#include\|^static.*(const Arg \*);\|^void search' >"$out/settings-types.h"
+{ sed -n '/^static int boldbright/,/^static int wheellines/p' x.c; sed -n '/^match(/,/^}/p' x.c | sed '1i static int'; } >"$out/settings-vars.h"
+build settings "-g -fsanitize=address,undefined -fno-sanitize-recover=undefined" \
+	"-DHISTSIZE=$(sed -n 's/^HISTSIZE = //p' config.mk)" "$(pkg-config --cflags --libs fontconfig)"
 build model-find "-g -fsanitize=address,undefined"
 pix="$(pkg-config --cflags --libs pixman-1)"
 sed -n '/^\/\* b over a by f of 256/,/^ \* The pixmap (pw x ph/p' wl-port/grwl.h | head -n -2 >"$out/scaler.h"
@@ -45,6 +49,7 @@ echo "model-stream: 5000 streams as recorded"
 "$out/model-parse"
 "$out/pump-check"
 "$out/model-find"
+"$out/settings"
 "$out/scaler-check"
 "$out/over-row-check"
 "$out/mask-row-check"

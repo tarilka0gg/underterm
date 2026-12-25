@@ -99,6 +99,7 @@ typedef struct { XftFont *font; FT_UInt glyph; short x, y; } XftGlyphFontSpec;
 #define XftPatternGetInteger FcPatternGetInteger
 #define XftColorFree(d, v, c, col)
 #define XftXlfdParse(s, a, b) NULL
+#define XStringToKeysym(s) xkb_keysym_from_name(s, XKB_KEYSYM_NO_FLAGS)
 
 #include <hb.h>
 #include <hb-ft.h>

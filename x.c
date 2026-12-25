@@ -73,6 +73,8 @@ static void zoom(const Arg *);
 static void zoomabs(const Arg *);
 static void zoomreset(const Arg *);
 static void ttysend(const Arg *);
+static void scrollend(const Arg *);
+static void clearhist(const Arg *);
 static void wheelup(const Arg *);
 static void promptjump(const Arg *);
 void search(const Arg *);
@@ -214,6 +216,8 @@ static int ligatures = 1;
 static int copynotice = 1;
 /* what opens a link that is Ctrl+clicked (the address is its argument) */
 static char *linkopen = "xdg-open";
+/* rows a notch of the wheel moves the view by; 0: as config.h has it */
+static int wheellines = 0;
 
 /* 0: draw cells whole, 1: only their background, 2: only their text */
 static int drawpass = 0;
@@ -231,6 +235,7 @@ static void xhints(void);
 static int xloadcolor(int, const char *, Color *);
 static int xloadfont(Font *, FcPattern *);
 static void xloadfonts(const char *, double);
+static int xfontopens(const char *);
 static Font *xstyledfont(int);
 static void xunloadfont(Font *);
 static void xunloadfonts(void);
@@ -257,6 +262,8 @@ static void krelease(XEvent *);
 static void xdndmessage(XClientMessageEvent *);
 static void xdndreceive(Atom);
 static void xuserfiles(void);
+static void xnotice(const char *, int);
+static void xunnotice(const char *);
 static void selclear_(XEvent *);
 static void selrequest(XEvent *);
 static void setsel(char *, Time);
@@ -329,6 +336,7 @@ static char *opt_class = NULL;
 static char **opt_cmd  = NULL;
 static char *opt_embed = NULL;
 static char *opt_font  = NULL;
+static char *opt_geom  = NULL;
 static char *opt_io    = NULL;
 static char *opt_line  = NULL;
 static char *opt_name  = NULL;
@@ -338,240 +346,7 @@ static uint buttons; /* bit field of pressed buttons */
 static int linkclick; /* the press opened a link: its release does nothing */
 static uint heldkey; /* the key last pressed, while it is held (X11) */
 
-/*
- * A settings file of the user: the one $`env` names, or
- * ~/.config/underterm/`name`, or where st-fast had it, ~/.config/st/`name`.
- * False when there is none.
- */
-static int
-userfile(const char *env, const char *name, char *path, size_t size)
-{
-	const char *set = getenv(env), *home = getenv("HOME");
-
-	if (set && *set) {
-		snprintf(path, size, "%s", set);
-		return 1;
-	}
-	if (!home)
-		return 0;
-	snprintf(path, size, "%s/.config/underterm/%s", home, name);
-	if (access(path, R_OK) == 0)
-		return 1;
-	snprintf(path, size, "%s/.config/st/%s", home, name);
-	return access(path, R_OK) == 0;
-}
-
-/*
- * Colours from a file, over those of config.h: $UNDERTERM_COLORS, or
- * ~/.config/underterm/colors. Lines as in a Ghostty theme: "palette = N=#rrggbb",
- * "background = #rrggbb", "foreground", "cursor-color", "cursor-text".
- */
-static char *usercol[260];
-static char colorfile[PATH_MAX]; /* where they were read from, links followed */
-static char configfile[PATH_MAX];
-
-/* Room left around the text, in pixels: ours (padx0, pady0 as set, at scale 1). */
-static int padx, pady, padx0, pady0;
-
-/* config.h's values, taken again when a line leaves the file */
-static char *font0, *linkopen0;
-static int boldbright0 = -1, faintblend0, ligatures0, copynotice0;
-static float brailledot0;
-
-/*
- * Settings of this machine, over those of config.h: $UNDERTERM_CONFIG, or
- * ~/.config/underterm/config. "key = value" lines: font (a fontconfig pattern),
- * padding-x, padding-y, bold-is-bright (true/false), braille-dot (0.1-1).
- * Read again when it changes: what is not in it is as config.h has it.
- */
-static int
-istrue(const char *v)
-{
-	return !strcmp(v, "true") || !strcmp(v, "yes") || !strcmp(v, "on") || atoi(v);
-}
-
-static void
-loaduserconfig(void)
-{
-	char path[PATH_MAX], line[512], key[32], val[400];
-	FILE *f;
-
-	if (boldbright0 < 0) {
-		font0 = font;
-		boldbright0 = boldbright;
-		faintblend0 = faintblend;
-		brailledot0 = brailledot;
-		ligatures0 = ligatures;
-		copynotice0 = copynotice;
-		linkopen0 = linkopen;
-	}
-	if (font != font0)
-		free(font);
-	font = font0;
-	boldbright = boldbright0;
-	faintblend = faintblend0;
-	brailledot = brailledot0;
-	ligatures = ligatures0;
-	copynotice = copynotice0;
-	if (linkopen != linkopen0)
-		free(linkopen);
-	linkopen = linkopen0;
-	padx0 = pady0 = 0;
-	configfile[0] = '\0';
-	if (!userfile("UNDERTERM_CONFIG", "config", path, sizeof(path)))
-		return;
-	if (!realpath(path, configfile))
-		configfile[0] = '\0';
-	if (!(f = fopen(path, "r")))
-		return;
-	while (fgets(line, sizeof(line), f)) {
-		if (line[0] == '#' ||
-		    sscanf(line, " %31[a-z-] = %399[^\n]", key, val) != 2)
-			continue;
-		if (!strcmp(key, "font")) {
-			if (font != font0)
-				free(font);
-			font = xstrdup(val);
-		}
-		else if (!strcmp(key, "padding-x"))
-			padx0 = MAX(0, atoi(val));
-		else if (!strcmp(key, "padding-y"))
-			pady0 = MAX(0, atoi(val));
-		else if (!strcmp(key, "bold-is-bright"))
-			boldbright = istrue(val);
-		else if (!strcmp(key, "faint-blend"))
-			faintblend = istrue(val);
-		else if (!strcmp(key, "ligatures"))
-			ligatures = istrue(val);
-		else if (!strcmp(key, "copy-notice"))
-			copynotice = istrue(val);
-		else if (!strcmp(key, "link-open")) {
-			if (linkopen != linkopen0)
-				free(linkopen);
-			linkopen = xstrdup(val);
-		}
-		else if (!strcmp(key, "braille-dot"))
-			brailledot = MIN(1.0, MAX(0.1, atof(val)));
-	}
-	fclose(f);
-}
-
-static void
-loadusercolors(void)
-{
-	char path[PATH_MAX], line[256], key[32], val[64];
-	FILE *f;
-	int n;
-
-	for (n = 0; n < (int)LEN(usercol); n++) {
-		free(usercol[n]);
-		usercol[n] = NULL;
-	}
-	colorfile[0] = '\0';
-	if (!userfile("UNDERTERM_COLORS", "colors", path, sizeof(path)))
-		return;
-	if (!realpath(path, colorfile))
-		colorfile[0] = '\0';
-	if (!(f = fopen(path, "r")))
-		return;
-	while (fgets(line, sizeof(line), f)) {
-		if (sscanf(line, " palette = %d = %63s", &n, val) == 2) {
-			;
-		} else if (sscanf(line, " %31[a-z-] = %63s", key, val) == 2) {
-			n = !strcmp(key, "background") ? (int)defaultbg
-			  : !strcmp(key, "foreground") ? (int)defaultfg
-			  : !strcmp(key, "cursor-color") ? (int)defaultcs
-			  : !strcmp(key, "cursor-text") ? (int)defaultrcs : -1;
-		} else {
-			continue;
-		}
-		if (n < 0 || n >= (int)LEN(usercol) || val[0] != '#')
-			continue;
-		free(usercol[n]);
-		usercol[n] = xstrdup(val);
-	}
-	fclose(f);
-}
-
-/*
- * The two files are watched (their directories: such files are replaced,
- * not written in place, and a link may be pointed elsewhere): a change
- * shows in the windows open.
- */
-static int userwatch = -1;
-
-static void
-watchuserfiles(void)
-{
-	char dir[PATH_MAX];
-	const char *home = getenv("HOME");
-
-	if (userwatch >= 0)
-		close(userwatch);
-	if ((userwatch = inotify_init1(IN_NONBLOCK | IN_CLOEXEC)) < 0)
-		return;
-	if (colorfile[0]) {
-		snprintf(dir, sizeof(dir), "%s", colorfile);
-		inotify_add_watch(userwatch, dirname(dir), IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE);
-	}
-	if (configfile[0]) {
-		snprintf(dir, sizeof(dir), "%s", configfile);
-		inotify_add_watch(userwatch, dirname(dir), IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE);
-	}
-	if (home) {
-		snprintf(dir, sizeof(dir), "%s/.config/underterm", home);
-		inotify_add_watch(userwatch, dir, IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE);
-	}
-}
-
-static int
-samename(const char *name, const char *path)
-{
-	const char *b = strrchr(path, '/');
-
-	return path[0] && !strcmp(name, b ? b + 1 : path);
-}
-
-/* What changed: 1 the colours, 2 the settings. */
-static int
-userfileschanged(void)
-{
-	char buf[4096];
-	struct inotify_event *ev;
-	ssize_t n, i;
-	int what = 0;
-
-	while ((n = read(userwatch, buf, sizeof(buf))) > 0) {
-		for (i = 0; i + (ssize_t)sizeof(*ev) <= n; i += sizeof(*ev) + ev->len) {
-			ev = (struct inotify_event *)(buf + i);
-			if (!ev->len)
-				continue;
-			if (samename(ev->name, colorfile) || !strcmp(ev->name, "colors"))
-				what |= 1;
-			if (samename(ev->name, configfile) || !strcmp(ev->name, "config"))
-				what |= 2;
-		}
-	}
-	return what;
-}
-
-/* The files read again; true when the font is another. */
-static int
-reloaduserfiles(int what)
-{
-	char *old = xstrdup(font);
-	int newfont = 0;
-
-	if (what & 2) {
-		loaduserconfig();
-		newfont = !opt_font && strcmp(old, font);
-	}
-	if (what & 1)
-		loadusercolors();
-	free(old);
-	watchuserfiles();
-	return newfont;
-}
+#include "settings.h"
 
 void
 clipcopy(const Arg *dummy)
@@ -668,8 +443,21 @@ zoomreset(const Arg *arg)
 void
 wheelup(const Arg *arg)
 {
-	if (!kscroll(arg->i))
+	if (!kscroll(arg->i ? arg->i : wheellines ? wheellines : 3))
 		ttywrite("\031", 1, 1);
+}
+
+/* To the oldest row of the scrollback, or back to the screen. */
+void
+scrollend(const Arg *arg)
+{
+	kscroll(arg->i > 0 ? histsize : -histsize);
+}
+
+void
+clearhist(const Arg *arg)
+{
+	tclearhist();
 }
 
 void
@@ -732,7 +520,7 @@ searchkey(KeySym k, uint state, const char *buf, int len)
 void
 wheeldown(const Arg *arg)
 {
-	if (!kscroll(-arg->i))
+	if (!kscroll(-(arg->i ? arg->i : wheellines ? wheellines : 3)))
 		ttywrite("\005", 1, 1);
 }
 
@@ -837,15 +625,12 @@ evrow(XEvent *e)
 void
 mousesel(XEvent *e, int done)
 {
-	int type, seltype = SEL_REGULAR;
-	uint state = e->xbutton.state & ~(Button1Mask | forcemousemod);
+	int seltype = SEL_REGULAR;
+	uint state = e->xbutton.state & ~Button1Mask, mask = selmasks[SEL_RECTANGULAR];
 
-	for (type = 1; type < LEN(selmasks); ++type) {
-		if (match(selmasks[type], state)) {
-			seltype = type;
-			break;
-		}
-	}
+	/* (the keys that lead past a program may be the same) */
+	if (mask && (match(mask, state) || match(mask, unforced(state))))
+		seltype = SEL_RECTANGULAR;
 	selextend(evcol(e), evrow(e), seltype, done);
 	if (done)
 		setsel(getsel(), e->xbutton.time);
@@ -937,25 +722,13 @@ buttonmask(uint button)
 int
 mouseaction(XEvent *e, uint release)
 {
-	MouseShortcut *ms;
-
 	/* ignore Button<N>mask for Button<N> - it's set on release */
 	uint state = e->xbutton.state & ~buttonmask(e->xbutton.button);
 
 	mouse_col = evcol(e);
 	mouse_row = evrow(e);
 
-	for (ms = mshortcuts; ms < mshortcuts + LEN(mshortcuts); ms++) {
-		if (ms->release == release &&
-		    ms->button == e->xbutton.button &&
-		    (match(ms->mod, state) ||  /* exact or forced */
-		     match(ms->mod, state & ~forcemousemod))) {
-			ms->func(&(ms->arg));
-			return 1;
-		}
-	}
-
-	return 0;
+	return buttonshortcut(e->xbutton.button, state, release);
 }
 
 /*
@@ -986,7 +759,7 @@ bpress(XEvent *e)
 	}
 
 	/* left button always selects, even when the application grabs the mouse */
-	if (IS_SET(MODE_MOUSE) && btn != Button1 && !(e->xbutton.state & forcemousemod)) {
+	if (IS_SET(MODE_MOUSE) && btn != Button1 && !forced(e->xbutton.state)) {
 		mousereport(e);
 		return;
 	}
@@ -995,7 +768,7 @@ bpress(XEvent *e)
 		return;
 
 	if (btn == Button1) {
-		b1click = IS_SET(MODE_MOUSE) && !(e->xbutton.state & forcemousemod);
+		b1click = IS_SET(MODE_MOUSE) && !forced(e->xbutton.state);
 		if (b1click)
 			b1press = *e;
 		/*
@@ -1446,7 +1219,7 @@ brelease(XEvent *e)
 		return;
 	}
 
-	if (IS_SET(MODE_MOUSE) && btn != Button1 && !(e->xbutton.state & forcemousemod)) {
+	if (IS_SET(MODE_MOUSE) && btn != Button1 && !forced(e->xbutton.state)) {
 		mousereport(e);
 		return;
 	}
@@ -1480,7 +1253,7 @@ bmotion(XEvent *e)
 {
 	if (IS_SET(MODE_MOUSE))
 		tleftmodes();
-	if (IS_SET(MODE_MOUSE) && !(buttons & 1) && !(e->xbutton.state & forcemousemod)) {
+	if (IS_SET(MODE_MOUSE) && !(buttons & 1) && !forced(e->xbutton.state)) {
 		mousereport(e);
 		return;
 	}
@@ -1542,7 +1315,7 @@ xloadcolor(int i, const char *name, Color *ncolor)
 	XRenderColor color = { .alpha = 0xffff };
 
 	if (!name) {
-		if (BETWEEN(i, 16, 255)) { /* 256 color */
+		if (BETWEEN(i, 16, 255) && !usercol[i]) { /* 256 color */
 			if (i < 6*6*6+16) { /* same colors as xterm */
 				color.red   = sixd_to_16bit( ((i-16)/36)%6 );
 				color.green = sixd_to_16bit( ((i-16)/6) %6 );
@@ -1649,8 +1422,11 @@ xclear(int x1, int y1, int x2, int y2)
 void
 xhints(void)
 {
-	XClassHint class = {opt_name ? opt_name : termname,
-	                    opt_class ? opt_class : termname};
+	static char *name; /* the window keeps it if the setting changes */
+	if (!name)
+		name = xstrdup(termname);
+	XClassHint class = {opt_name ? opt_name : name,
+	                    opt_class ? opt_class : name};
 	XWMHints wm = {.flags = InputHint, .input = 1};
 	XSizeHints *sizeh;
 
@@ -1768,6 +1544,23 @@ xloadfont(Font *f, FcPattern *pattern)
 	f->width = DIVCEIL(extents.xOff, strlen(ascii_printable));
 
 	return 0;
+}
+
+/* Whether the font so named can be opened: a window is not to end over it. */
+int
+xfontopens(const char *name)
+{
+	FcPattern *pattern = name[0] == '-' ? XftXlfdParse(name, False, False)
+	                                    : FcNameParse((const FcChar8 *)name);
+	Font f = { 0 };
+	int ok;
+
+	if (!pattern)
+		return 0;
+	if ((ok = !xloadfont(&f, pattern)))
+		xunloadfont(&f);
+	FcPatternDestroy(pattern);
+	return ok;
 }
 
 /*
@@ -1967,12 +1760,9 @@ xinit(int cols, int rows)
 	xw.vis = XDefaultVisual(xw.dpy, xw.scr);
 
 	/* font */
-	if (!FcInit())
-		die("could not init fontconfig.\n");
-
-	loaduserconfig();
 	padx = padx0;
 	pady = pady0;
+	cursorthickness = cursorthick0;
 	usedfont = (opt_font == NULL)? font : opt_font;
 	xloadfonts(usedfont, 0);
 
@@ -2418,20 +2208,30 @@ xdrawhover(void)
 
 /* ---- a notice in the window's corner, for a moment ---- */
 
-static char toast[64];
+static char toast[200];
 static struct timespec toastend;
 
-static void
-xtoast(const char *msg)
+void
+xnotice(const char *msg, int ms)
 {
 	snprintf(toast, sizeof(toast), " %s ", msg);
 	clock_gettime(CLOCK_MONOTONIC, &toastend);
-	toastend.tv_nsec += 400000000L;
-	toastend.tv_sec += 1 + toastend.tv_nsec / 1000000000L;
+	toastend.tv_nsec += ms % 1000 * 1000000L;
+	toastend.tv_sec += ms / 1000 + toastend.tv_nsec / 1000000000L;
 	toastend.tv_nsec %= 1000000000L;
 #ifdef WAYLAND
 	xw.need = 1;
 #endif
+}
+
+/* This notice, if it is still there, goes. */
+void
+xunnotice(const char *msg)
+{
+	size_t n = strlen(msg);
+
+	if (toast[0] && !strncmp(toast + 1, msg, n) && !strcmp(toast + 1 + n, " "))
+		clock_gettime(CLOCK_MONOTONIC, &toastend);
 }
 
 /* Text went to the clipboard: say so (if the user's file does not say no). */
@@ -2446,7 +2246,7 @@ xcopied(const char *s)
 	for (; *s; s++)
 		n += ((uchar)*s & 0xc0) != 0x80;
 	snprintf(msg, sizeof(msg), "Copied %zu character%s", n, n == 1 ? "" : "s");
-	xtoast(msg);
+	xnotice(msg, 1400);
 }
 
 /* True when the notice is gone now (all is drawn again); otherwise
@@ -2500,12 +2300,12 @@ xlayer(uint32_t image_id, uint32_t placement_id, int x, int y, int cols,
 void
 xdrawtoast(void)
 {
-	Glyph g[128];
-	XftGlyphFontSpec specs[LEN(g)];
 	char bar[320];
+	Glyph g[sizeof(bar) + 1]; /* (no character has more cells than bytes) */
+	XftGlyphFontSpec specs[LEN(g)];
 	const char *s = toast;
 	int n = 0, i = 0, cols = win.tw / win.cw, rows = win.th / win.ch;
-	int x, y = rows - 1, num, w;
+	int x, y = rows - 1, num, w, len;
 	size_t l, left;
 	Rune r;
 
@@ -2529,16 +2329,29 @@ xdrawtoast(void)
 	if (!n || rows < 1)
 		return;
 	if (cols < n + 1) {
-		/* of the search the end is shown, of a notice nothing */
-		if (!tfinding() || cols < 2)
+		/* of the search the end is shown, of a notice the beginning */
+		if (cols < (tfinding() ? 2 : 10))
 			return;
-		i = n + 1 - cols;
-		i += g[i].mode & ATTR_WDUMMY && i + 1 < n;
+		if (tfinding()) {
+			i = n + 1 - cols;
+			i += g[i].mode & ATTR_WDUMMY && i + 1 < n;
+		} else {
+			n = cols - 1;
+			if (g[n-1].mode & ATTR_WDUMMY) /* half of one */
+				n--;
+			g[n-1] = g[0]; /* a blank, made "..." */
+			g[n-1].u = 0x2026;
+		}
 	}
-	n -= i;
-	x = cols - n - 1;
-	num = xmakeglyphfontspecs(specs, g + i, n, x, y);
-	xdrawglyphfontspecs(specs, g[i], num, x, y);
+	/* wide characters and others are drawn apart */
+	for (x = cols - (n - i) - 1; i < n; i += len, x += len) {
+		w = g[i].mode & ATTR_WIDE;
+		for (len = 1; i + len < n && !(g[i+len].mode & (w ? 0 : ATTR_WIDE)) &&
+				(!w || g[i+len].mode & (ATTR_WIDE | ATTR_WDUMMY)); len++)
+			;
+		num = xmakeglyphfontspecs(specs, g + i, len, x, y);
+		xdrawglyphfontspecs(specs, g[i], num, x, y);
+	}
 }
 
 /* ---- ligatures: the text of a run shaped by HarfBuzz ---- */
@@ -3234,15 +3047,15 @@ xdrawcursor(int cx, int cy, Glyph g, int ox, int oy, Glyph og)
 			XftDrawRect(xw.draw, &drawcol,
 					win.hborderpx + cx * win.cw,
 					win.vborderpx + (cy + 1) * win.ch - \
-						cursorthickness,
-					win.cw, cursorthickness);
+						MIN((int)cursorthickness, win.ch),
+					win.cw, MIN((int)cursorthickness, win.ch));
 			break;
 		case 5: /* Blinking bar */
 		case 6: /* Steady bar */
 			XftDrawRect(xw.draw, &drawcol,
 					win.hborderpx + cx * win.cw,
 					win.vborderpx + cy * win.ch,
-					cursorthickness, win.ch);
+					MIN((int)cursorthickness, win.cw), win.ch);
 			break;
 		}
 	} else {
@@ -3746,13 +3559,24 @@ xmodeset(unsigned int flags)
 	return (win.mode & flags) != 0;
 }
 
+static int ownshape; /* the shape is the program's, not that of the settings */
+
 int
 xsetcursor(int cursor)
 {
 	if (!BETWEEN(cursor, 0, 7)) /* 7: st extension */
 		return 1;
-	win.cursor = cursor;
+	ownshape = cursor != 0;
+	win.cursor = cursor ? cursor : cursorshape;
 	return 0;
+}
+
+/* The settings were read again. */
+static void
+xresetcursor(void)
+{
+	if (!ownshape)
+		win.cursor = cursorshape;
 }
 
 void
@@ -3854,8 +3678,8 @@ kpress(XEvent *ev)
 	int len;
 	Rune c;
 	Status status;
-	Shortcut *bp;
-	int find;
+	KeySym plain, latin = 0;
+	int find, g, i;
 
 	clock_gettime(CLOCK_MONOTONIC, &keyat);
 	if (IS_SET(MODE_KBDLOCK))
@@ -3872,22 +3696,24 @@ kpress(XEvent *ev)
 		return;
 
 	/* 1. shortcuts */
-	for (bp = shortcuts; bp < shortcuts + LEN(shortcuts); bp++) {
-		if (ksym == bp->keysym && match(bp->mod, e->state)) {
-			bp->func(&(bp->arg));
-			return;
-		}
-	}
+	g = XkbGroupForCoreState(e->state);
+	plain = XkbKeycodeToKeysym(xw.dpy, e->keycode, g, 0);
+	for (i = 0; i < 4 && !BETWEEN(latin, '!', '~'); i++)
+		latin = XkbKeycodeToKeysym(xw.dpy, e->keycode, i, 0);
+	/* (Tab and the like are only in the first layout) */
+	if (keyshortcut(ksym, plain ? plain : XkbKeycodeToKeysym(xw.dpy, e->keycode, 0, 0),
+	                latin, e->state))
+		return;
 
 	if (find)
 		return;
 
 	/* 2. the kitty keyboard protocol, for a program that asked */
 	if (tkbdflags()) {
-		int g = XkbGroupForCoreState(e->state), type = e->keycode == heldkey ? 2 : 1;
+		int type = e->keycode == heldkey ? 2 : 1;
 
 		heldkey = e->keycode;
-		if (kittykey(ksym, XkbKeycodeToKeysym(xw.dpy, e->keycode, g, 0),
+		if (kittykey(ksym, plain,
 		             XkbKeycodeToKeysym(xw.dpy, e->keycode, 0, 0), e->state,
 		             buf, len, type))
 			return;
@@ -3979,16 +3805,19 @@ xuserfiles(void)
 
 	if (!what)
 		return;
-	if (reloaduserfiles(what)) {
-		usedfont = font;
-		defaultfontsize = 0;
-		xunloadfonts();
-		xloadfonts(usedfont, 0);
+	reloaduserfiles(what);
+	if (what & 2) {
+		padx = padx0;
+		pady = pady0;
+		cursorthickness = cursorthick0;
+		xresetcursor();
+		if (!blinktimeout) /* text it had just hidden is seen again */
+			win.mode &= ~MODE_BLINK;
+		cresize(0, 0);
+		xhints();
 	}
-	padx = padx0;
-	pady = pady0;
-	xloadcols();
-	cresize(0, 0);
+	if (what & 1)
+		xloadcols();
 	redraw();
 }
 
@@ -4163,7 +3992,6 @@ main(int argc, char *argv[])
 	prctl(PR_SET_NAME, "undtrm");
 	xw.l = xw.t = 0;
 	xw.isfixed = False;
-	xsetcursor(cursorshape);
 
 	ARGBEGIN {
 	case 'a':
@@ -4180,8 +4008,7 @@ main(int argc, char *argv[])
 		opt_font = EARGF(usage());
 		break;
 	case 'g':
-		xw.gm = XParseGeometry(EARGF(usage()),
-				&xw.l, &xw.t, &cols, &rows);
+		opt_geom = EARGF(usage());
 		break;
 	case 'i':
 		xw.isfixed = 1;
@@ -4218,6 +4045,14 @@ run:
 
 	setlocale(LC_CTYPE, "");
 	XSetLocaleModifiers("");
+	if (!FcInit())
+		die("could not init fontconfig.\n");
+	loaduserconfig();
+	xsetcursor(0);
+	if (usershell)
+		setenv("SHELL", usershell, 1);
+	if (opt_geom)
+		xw.gm = XParseGeometry(opt_geom, &xw.l, &xw.t, &cols, &rows);
 	cols = MAX(cols, 1);
 	rows = MAX(rows, 1);
 	tnew(cols, rows);

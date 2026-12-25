@@ -47,7 +47,7 @@ What each has, as shipped:
 | Pictures (kitty graphics protocol) | yes, also from shared memory | no (sixel) | no | yes (it is kitty's protocol) | no | yes |
 | Video handed to the compositor without a copy | yes, on Wayland with an Intel GPU | no | no | no | no | no |
 | Scrollback by default | 100,000 lines | 1,000 lines | none without a patch | 2,000 lines | 10,000 lines | 10 MB |
-| Settings | a small file, read again when it changes; `config.h` and a rebuild for keys | a file, read at start | `config.h` and a rebuild | a file, read again on request | a file, read again when it changes | a file, read again on request |
+| Settings | a small file, keys too, read again when it changes | a file, read at start | `config.h` and a rebuild | a file, read again on request | a file, read again when it changes | a file, read again on request |
 | Tabs and splits | no | no | no | yes | no | yes |
 | Ligatures | yes | no | no | yes | no | yes |
 | Kitty keyboard protocol | yes | yes | no | yes | yes | yes |
@@ -103,7 +103,7 @@ make check      # model tests of the terminal core and the picture routines
 sudo make install
 ```
 
-`config.h` is made from `config.def.h` on the first build; keys, default font and colours are set there.
+`config.h` is made from `config.def.h` on the first build. It has most of the defaults of the [settings](#settings), which need no rebuild, and the few things that are not settings, like the sequences special keys send.
 
 | Build | Needs |
 |---|---|
@@ -125,24 +125,32 @@ ANDROID_NDK=/path/to/ndk sh android/build.sh   # libutdeps.so, libutcore.so, lib
 
 ## Settings
 
-Two optional files in `~/.config/underterm/`. Both are read at start and again whenever they change: open windows take the new font, padding, colours and the rest at once. A line left out means the value of `config.h`.
+Two optional files in `~/.config/underterm/`. Both are read at start and again whenever they change: open windows follow at once, nothing is built or started anew. A line left out means the value underterm was built with. A line that cannot be used is named in the corner of the window (and on stderr), and the others count.
 
-`config`:
+`config` has the settings and the keys. [`data/config`](data/config) lists all of them with their defaults; copy it there and take the `#` away from what you want to change:
 
 ```
 font = JetBrains Mono:size=12
 padding-x = 12
-padding-y = 10
-bold-is-bright = false
-faint-blend = true
-braille-dot = 0.36
-# "->" and the like joined, as the font does it
-ligatures = true
-# "Copied 12 characters" in the corner after a copy
-copy-notice = true
-# what opens a Ctrl+clicked link
-link-open = xdg-open
+cursor-shape = bar
+scrollback = 500000
+wheel-lines = 5
+word-delimiters = " ,()"
+
+key = ctrl+shift+k clear-scrollback
+key = ctrl+shift+enter send make\r
+key = ctrl+v none
+mouse = back paste
 ```
+
+| Settings | |
+|---|---|
+| Text | `font`, `cell-width`, `cell-height`, `bold-is-bright`, `faint-blend`, `ligatures`, `braille-dot`, `blink-time` |
+| Cursor | `cursor-shape`, `cursor-thickness` |
+| Window | `padding-x`, `padding-y`, `align-x`, `align-y` |
+| Scrollback, mouse, clipboard | `scrollback`, `wheel-lines`, `word-delimiters`, `double-click-time`, `triple-click-time`, `rectangle-select`, `mouse-override`, `copy-notice`, `clipboard-write`, `link-open` |
+| Drawing | `min-latency`, `max-latency`, `picture-memory`, `picture-files` |
+| Of windows opened from then on | `shell`, `term`, `columns`, `rows` |
 
 `colors`, in the syntax of a Ghostty theme (it may be a link to one):
 
@@ -153,7 +161,7 @@ foreground = #f2ecff
 cursor-color = #f2ecff
 ```
 
-`$UNDERTERM_CONFIG` and `$UNDERTERM_COLORS` name other files. Both programs read them; padding and Braille drawing apply to the Wayland one.
+`$UNDERTERM_CONFIG` and `$UNDERTERM_COLORS` name other files. Both programs read them; `braille-dot` applies to the Wayland one.
 
 ## Keys
 
@@ -167,6 +175,8 @@ cursor-color = #f2ecff
 | Ctrl+Shift+F | searches the scrollback: Enter or Up older, Shift+Enter or Down newer, Ctrl+C copies what was found, Escape ends |
 | Ctrl+- / Ctrl+= / Ctrl+0 | smaller / larger / default font |
 | Ctrl+click | opens the link under the pointer |
+
+All but Ctrl+click can be changed, and others added, with `key` and `mouse` lines in the [settings](#settings).
 
 For the prompt jump the shell has to mark its prompts. In zsh:
 
@@ -193,6 +203,7 @@ Tabs and splits (use the window manager).
 - `term.c`: the terminal itself: escape sequences, screen, scrollback. Shared by both programs.
 - `x.c`: the X11 window and drawing.
 - `wl-port/`: the Wayland window and drawing. `wl-port/mkwl.py` makes `wl.c` at build time from `x.c`, taking out what talks to X and putting these parts in, so shared drawing logic lives in one place.
+- `settings.h`: the settings, keys and colours of the user's files. A part of `x.c`.
 - `graphics.c`: the kitty graphics protocol; `wl-port/grwl.h` is its drawing on Wayland.
 - `android/`: the same for Android: `android/mkandroid.py` makes `gen/android.c` from `x.c` with the Wayland drawing and `android/code.c`; `android/host.c` runs any number of terminals in one process and draws them into Android surfaces.
 - `tests/`: the terminal core run without a window against random streams, and the picture routines against reference results.

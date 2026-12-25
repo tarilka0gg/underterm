@@ -84,6 +84,30 @@ typedef struct { XftFont *font; FT_UInt glyph; short x, y; } XftGlyphFontSpec;
 #define XftColorFree(d, v, c, col)
 #define XftXlfdParse(s, a, b) NULL
 
+/* Keys by X's names for them: those config.h has one for, X itself knows
+ * two thousand. */
+static KeySym
+XStringToKeysym(const char *s)
+{
+	static const struct { const char *name; KeySym sym; } names[] = {
+		{ "Prior", XK_Prior }, { "Next", XK_Next },
+		{ "Num_Lock", XK_Num_Lock }, { "KP_Add", XK_KP_Add },
+		{ "KP_Subtract", XK_KP_Subtract }, { "KP_Enter", XK_KP_Enter },
+		{ "comma", XK_comma }, { "period", XK_period },
+		{ "slash", XK_slash }, { "backslash", XK_backslash },
+		{ "semicolon", XK_semicolon }, { "apostrophe", XK_apostrophe },
+		{ "bracketleft", XK_bracketleft }, { "bracketright", XK_bracketright },
+		{ "grave", XK_grave },
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		if (!strcmp(s, names[i].name))
+			return names[i].sym;
+	}
+	return 0;
+}
+
 #include <hb.h>
 #include <hb-ft.h>
 

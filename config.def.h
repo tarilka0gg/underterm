@@ -1,6 +1,12 @@
 /* See LICENSE file for copyright and license details. */
 
 /*
+ * The defaults. Most of them, and the shortcuts, can be set without a rebuild
+ * in ~/.config/underterm/config (data/config lists what), which counts over
+ * this file.
+ */
+
+/*
  * appearance
  *
  * font: see http://freedesktop.org/software/fontconfig/fontconfig-user.html

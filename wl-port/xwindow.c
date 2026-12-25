@@ -73,7 +73,7 @@ typedef struct {
 	int inside; /* the pointer is over the window */
 	/* the key being handled: without Shift, in the first layout, and
 	 * whether it is pressed (1) or repeats (2), for the kitty protocol */
-	KeySym kunshifted, kbase;
+	KeySym kunshifted, kbase, klatin;
 	int ktype;
 	struct timespec keyat;  /* the last key pressed */
 	/* the input method (text-input-v3): what it is composing, shown at the

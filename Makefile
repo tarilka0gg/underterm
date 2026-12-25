@@ -16,6 +16,7 @@ WLPARTS = wl-port/mkwl.py wl-port/head.c wl-port/xwindow.c wl-port/shim.c \
 	wl-port/curl.c wl-port/wlcode.c
 X11OBJ = xobj/term.o xobj/x.o xobj/rowcolumn_diacritics_helpers.o xobj/graphics.o
 HDR = arg.h config.h term.h win.h graphics.h khash.h kvec.h
+XHDR = $(HDR) settings.h
 
 # both programs; `make wayland` or `make x11` for one
 all: wayland x11
@@ -41,7 +42,7 @@ wlobj/protocols.stamp:
 wl.c: x.c $(WLPARTS)
 	$(PYTHON) wl-port/mkwl.py
 
-wlobj/wl.o: wl.c $(HDR) config.mk wlobj/protocols.stamp
+wlobj/wl.o: wl.c $(XHDR) config.mk wlobj/protocols.stamp
 	$(CC) $(WLCFLAGS) -c wl.c -o $@
 wlobj/term.o: term.c $(HDR) config.mk wlobj/protocols.stamp
 	$(CC) $(WLCFLAGS) -c term.c -o $@
@@ -62,7 +63,7 @@ underterm: $(WLOBJ)
 xobj/term.o: term.c $(HDR) config.mk
 	mkdir -p xobj
 	$(CC) $(X11CFLAGS) -c term.c -o $@
-xobj/x.o: x.c $(HDR) config.mk
+xobj/x.o: x.c $(XHDR) config.mk
 	mkdir -p xobj
 	$(CC) $(X11CFLAGS) -c x.c -o $@
 xobj/rowcolumn_diacritics_helpers.o: rowcolumn_diacritics_helpers.c
@@ -87,14 +88,16 @@ install:
 	for p in underterm underterm-x11; do \
 		[ ! -f $$p ] || install -m 755 $$p $(DESTDIR)$(PREFIX)/bin/$$p; \
 	done
-	sed "s/VERSION/$(VERSION)/g" < underterm.1 > $(DESTDIR)$(MANPREFIX)/man1/underterm.1
+	sed "s/VERSION/$(VERSION)/g; s:PREFIX:$(PREFIX):g" < underterm.1 > $(DESTDIR)$(MANPREFIX)/man1/underterm.1
 	chmod 644 $(DESTDIR)$(MANPREFIX)/man1/underterm.1
+	install -D -m 644 data/config $(DESTDIR)$(PREFIX)/share/underterm/config
 	install -D -m 644 data/underterm.desktop $(DESTDIR)$(PREFIX)/share/applications/underterm.desktop
 	install -D -m 644 data/underterm.svg $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/underterm.svg
 	tic -sx underterm.info
 
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/underterm $(DESTDIR)$(PREFIX)/bin/underterm-x11
+	rm -f $(DESTDIR)$(PREFIX)/share/underterm/config
 	rm -f $(DESTDIR)$(PREFIX)/share/applications/underterm.desktop
 	rm -f $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/underterm.svg
 	rm -f $(DESTDIR)$(MANPREFIX)/man1/underterm.1

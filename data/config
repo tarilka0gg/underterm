@@ -1,0 +1,144 @@
+# Settings of underterm. Copy this file to ~/.config/underterm/config and take
+# the "#" away from what you want to change: open windows follow as soon as the
+# file is saved. A line left out means the value given here. If a line cannot be
+# used, the window says which one.
+
+# ---- text ----
+
+# a fontconfig name, with :size=12 (points) or :pixelsize=15
+#font = Liberation Mono:pixelsize=12:antialias=true:autohint=true
+# the room of a character, as a part of what the font asks for (0.5 to 3)
+#cell-width = 1
+#cell-height = 1
+# bold text in one of the eight basic colours takes the bright one
+#bold-is-bright = true
+# dim text is mixed with its background, not made darker
+#faint-blend = false
+# "->", "==" and the like as the font joins them
+#ligatures = true
+# the size of a dot in Braille characters (0.1 to 1)
+#braille-dot = 0.45
+# blinking text changes after this many ms (0: it does not blink)
+#blink-time = 0
+
+# ---- cursor ----
+
+# block, underline or bar; a program may choose another
+#cursor-shape = block
+# of the underline and the bar, in pixels
+#cursor-thickness = 2
+
+# ---- window ----
+
+# room around the text, in pixels
+#padding-x = 0
+#padding-y = 0
+# where the room goes that is too small for one more column or row:
+# 0 is right of the text or below it, 50 half on each side, 100 before it
+#align-x = 50
+#align-y = 50
+
+# ---- scrollback, mouse and clipboard ----
+
+# rows kept above the screen (0 to 10000000); with fewer, the newest stay
+#scrollback = 100000
+# rows a notch of the wheel moves by
+#wheel-lines = 3
+# what ends a word, for a double click
+#word-delimiters = " "
+# the longest time between the clicks, in ms
+#double-click-time = 300
+#triple-click-time = 600
+# the key held to select a rectangle: shift, ctrl, alt, super, two of them
+# (ctrl+alt) or none
+#rectangle-select = alt
+# held, clicks, the wheel and the other buttons are underterm's also in a program
+# that uses the mouse itself (dragging selects without it)
+#mouse-override = shift
+# "Copied 12 characters" in the corner
+#copy-notice = true
+# programs may put text in the clipboard (OSC 52), also from another machine
+#clipboard-write = false
+# what opens a link that is Ctrl+clicked
+#link-open = xdg-open
+
+# ---- drawing ----
+
+# wait at least and at most this many ms for a program to finish its output
+#min-latency = 2
+#max-latency = 33
+# pictures kept in memory, and their files, in MB
+#picture-memory = 300
+#picture-files = 300
+
+# ---- windows opened from now on ----
+
+# the whole path of the shell; without this line it is the one you log in with
+#shell = /bin/sh
+#term = underterm-256color
+#columns = 80
+#rows = 24
+
+# ---- keys ----
+#
+# key = ctrl+shift+f search
+#
+# What is before the last "+" is held: shift, ctrl, alt, super. Keys are named
+# by the character on them, or up, down, left, right, page-up, page-down, home,
+# end, insert, delete, enter, tab, space, backspace, escape, plus, minus, print,
+# pause, menu, f1 to f35; for any other its X name counts (wev and xev show it),
+# as for letters that are not Latin: Cyrillic_ef.
+# The last line for a key wins. After it comes what it does:
+#
+#   copy, copy-or-interrupt, paste, paste-selection, search
+#   scroll-up 5, scroll-down 5, page-up, page-down, scroll-top, scroll-bottom
+#   prompt-up, prompt-down      to the shell prompt before or after
+#   clear-scrollback
+#   zoom-in 1, zoom-out 1, zoom-reset
+#   send TEXT                   types it; \e \n \r \t \\ and \x1b may be in it
+#   none                        nothing: the key goes to the program
+#   num-lock, send-break, print-screen, print-selection, print-all
+#   pictures                    shows them or not
+#   open-picture feh, picture-info, free-pictures, debug-pictures, dump-pictures
+#
+# These are there without being written (the ones for print and break with any
+# keys held that have no line of their own):
+#key = ctrl+c copy-or-interrupt
+#key = ctrl+v paste
+#key = ctrl+shift+c copy
+#key = ctrl+shift+v paste
+#key = ctrl+shift+y paste-selection
+#key = shift+insert paste-selection
+#key = shift+page-up page-up
+#key = shift+page-down page-down
+#key = ctrl+shift+up prompt-up
+#key = ctrl+shift+down prompt-down
+#key = ctrl+shift+f search
+#key = ctrl+minus zoom-out
+#key = ctrl+equal zoom-in
+#key = ctrl+shift+plus zoom-in
+#key = ctrl+KP_Add zoom-in
+#key = ctrl+KP_Subtract zoom-out
+#key = ctrl+shift+page-up zoom-in
+#key = ctrl+shift+page-down zoom-out
+#key = ctrl+0 zoom-reset
+#key = ctrl+shift+home zoom-reset
+#key = ctrl+shift+Num_Lock num-lock
+#key = shift+print print-screen
+#key = ctrl+print print-all
+#key = print print-selection
+#key = ctrl+break send-break
+#key = ctrl+shift+f1 debug-pictures
+#key = ctrl+shift+f6 dump-pictures
+#key = ctrl+shift+f7 free-pictures
+#key = ctrl+shift+f8 pictures
+
+# The same for the mouse: middle, right, back, forward, wheel-up, wheel-down.
+# (The left button selects.)
+#mouse = middle paste-selection
+#mouse = wheel-up scroll-up
+#mouse = wheel-down scroll-down
+#mouse = shift+wheel-up page-up
+#mouse = shift+wheel-down page-down
+#mouse = ctrl+shift+middle picture-info
+#mouse = ctrl+shift+right open-picture feh

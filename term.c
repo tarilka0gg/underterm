@@ -52,24 +52,27 @@
 #define IMAGE_PLACEHOLDER_CHAR 0x10EEEE
 #define IMAGE_PLACEHOLDER_CHAR_OLD 0xEEEE
 
-/* rows of scrollback kept (their memory is taken as they fill) */
+/* rows of scrollback kept (their memory is taken as they fill), unless the
+ * settings say how many (thistsize) */
 #ifndef HISTSIZE
 #define HISTSIZE 10000
 #endif
+/* the ring they are in, and the slot i of it, counted on from either end */
+#define HSLOTS			MAX(histsize, 1)
 /* a synchronized update left open is drawn anyway after this many ms */
 #define SYNC_TIMEOUT 200
 
 /* macros */
 /* row y of the view: scrollback above, the screen below */
-#define TLINE(y)		((y) < term.scr ? hline(((y) + term.histi - \
-				term.scr + 1 + HISTSIZE) % HISTSIZE) : \
+#define TLINE(y)		((y) < term.scr ? hline(hslot((y) + \
+				term.histi - term.scr + 1)) : \
 				term.line[(y) - term.scr])
 /*
  * row y counted from the screen's top: the scrollback is above it, at
  * -1 (the newest) down to HTOP. The selection is kept in these rows.
  */
-#define HLINE(y)		((y) < 0 ? hline(((y) + term.histi + 1 + \
-				HISTSIZE) % HISTSIZE) : term.line[(y)])
+#define HLINE(y)		((y) < 0 ? hline(hslot((y) + term.histi + 1)) \
+				: term.line[(y)])
 #define HTOP			(IS_SET(MODE_ALTSCREEN) ? 0 : -term.histn)
 #define USED(y, n)		(term.used[y] = MAX(term.used[y], (n)))
 #define IS_SET(flag)		((term.mode & (flag)) != 0)
@@ -321,6 +324,7 @@ static void tstrsequence(uchar);
 
 static void drawregion(int, int, int, int);
 static Line hline(int);
+static inline int hslot(int i) { i %= HSLOTS; return i < 0 ? i + HSLOTS : i; }
 int rowlen(Line, int);
 static int rowlenfrom(Line, int, int);
 
@@ -340,6 +344,7 @@ static ssize_t xwrite(int, const char *, size_t);
 
 /* Globals */
 static Term term;
+int histsize = HISTSIZE;
 static Selection sel;
 static CSIEscape csiescseq;
 static STREscape strescseq;
@@ -719,18 +724,23 @@ selsnap(int *x, int *y, int direction)
 char *
 getsel(void)
 {
-	char *str, *ptr;
-	int y, bufsize, lastx, linelen, wrapped;
+	char *str = NULL, *ptr = NULL;
+	size_t size = 0, used, most = (size_t)(term.col + 1) * UTF_SIZ;
+	int y, lastx, linelen, wrapped;
 	const Glyph *gp, *last;
 
 	if (sel.ob.x == -1)
 		return NULL;
 
-	bufsize = (term.col+1) * (sel.ne.y-sel.nb.y+1) * UTF_SIZ;
-	ptr = str = xmalloc(bufsize);
-
 	/* append every set & selected glyph to the selection */
 	for (y = sel.nb.y; y <= sel.ne.y; y++) {
+		/* room for a full row, its end and that of the text */
+		used = ptr - str;
+		if (size - used < most) {
+			size = MAX(2 * size, used + most);
+			str = xrealloc(str, size);
+			ptr = str + used;
+		}
 		if ((linelen = tlinelen(y)) == 0) {
 			*ptr++ = '\n';
 			continue;
@@ -1481,6 +1491,48 @@ ttyuse(int fd)
 {
 	cmdfd = fd;
 	cmdnb = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) == 0;
+}
+
+/*
+ * The scrollback is n rows at most from now on; of more than that the newest
+ * stay. They are put in order at the start of the new ring.
+ */
+void
+thistsize(int n)
+{
+	PRow **h;
+	int i, k, had = term.histn, keep = MIN(term.histn, n), old = HSLOTS;
+
+	if (n == histsize)
+		return;
+	if (!term.hist) {
+		histsize = n;
+		return;
+	}
+	if (!(h = calloc(MAX(n, 1), sizeof(PRow *))))
+		return;
+	for (i = 0; i < keep; i++) {
+		k = hslot(term.histi - i);
+		h[keep - 1 - i] = term.hist[k];
+		term.hist[k] = NULL;
+	}
+	for (k = 0; k < old; k++)
+		free(term.hist[k]);
+	free(term.hist);
+	term.hist = h;
+	histsize = n;
+	term.histn = keep;
+	term.histi = keep ? keep - 1 : 0;
+	term.histgen++;
+	if (sel.ob.x != -1 && !sel.alt && sel.nb.y < -keep)
+		selclear();
+	if (term.scr > keep)
+		term.scr = keep;
+	tfulldirt();
+#ifdef __GLIBC__
+	if (had - keep > 1000)
+		malloc_trim(0);
+#endif
 }
 
 /* The scrollback is let go (not on the alternate screen, which has none). */
@@ -2257,20 +2309,21 @@ tscrollup(int orig, int n)
 	undergen++;
 
 	/* rows leaving the top of the main screen go to the scrollback */
-	if (orig == 0 && !IS_SET(MODE_ALTSCREEN)) {
+	if (orig == 0 && !IS_SET(MODE_ALTSCREEN) && histsize > 0) {
 		for (i = 0; i < n; i++) {
-			term.histi = (term.histi + 1) % HISTSIZE;
+			if (++term.histi >= histsize)
+				term.histi = 0;
 			/* a full scrollback: the row this one replaces has long
 			 * left the cache, so those to come are asked for ahead */
-			if (term.histn == HISTSIZE) {
-				const char *old = (const char *)term.hist[(term.histi + 6) % HISTSIZE];
+			if (term.histn == histsize && term.histi + 6 < histsize) {
+				const char *old = (const char *)term.hist[term.histi + 6];
 
 				__builtin_prefetch(old, 1);
 				__builtin_prefetch(old + 64, 1);
 			}
 			term.hist[term.histi] = hpack(term.hist[term.histi],
 					term.line[i], rowlenfrom(term.line[i], term.col, term.used[i]));
-			if (term.histn < HISTSIZE)
+			if (term.histn < histsize)
 				term.histn++;
 		}
 		term.histgen++;
@@ -2380,7 +2433,7 @@ tpromptjump(int dir)
 		return 0;
 	for (s = term.scr + (dir > 0 ? 1 : -1); s > 0 && s <= term.histn;
 			s += dir > 0 ? 1 : -1) {
-		h = term.hist[((term.histi - s + 1) % HISTSIZE + HISTSIZE) % HISTSIZE];
+		h = term.hist[hslot(term.histi - s + 1)];
 		if (h && h->len > 0 && (h->mode0 & ATTR_PROMPT))
 			break;
 	}
@@ -3776,7 +3829,7 @@ csihandle(void)
 		break;
 	case ' ':
 		switch (csiescseq.mode[1]) {
-		case 'q': /* DECSCUSR -- Set Cursor Style */
+		case 'q': /* DECSCUSR -- Set Cursor Style (0: the user's) */
 			if (xsetcursor(csiescseq.arg[0]))
 				goto unknown;
 			break;
@@ -5123,7 +5176,7 @@ treflow(Line *scr, int col, int row, TCursor *c)
 	for (k = 0, joined = 0, wrapped = 0; k < nsrc; k++, joined = wrapped) {
 		/* the old row k: from the scrollback (taken out of it) or the screen */
 		if (k < hn) {
-			i = (term.histi - hn + 1 + k + 2*HISTSIZE) % HISTSIZE;
+			i = hslot(term.histi - hn + 1 + k);
 			p = term.hist[i];
 			term.hist[i] = NULL;
 			if (col == ocol) {
@@ -5239,11 +5292,11 @@ treflow(Line *scr, int col, int row, TCursor *c)
 		top = ncy;
 	for (k = top + row; k < n; k++)
 		free(dst[k]);
-	nh = MIN(top, HISTSIZE);
+	nh = MIN(top, histsize);
 	for (k = 0; k < top - nh; k++)
 		free(dst[k]);
 	/* slots kept for reuse after the scrollback was cleared */
-	for (k = 0; k < HISTSIZE; k++) {
+	for (k = 0; k < HSLOTS; k++) {
 		if (term.hist[k]) {
 			free(term.hist[k]);
 			term.hist[k] = NULL;
@@ -5286,7 +5339,6 @@ tresize(int col, int row)
 	int alt = IS_SET(MODE_ALTSCREEN);
 	int minrow = MIN(row, term.row);
 	int mincol = MIN(col, term.col);
-	int *bp;
 	Line *prim, *scnd;
 	TCursor *pc = alt ? &savedcur[0] : &term.c;
 	const Glyph *a = alt ? &term.c.attr : &savedcur[1].attr;
@@ -5298,7 +5350,7 @@ tresize(int col, int row)
 	}
 	if (!term.hist) {
 		/* (not written to: only what is used of it takes memory) */
-		if (!(term.hist = calloc(HISTSIZE, sizeof(PRow *))))
+		if (!(term.hist = calloc(HSLOTS, sizeof(PRow *))))
 			die("calloc: %s\n", strerror(errno));
 	}
 	if (term.row > 0)
@@ -5379,13 +5431,12 @@ tresize(int col, int row)
 	}
 	term.tabs = xrealloc(term.tabs, col * sizeof(*term.tabs));
 	if (col > term.col) {
-		bp = term.tabs + term.col;
-
-		memset(bp, 0, sizeof(*term.tabs) * (col - term.col));
-		while (--bp > term.tabs && !*bp)
-			/* nothing */ ;
-		for (bp += tabspaces; bp < term.tabs + col; bp += tabspaces)
-			*bp = 1;
+		memset(term.tabs + term.col, 0, sizeof(*term.tabs) * (col - term.col));
+		/* on from the last stop there is */
+		for (x = MAX(term.col - 1, 0); x > 0 && !term.tabs[x]; x--)
+			;
+		for (x += tabspaces; x < col; x += tabspaces)
+			term.tabs[x] = 1;
 	}
 	/* update terminal size */
 	term.col = col;

@@ -1,7 +1,7 @@
 /*
  * The window and the input, by Wayland.
  */
-static int borderpx0, cursorthickness0;
+static int borderpx0;
 static const char *textmimes[] = {
 	"text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING",
 };
@@ -1059,8 +1059,8 @@ wlsize(int lw, int lh, int force)
 		w = (xw.lw * xw.scale + 60) / 120;
 		h = (xw.lh * xw.scale + 60) / 120;
 	} else {
-		w = 2 * borderpx + xw.cols * win.cw;
-		h = 2 * borderpx + xw.rows * win.ch;
+		w = 2 * MAX(borderpx, padx) + xw.cols * win.cw;
+		h = 2 * MAX(borderpx, pady) + xw.rows * win.ch;
 	}
 	if (!xw.ttyup) {
 		/* run() sizes the terminal once there is one */
@@ -1414,7 +1414,6 @@ kpress(KeySym ksym, uint state, char *buf, int len)
 {
 	char *customkey;
 	Rune c;
-	Shortcut *bp;
 	int find;
 
 	if (IS_SET(MODE_KBDLOCK))
@@ -1424,12 +1423,8 @@ kpress(KeySym ksym, uint state, char *buf, int len)
 		return;
 
 	/* 1. shortcuts */
-	for (bp = shortcuts; bp < shortcuts + LEN(shortcuts); bp++) {
-		if (ksym == bp->keysym && match(bp->mod, state)) {
-			bp->func(&(bp->arg));
-			return;
-		}
-	}
+	if (keyshortcut(ksym, xw.kunshifted, xw.klatin, state))
+		return;
 
 	if (find)
 		return;
@@ -1462,17 +1457,25 @@ kpress(KeySym ksym, uint state, char *buf, int len)
 	ttywrite(buf, len, 1);
 }
 
-/* The key in its layout without Shift, and in the first layout. */
+/* The key in its layout without Shift, in the first layout, and in the first
+ * one that has a Latin character on it. */
 static void
 wlkeybase(xkb_keycode_t code)
 {
 	const xkb_keysym_t *syms;
-	xkb_layout_index_t l = xkb_state_key_get_layout(xw.xstate, code);
+	xkb_layout_index_t l = xkb_state_key_get_layout(xw.xstate, code), n;
 
 	xw.kunshifted = xkb_keymap_key_get_syms_by_level(xw.keymap, code, l, 0,
 			&syms) > 0 ? syms[0] : 0;
 	xw.kbase = xkb_keymap_key_get_syms_by_level(xw.keymap, code, 0, 0,
 			&syms) > 0 ? syms[0] : 0;
+	xw.klatin = 0;
+	n = xkb_keymap_num_layouts_for_key(xw.keymap, code);
+	for (l = 0; l < n && !xw.klatin; l++) {
+		if (xkb_keymap_key_get_syms_by_level(xw.keymap, code, l, 0,
+				&syms) == 1 && syms[0] > 0x20 && syms[0] < 0x7f)
+			xw.klatin = syms[0];
+	}
 }
 
 /* A key let go: told only to a program that asked for releases. */
@@ -1532,19 +1535,10 @@ wlkey(xkb_keycode_t code)
 	 * another layout, as the character sent already does.
 	 */
 	if ((xw.mods & ControlMask) && ((sym >= 0x100 && sym < 0xfd00) ||
-			sym >= 0x1000000) && xw.keymap) {
-		xkb_layout_index_t l, nl = xkb_keymap_num_layouts_for_key(xw.keymap, code);
-		const xkb_keysym_t *syms;
-
-		for (l = 0; l < nl; l++) {
-			if (xkb_keymap_key_get_syms_by_level(xw.keymap, code, l, 0,
-					&syms) == 1 && syms[0] > 0x20 && syms[0] < 0x7f) {
-				sym = syms[0];
-				if ((xw.mods & ShiftMask) && sym >= 'a' && sym <= 'z')
-					sym -= 'a' - 'A';
-				break;
-			}
-		}
+			sym >= 0x1000000) && xw.klatin) {
+		sym = xw.klatin;
+		if ((xw.mods & ShiftMask) && sym >= 'a' && sym <= 'z')
+			sym -= 'a' - 'A';
 	}
 	kpress(sym, xw.mods, buf, len);
 	xw.need = 1;
@@ -1978,6 +1972,16 @@ static const struct xdg_toplevel_listener tllistener = {
 	.wm_capabilities = tlcaps,
 };
 
+/* The lengths the settings have, in pixels of the scaled window. */
+static void
+wllengths(void)
+{
+	borderpx = MAX(borderpx0 ? 1 : 0, (borderpx0 * xw.scale + 60) / 120);
+	padx = (padx0 * xw.scale + 60) / 120;
+	pady = (pady0 * xw.scale + 60) / 120;
+	cursorthickness = MAX(1, ((int)cursorthick0 * xw.scale + 60) / 120);
+}
+
 /* The compositor shows us at another scale: the same window, other pixels. */
 static void
 fracscale(void *data, struct wp_fractional_scale_v1 *f, uint32_t scale)
@@ -1985,10 +1989,7 @@ fracscale(void *data, struct wp_fractional_scale_v1 *f, uint32_t scale)
 	if (scale == (uint32_t)xw.scale || scale < 30)
 		return;
 	xw.scale = scale;
-	borderpx = MAX(borderpx0 ? 1 : 0, (borderpx0 * xw.scale + 60) / 120);
-	padx = (padx0 * xw.scale + 60) / 120;
-	pady = (pady0 * xw.scale + 60) / 120;
-	cursorthickness = MAX(1, (cursorthickness0 * xw.scale + 60) / 120);
+	wllengths();
 	xunloadfonts();
 	xloadfonts(usedfont, usedfontsize);
 	wlsize(0, 0, 1);
@@ -2050,16 +2051,16 @@ wluserfiles(void)
 
 	if (!what)
 		return;
-	if (reloaduserfiles(what)) {
-		usedfont = font;
-		defaultfontsize = 0;
-		xunloadfonts();
-		xloadfonts(usedfont, 0);
+	reloaduserfiles(what);
+	if (what & 2) {
+		wllengths();
+		xresetcursor();
+		if (!blinktimeout) /* text it had just hidden is seen again */
+			win.mode &= ~MODE_BLINK;
+		wlsize(0, 0, 1);
 	}
-	padx = (padx0 * xw.scale + 60) / 120;
-	pady = (pady0 * xw.scale + 60) / 120;
-	xloadcols();
-	wlsize(0, 0, 1);
+	if (what & 1)
+		xloadcols();
 	redraw();
 	xw.need = 1;
 }
@@ -2072,11 +2073,8 @@ xinit(int cols, int rows)
 	xw.scale = 120;
 	/* UNDERTERM_DIRECT=0: always by copy (see wdirect) */
 	xw.direct = getenv("UNDERTERM_DIRECT") && !strcmp(getenv("UNDERTERM_DIRECT"), "0") ? 0 : -1;
-	loaduserconfig();
-	padx = padx0;
-	pady = pady0;
 	borderpx0 = borderpx;
-	cursorthickness0 = cursorthickness;
+	wllengths();
 	xw.cols = cols;
 	xw.rows = rows;
 
@@ -2103,8 +2101,8 @@ xinit(int cols, int rows)
 	xloadcols();
 	watchuserfiles();
 
-	win.w = 2 * borderpx + cols * win.cw;
-	win.h = 2 * borderpx + rows * win.ch;
+	win.w = 2 * MAX(borderpx, padx) + cols * win.cw;
+	win.h = 2 * MAX(borderpx, pady) + rows * win.ch;
 
 	/* the keyboard */
 	xw.xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
@@ -2356,7 +2354,6 @@ main(int argc, char *argv[])
 	prctl(PR_SET_NAME, "undtrm");
 	xw.l = xw.t = 0;
 	xw.isfixed = False;
-	xsetcursor(cursorshape);
 
 	ARGBEGIN {
 	case 'a':
@@ -2373,7 +2370,7 @@ main(int argc, char *argv[])
 		opt_font = EARGF(usage());
 		break;
 	case 'g':
-		sscanf(EARGF(usage()), "%ux%u", &cols, &rows);
+		opt_geom = EARGF(usage());
 		break;
 	case 'i':
 		xw.isfixed = 1;
@@ -2409,6 +2406,12 @@ run:
 		opt_title = (opt_line || !opt_cmd) ? "underterm" : opt_cmd[0];
 
 	setlocale(LC_CTYPE, "");
+	loaduserconfig();
+	xsetcursor(0);
+	if (usershell)
+		setenv("SHELL", usershell, 1);
+	if (opt_geom)
+		sscanf(opt_geom, "%ux%u", &cols, &rows);
 	cols = MAX(cols, 1);
 	rows = MAX(rows, 1);
 	tnew(cols, rows);

@@ -131,6 +131,7 @@ void ttypaste(char *, size_t, int, int);
 void ttyuse(int);
 char *tgetall(void);
 void tclearhist(void);
+void thistsize(int);
 
 void resettitle(void);
 
@@ -153,6 +154,8 @@ size_t utf8decode(const char *, Rune *, size_t);
 void *xmalloc(size_t);
 void *xrealloc(void *, size_t);
 char *xstrdup(const char *);
+
+extern int histsize; /* rows of scrollback kept at most */
 
 /* config.h globals */
 extern char *utmp;
