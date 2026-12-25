@@ -147,7 +147,7 @@ def play(seed, seconds):
     with Session(None, *options, size="%dx%d" % (cols, rows)) as s:
         keeper = s.keeper()
         good = s.client(cols, rows, push=rand.choice((0, 0, 50)))
-        others = []
+        others, deaf = [], 0  # deaf: so long the program reads nothing
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             s.program.sock.setblocking(False)
@@ -155,8 +155,12 @@ def play(seed, seconds):
                 s.program.sock.send(printer.some(rand.choice((1, 5, 50, 400))))
             except BlockingIOError:
                 pass
+            if rand.random() < 0.02:
+                deaf = rand.randrange(200)
             try:
-                s.program.sock.recv(1 << 20)
+                deaf -= 1
+                if deaf < 0:
+                    s.program.sock.recv(1 << 20)
             except BlockingIOError:
                 pass
             finally:
@@ -166,7 +170,8 @@ def play(seed, seconds):
             if rand.random() < 0.1:
                 good.type(rand.choice(("x", "\r", "\3", "")) or "y")
             if rand.random() < 0.02:
-                good.paste("p\033[201~q\n" * rand.randrange(200))
+                good.sock.settimeout(20)
+                good.paste("p\033[201~q\n" * rand.randrange(rand.choice((200, 80000))))
             if len(others) < 6 and rand.random() < 0.3:
                 c = Client(s.view if rand.random() < 0.3 else s.path, cols, rows, hello=rand.random() < 0.8, ack=rand.random() < 0.5)
                 c.reads = rand.random() < 0.7

@@ -5,12 +5,15 @@
 #   sh keeper/tests/run.sh long    a gigabyte of output, a client that stops for a minute, minutes of random bytes
 #
 # Twice: as they are, with the sandbox; and with the address and undefined-behaviour sanitizers, which cannot be had
-# together with it. Needs python3 and, for the tests with real programs, less, nvim, htop and tmux.
+# together with it. Then random bytes. Needs python3 and, for the tests with real programs, less, nvim, htop and tmux.
+# JOBS: how many at once (4). OUT: a folder for what they say, kept; else it is kept only if something is wrong.
 cd "$(dirname "$0")" || exit 1
 out=${OUT:-$(mktemp -d /tmp/utk-out-XXXXXX)}
 mkdir -p "$out"
-[ "$1" = long ] && export UT_LONG=1
+seconds=15
+[ "$1" = long ] && export UT_LONG=1 && seconds=300
 export PYTHONDONTWRITEBYTECODE=1 ASAN_OPTIONS=detect_leaks=0
+bad=0
 
 all() {
 	for f in test_*.py; do
@@ -27,13 +30,27 @@ run() {
 		else
 			echo "WRONG '"$1"' {}, see '"$out/$1"'-{}"
 			exit 1
-		fi'
+		fi' || bad=1
+}
+
+# once NAME COMMAND...
+once() {
+	name=$1
+	shift
+	if "$@" > "$out/$name" 2>&1; then
+		echo "ok    $name: $(tail -n 1 "$out/$name")"
+	else
+		echo "WRONG $name, see $out/$name"
+		bad=1
+	fi
 }
 
 run plain ut-keeper ut-attach "--sandbox full"
-one=$?
 run sanitized ut-keeper-san ut-attach-san "--sandbox off"
-two=$?
-[ $one = 0 ] && [ $two = 0 ] || exit 1
+ASAN_OPTIONS=$ASAN_OPTIONS:quarantine_size_mb=16
+once fuzz-view ../obj-san/fuzz-view "$seconds"
+once fuzz python3 fuzz.py "$seconds"
+
+[ $bad = 0 ] || exit 1
 [ -n "$OUT" ] || rm -rf "$out"
 echo good

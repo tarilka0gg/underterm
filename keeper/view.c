@@ -1176,7 +1176,8 @@ view_place(int *x, int *y)
 void
 view_leave(Buf *b)
 {
-	int i, x, y, used = MIN(cy - oy, shown.rows - 1);
+	/* (after a frame that was refused the cursor may be out of sight) */
+	int i, x, y, used = MAX(MIN(cy - oy, shown.rows - 1), NOWHERE);
 
 	out = b;
 	inked = 0;

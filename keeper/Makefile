@@ -67,7 +67,11 @@ ut-attach$(B): $(ATTACHOBJ)
 # (memmove of nothing from NULL is no mistake that matters: C2y allows it)
 sanitized:
 	$(MAKE) B=-san CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-sanitize=nonnull-attribute" \
-		ut-keeper-san ut-attach-san
+		ut-keeper-san ut-attach-san obj-san/fuzz-view
+
+# frames from a keeper that lies, for ut-attach
+$(O)/fuzz-view: tests/fuzz-view.c $(O)/view.o $(O)/proto.o $(O)/diacritics.o
+	$(CC) $(FLAGS) -pie -o $@ tests/fuzz-view.c $(O)/view.o $(O)/proto.o $(O)/diacritics.o
 
 check: all sanitized
 	sh tests/run.sh
