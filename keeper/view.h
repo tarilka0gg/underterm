@@ -38,5 +38,7 @@ void view_leave(Buf *out);
 
 /* Where a cell of the terminal is in the session: 0 if it is outside. From 0. */
 int view_place(int *x, int *y);
+/* Whether the terminal was asked to tell of the mouse in the old way: CSI M and three bytes. */
+int view_oldmouse(void);
 
 #endif

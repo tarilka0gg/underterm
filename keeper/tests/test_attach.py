@@ -307,7 +307,7 @@ class Attached(unittest.TestCase):
 
     def test_keys(self):
         """All keys arrive as they were typed, whatever pieces they come in."""
-        keys = ["a", "é", "漢字", "\x01", "\x03", "\x1b[A", "\x1bOA", "\x1b[1;5C", "\x1b[15~", "\x1bx", "\x1bé", "\x7f", "\t", "\x1b[Z", "\r",
+        keys = ["a", "é", "漢字", "\x01", "\x03", "\x1b[A", "\x1b[M", "\x1bOA", "\x1b[1;5C", "\x1b[15~", "\x1bx", "\x1bé", "\x7f", "\t", "\x1b[Z", "\r",
                 "\x1b[97;5u", "\x1b[57441;2u", "\x1b[13;2u", "\x1b[27;5;13~", "\x1c\x1c", "\x1cx", "\x1b[92;5u\x1b[120u"]
         want = "".join(keys).replace("\x1c\x1c", "\x1c")
         with Session(size="80x24") as s, Nested(s) as n:
@@ -365,6 +365,11 @@ class Attached(unittest.TestCase):
             self.assertEqual(s.program.said(on), b"")
             n.outside.type("\033[O\033[I")
             self.assertEqual(s.program.hears(b"I"), b"\033[O\033[I")
+            # the old way to tell of the mouse
+            s.program.said("\033[?1006l")
+            n.outside.until(lambda c: 1006 not in c.screen.modes)
+            n.outside.type("\033[M #*\033[M##*")
+            self.assertEqual(s.program.hears(b"##*"), b"\033[M #*\033[M##*")
 
     def test_only_watching(self):
         with Session(size="80x24") as s, Nested(s, options="--view") as n:

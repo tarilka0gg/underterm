@@ -1192,6 +1192,14 @@ view_place(int *x, int *y)
 	return *x >= 0 && *y >= 0 && *x < grid.cols && *y < grid.rows;
 }
 
+int
+view_oldmouse(void)
+{
+	unsigned mouse = told.modes >> 1; /* passed[] from 9 on; the last of them is the new way */
+
+	return mouse && mouse < 1u << (LEN(passed) - 2);
+}
+
 void
 view_leave(Buf *b)
 {

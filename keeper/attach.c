@@ -558,7 +558,7 @@ token(const unsigned char *p, size_t n)
 		return 0;
 	switch (p[1]) {
 	case '[':
-		if (n > 2 && p[2] == 'M') /* the mouse, as it was told long ago */
+		if (n > 2 && p[2] == 'M' && view_oldmouse()) /* else it is a key: Ctrl-Delete in underterm */
 			return n < 6 ? 0 : 6;
 		for (i = 2; i < n && p[i] >= ' ' && p[i] < '@'; i++)
 			;
