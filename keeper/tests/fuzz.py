@@ -145,7 +145,8 @@ def play(seed, seconds):
     printer = Printer(rand)
     cols, rows = rand.choice((20, 37, 80, 211)), rand.choice((4, 11, 24, 50))
     options = [["--clipboard"], []][rand.randrange(2)] + ["--history", str(rand.choice((1, 50, 1000, 100000))), "--history-bytes", str(rand.choice((10000, 1000000, 33554432))),
-                                                         "--picture-bytes", str(rand.choice((1000, 100000, 67108864)))]
+                                                         "--picture-bytes", str(rand.choice((1000, 100000, 67108864))),
+                                                         "--cut", str(rand.choice((0, 0, 0, 300, 5000)))]
     with Session(None, *options, size="%dx%d" % (cols, rows)) as s:
         keeper = s.keeper()
         good = s.client(cols, rows, push=rand.choice((0, 0, 50)))
