@@ -1156,19 +1156,62 @@ putrows(Pen *p, Shadow *s, Way *q, int notop, size_t most)
 	return 0;
 }
 
-/* All cells of a row, for somebody who has nothing yet. */
-static void
-wholerow(Pen *p, const Row *w)
+/*
+ * A row for somebody who has nothing yet: n cells of it, the others are blank.
+ * Returns whether the line goes on in the next row.
+ */
+static int
+wholerow(Pen *p, const Glyph *l, int n)
 {
-	int x, end = p->cols - (w->on == 2);
+	Cell *c = work.spare[0].c;
+	const Glyph *g;
+	int x, on = n == p->cols && l[n-1].mode & ATTR_WRAP;
 
-	while (!w->on && end > 0 && empty(&w->c[end-1]) && w->c[end-1].bg == defaultbg)
-		end--;
-	for (x = 0; x < end; x++) {
-		if (!(w->c[x].look & ATTR_WDUMMY))
-			putcell(p, &w->c[x]);
+	if (on && l[n-1].mode & ATTR_WPAD && n > 1)
+		n--; /* no part of the text */
+	while (!on && n > 0 && l[n-1].u == ' ' && !(l[n-1].mode & (LOOKS | ATTR_IMAGE)) && !l[n-1].link &&
+	       l[n-1].bg == defaultbg)
+		n--;
+	for (x = 0; x < n; x++) {
+		g = &l[x];
+		/* most of all: a letter that looks like the one before it, or a blank */
+		if (BETWEEN(g->u, ' ', 0x7e) && g->bg == p->bg && !g->link && !p->link &&
+		    !((g->mode | p->look) & (ATTR_IMAGE | ATTR_WIDE | ATTR_WDUMMY | LINES)) &&
+		    (g->u == ' ' || (g->fg == p->fg && (g->mode & LOOKS) == p->look && p->decor == DECOR_DEFAULT_COLOR))) {
+			c[x].look = c[x].id = 0;
+			*room(p->b, 1) = g->u;
+			p->b->n++;
+			continue;
+		}
+		cellof(&c[x], l, x, n);
+		if (!(c[x].look & ATTR_WDUMMY))
+			putcell(p, &c[x]);
 	}
 	plain(p);
+	return on;
+}
+
+/* Row number y, in the scrollback or on the main screen, and how many cells
+ * of it there are: the rest is blank, and not filled in (most rows are short).
+ * NULL in l: there is no such row. */
+static int
+cellsof(uint32_t y, const Glyph **l)
+{
+	static Glyph *line;
+	static int cols;
+	int back = term.gone - y;
+	PRow *h;
+
+	if (back < 1 || back > term.histn) {
+		back = -back;
+		*l = back < 0 || back >= term.row ? NULL : (IS_SET(MODE_ALTSCREEN) ? term.alt : term.line)[back];
+		return term.col;
+	}
+	if (cols != term.col)
+		line = xrealloc(line, (cols = term.col) * sizeof(Glyph));
+	*l = line;
+	h = term.hist[(term.histi + 1 - back + HISTSIZE) % HISTSIZE];
+	return h ? hunpack(h, line, MIN(h->len, cols)) : 0;
 }
 
 /* How many of the newest n rows of the scrollback go into PUSHBYTES. */
@@ -1177,8 +1220,9 @@ mostrows(int n)
 {
 	static Buf b;
 	Pen p = { .b = &b, .fg = defaultfg, .bg = defaultbg, .decor = DECOR_DEFAULT_COLOR, .cols = term.col };
+	int i, cells, numbers = lastlink != 0;
+	const Glyph *l;
 	size_t sum = 0;
-	int i, numbers = lastlink != 0;
 	PRow *h;
 
 #if CLUSTERS
@@ -1194,8 +1238,8 @@ mostrows(int n)
 		return n;
 	for (i = 1, sum = 0; i <= n; i++) {
 		b.n = 0;
-		makerow(&work.spare[0], HLINE(-i), term.col);
-		wholerow(&p, &work.spare[0]);
+		cells = cellsof(term.gone - i, &l);
+		wholerow(&p, l, cells);
 		if ((sum += b.n + 16) > PUSHBYTES)
 			return i - 1;
 	}
@@ -1297,22 +1341,12 @@ frame_make(Shadow *s, int push, Buf *out, FrameInfo *fi)
 
 /* ---- the scrollback for clients that ask ---- */
 
-/* Row number y, in the scrollback or on the main screen. NULL: there is none. */
-static const Glyph *
-numbered(uint32_t y)
-{
-	if (y != term.gone && term.gone - y <= (uint32_t)term.histn)
-		return HLINE(-(int)(term.gone - y));
-	if (y - term.gone < (uint32_t)term.row)
-		return (IS_SET(MODE_ALTSCREEN) ? term.alt : term.line)[y - term.gone];
-	return NULL;
-}
-
 int
 frame_rows(uint32_t epoch, uint32_t first, uint32_t count, Buf *out)
 {
 	const Glyph *l;
 	uint32_t n;
+	int cells;
 
 	if (epoch != term.epoch)
 		return -1;
@@ -1320,34 +1354,11 @@ frame_rows(uint32_t epoch, uint32_t first, uint32_t count, Buf *out)
 	for (n = 0; n < count; n++) {
 		Pen p = { .b = out, .fg = defaultfg, .bg = defaultbg, .decor = DECOR_DEFAULT_COLOR, .cols = term.col };
 
-		if (!(l = numbered(first + n)))
-			continue;
-		makerow(&work.spare[0], l, term.col);
-		wholerow(&p, &work.spare[0]);
-		putstr(out, work.spare[0].on ? "\v" : "\n");
+		cells = cellsof(first + n, &l);
+		if (l)
+			putstr(out, wholerow(&p, l, cells) ? "\v" : "\n");
 	}
 	return 0;
-}
-
-/* The same row, and how many cells of it there are: the rest is blank, and
- * not filled in (most rows are short). */
-static int
-cellsof(uint32_t y, const Glyph **l)
-{
-	static Glyph *line;
-	static int cols;
-	int back = term.gone - y;
-	PRow *h;
-
-	if (back < 1 || back > term.histn) {
-		*l = numbered(y);
-		return term.col;
-	}
-	if (cols != term.col)
-		line = xrealloc(line, (cols = term.col) * sizeof(Glyph));
-	*l = line;
-	h = term.hist[(term.histi + 1 - back + HISTSIZE) % HISTSIZE];
-	return h ? hunpack(h, line, MIN(h->len, cols)) : 0;
 }
 
 /* What is compared of a character: without its marks, and small if the case
