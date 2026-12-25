@@ -45,6 +45,7 @@ enum {
 	MOSTAHEAD = 16,
 	READSIZE = 64 << 10,     /* of a client at a time */
 	OUTFULL = 256 << 10,     /* so much not sent yet: nothing more is answered */
+	ALLFULL = 64 << 20,      /* ... to all clients together: somebody has to go */
 	INPUTFULL = 1 << 20,     /* so much not read by the program: no more is taken */
 	INPUTLITTLE = 64 << 10,  /* ... but this, of those who did not fill it */
 	INFULL = 2 * CLIENTMSG,  /* ... and so much is kept here, to get at the ACKs behind it */
@@ -114,6 +115,7 @@ typedef struct {
 	int focused;
 	Buf in, out;
 	size_t off;              /* out.p[0..off) went out */
+	double clear;            /* when all of it had gone out last */
 	/* what it shows */
 	Shadow *shadow;
 	int dirty;               /* there may be something new since its last frame */
@@ -165,6 +167,7 @@ static char status[64];          /* ... END's JSON */
 static double overuntil;
 static int hurry;                /* ... and nobody is waited for */
 static double cost;              /* ms that answers took in this turn */
+static int anew;                 /* a frame for one client changed what all the others show */
 static int turn;                 /* the client whose turn is first: the one after the last that had a costly answer */
 static int seen;                 /* a client was there to see the end */
 
@@ -1056,6 +1059,8 @@ sendframe(Client *c, double t, int more, size_t cut)
 			return;
 		}
 		core_droplinks();
+		everybody(0);
+		anew = 1;
 	}
 	if ((c->dirty = fi.more)) {
 		/* a key's echo may be in the rows that are not told yet */
@@ -1344,6 +1349,8 @@ talk(Client *c, double t, int more, double *wait)
 		c->out.n = c->off = 0;
 	} else if (cango(c)) {
 		*wait = 0; /* there is room now, and poll does not say so */
+	} else if (c->dirty && !over && present(c) && !pending(c) && mayframe(c, t, more, wait)) {
+		*wait = 0; /* the frame ended early (cut), the rest goes behind it */
 	}
 }
 
@@ -1359,6 +1366,31 @@ clean(Client *c, double t, double *wait)
 		*wait = 0; /* one more round: the size and the others depend on it */
 	} else if (timed) {
 		*wait = least(*wait, c->since + most - t);
+	}
+}
+
+/* What waits for all clients together has a limit too: 32 of them that ask for
+ * large pictures and read nothing would take half a gigabyte. Of those with a
+ * lot the one loses its connection that has not read all for the longest time,
+ * but first those that only watch. (Not the one with the most: then whoever
+ * reads nothing could keep pictures from those who do.) It is not told, as it
+ * would not read it; it may be back at once. */
+static void
+relieve(double t, double *wait)
+{
+	Client *c, *o;
+	size_t all;
+
+	for (;;) {
+		for (c = clients, o = NULL, all = 0; c < clients + LEN(clients); c++) {
+			all += pending(c);
+			if (pending(c) > OUTFULL && (!o || c->write < o->write || (c->write == o->write && c->clear < o->clear)))
+				o = c;
+		}
+		if (all <= ALLFULL || !o)
+			return;
+		dropclient(o, t);
+		*wait = 0;
 	}
 }
 
@@ -1439,6 +1471,8 @@ loop(void)
 				listen_(c, t);
 			else if (c->fd >= 0 && p[2+k].revents & (POLLHUP | POLLERR))
 				c->eof = 1;
+			if (!pending(c))
+				c->clear = t;
 			if (c->fd >= 0)
 				goon(c, t);
 		}
@@ -1475,6 +1509,10 @@ loop(void)
 			if (c->fd >= 0)
 				clean(c, t, &wait);
 		}
+		relieve(t, &wait);
+		if (anew)
+			wait = 0;
+		anew = 0;
 		tellparent(t, &wait);
 		sendout(opt.parent, &parent.out, &parent.off, &parent.gone);
 		if (done(t, &wait))

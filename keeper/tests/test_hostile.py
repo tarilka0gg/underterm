@@ -1,12 +1,14 @@
 """Clients that ask for more than their share: whoever only watches a session must not be able to hold up those who work
 in it. (Every client is somebody who was let in; but one of them can be a program gone wrong, or a guest.)"""
 
+import os
 import struct
 import threading
 import time
 import unittest
 
-from client import FIND, FOCUS, FOUND, PICTURE, ROWS, SANITIZED, Session, status
+from client import FIND, FOCUS, FOUND, KPICTURE, PICTURE, ROWS, SANITIZED, Session, status
+from test_pictures import kitty, seen
 
 ROW = "the quick brown fox jumps over the lazy dog, again and again and again, until the row is nearly full of words"
 FULL = "seq 1 100000 | sed 's/$/ %s/'; echo filled; exec cat" % ROW
@@ -113,6 +115,54 @@ class Hostile(unittest.TestCase):
     def test_all_at_once(self):
         self.held_up(8, lambda c: find(1, b"quick brown cat") + message(ROWS, struct.pack("<3I", c.epoch, 0, 2000)) +
                      message(FOCUS, b"\1") + message(PICTURE, struct.pack("<I", 7)))
+
+    @unittest.skipIf(SANITIZED, "it measures memory")
+    def test_pictures_nobody_reads(self):
+        """Many who ask for a large picture and do not read it. What waits for all of them together has a limit; those who
+        were first to stop reading lose their connections. Who comes later and reads gets everything, and so does who works."""
+        with Session(None, size="80x24") as s:
+            owner = s.client(80, 24)
+            s.program.said(kitty("a=T,f=24,s=1300,v=1000,i=1,c=20,r=10,q=2", os.urandom(1300 * 1000 * 3)), 30)
+            s.program.said("\033[H\033[40C" + kitty("a=T,f=24,s=2000,v=1700,i=2,c=20,r=10,q=2", os.urandom(2000 * 1700 * 3)), 30)
+            owner.until(lambda c: len({cell[0] for cell in seen(c).values()}) == 2, 10)
+            cells = seen(owner)
+            number, larger = (struct.pack("<I", cells[min(cells, key=lambda at: (at[1] > 40) != right)][0]) for right in (False, True))
+            watchers = [s.client(0, 0, viewer=True) for _ in range(30)]
+            for w in watchers:
+                w.until(lambda c: c.number)
+            keeper = s.keeper()
+            before, most, slowest = status(keeper, "RssAnon"), 0, 0
+            for w in watchers:
+                w.send(PICTURE, number)
+            for _ in range(40):
+                at = time.monotonic()
+                serial = owner.type("x")
+                s.program.hears(b"x")
+                s.program.heard = b""
+                s.program.print("x")
+                owner.until(lambda c: c.written >= serial)
+                slowest = max(slowest, time.monotonic() - at)
+                most = max(most, status(keeper, "RssAnon"))
+            self.assertLess(most - before, 90000000)  # 64 MiB and what comes in one turn; all of it would be 117 MB
+            self.assertLess(slowest, 0.2)
+            time.sleep(0.2)  # the parent is told at most every 50 ms
+            still = s.state()["clients"] - 1
+            self.assertTrue(16 <= still <= 20, still)  # so many of 3.9 MB go into the 64 MiB
+            # an honest one who comes now, and who works here: for them others have to go, not they
+            late = s.client(0, 0, viewer=True)
+            for c in late, owner, late, owner:
+                self.assertGreater(len(c.ask(PICTURE, larger, KPICTURE)), 10200000)
+            time.sleep(0.2)
+            still = s.state()["clients"] - 2
+            self.assertTrue(12 <= still <= 17, still)
+            # those that are still there get theirs, when they read at last
+            got = 0
+            for w in watchers:
+                try:
+                    got += len(w.ask(PICTURE, number, KPICTURE)) > 3900000
+                except (AssertionError, OSError):
+                    pass
+            self.assertEqual(got, still)
 
     def test_each_search_is_answered_in_its_order(self):
         """A page asks again with every letter that is typed. The last answer is the whole one."""

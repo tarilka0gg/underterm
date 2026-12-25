@@ -589,6 +589,11 @@ class Pace(unittest.TestCase):
             late.quiet()
             self.assertEqual(late.screen.seen(), c.screen.seen())
             self.assertEqual(c.screen.text()[5], "x" * 79)
+            # the second piece does not wait until the first has arrived, but the third does
+            waits = s.client(80, 24, ack=False)
+            waits.until(lambda c: c.number == 2, 1)
+            waits.quiet(0.3)
+            self.assertEqual(waits.number, 2)
 
     def test_idle(self):
         """Nobody does anything: the keeper does not wake up, not once."""
