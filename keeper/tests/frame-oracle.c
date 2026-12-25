@@ -951,10 +951,11 @@ toolarge(int kind)
 /*
  * A long history comes in slices, so that nobody else waits: 1000 rows at
  * most and about so many bytes in each. One line without an end is a part of
- * it, there is no good place to cut that.
+ * it, there is no good place to cut that. comesback: every third frame is the
+ * last one of a connection, and the next one says how far the client is.
  */
 static void
-slices(size_t most)
+slices(size_t most, int comesback)
 {
 	char when[40];
 	int i, y, n, frames = 0, rows = 0, was;
@@ -989,6 +990,12 @@ slices(size_t most)
 			fail("%s: %d rows, %zu bytes", when, rows - was, out.n);
 		if (fi.top != (uint32_t)rows || (!fi.more && rows != (int)term.gone))
 			fail("%s: %u rows above the screen, %d in the scrollback, more %d", when, fi.top, rows, fi.more);
+		if (comesback && frames % 3 == 0) {
+			cl_write("\033[2J\033[H", 7);
+			newscreen(sh); /* (as core_resume does it) */
+			sh->first = 0;
+			sh->pushed = sh->top = fi.top;
+		}
 	} while (fi.more);
 	for (y = -rows; y < term.row; y++) {
 		const Glyph *l = HLINE(y);
@@ -997,7 +1004,7 @@ slices(size_t most)
 		if (y + 1 < term.row)
 			marksame(when, "row", y, l, cl_row(y), HLINE(y + 1));
 	}
-	printf("a history of %d rows in %d slices of %zu bytes\n", rows, frames, most);
+	printf("a history of %d rows in %d slices of %zu bytes%s\n", rows, frames, most, comesback ? ", with new connections" : "");
 	framemost = 0;
 	shadow_free(sh);
 }
@@ -1057,9 +1064,10 @@ main(int argc, char **argv)
 	for (i = 0; i < 3 && argc <= 3; i++)
 		toolarge(i);
 	if (argc <= 3) {
-		slices(1);
-		slices(30000);
-		slices(10000000);
+		slices(1, 0);
+		slices(30000, 0);
+		slices(10000000, 0);
+		slices(20000, 1);
 		film(5000);
 		film(1);
 	}
