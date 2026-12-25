@@ -21,6 +21,16 @@ typedef struct {
 	uint32_t *plainc;
 } WBuf;
 
+/* the memory of a buffer the window had at another size (wbufold) */
+typedef struct {
+	uint32_t *data; /* NULL: none */
+	size_t size;
+	size_t had;    /* bytes of it that are there */
+	int fd;
+	struct wl_buffer *buf;
+	int busy;      /* the compositor still shows it */
+} WMem;
+
 /* a program's picture as the compositor shows it (see xlayer) */
 typedef struct {
 	dev_t dev;     /* that memory */
@@ -129,6 +139,8 @@ typedef struct {
 	WBuf bufs[4];
 	WBuf *front;            /* the buffer the compositor has: the latest picture */
 	WBuf *back;             /* the buffer drawn in */
+	WMem mem[2];
+	int memw;               /* the width of the buffers there are */
 	int resting;            /* the picture was let go (wlrest, wlgive) */
 	/*
 	 * Of the window's pixel rows only the first band have a picture: those

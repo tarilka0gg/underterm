@@ -3882,9 +3882,9 @@ rest(int step)
 
 	if (step)
 		trest();
-	/* a window that is never quiet has its scrollback deflated bit by bit */
+	/* a window that is never quiet has it done bit by bit (restpack) */
 	for (clock_gettime(CLOCK_MONOTONIC, &a), b = a;
-			!step && TIMEDIFF(b, a) < 3 && tpack(); )
+			!step && TIMEDIFF(b, a) < 3 && (twrapsome(1000) || tpack()); )
 		clock_gettime(CLOCK_MONOTONIC, &b);
 	gr_rest(RESTMS, step == 1 ? LONG_MAX : 4 << 20);
 #ifdef __GLIBC__
@@ -3897,14 +3897,15 @@ rest(int step)
 #endif
 }
 
-/* With nothing to do, the scrollback is deflated piece by piece: 1 while
- * there is more. Then what that has freed goes back to the system. */
+/* With nothing to do, what a resize left of the scrollback is wrapped, and
+ * then all of it deflated, piece by piece: 1 while there is more. Then what
+ * that has freed goes back to the system. */
 static int
 restpack(void)
 {
 	static int some;
 
-	if (tpack())
+	if (twrapsome(1000) || tpack())
 		return some = 1;
 	if (some)
 		rest(1);
@@ -3977,7 +3978,8 @@ run(void)
 					      : MIN(timeout,
 						    graphics_next_redraw_delay);
 
-		trim = timeout >= 0 ? 0 : packing ? 3 : quiet < 2 ? quiet + 1 : 0;
+		trim = timeout >= 0 ? 0 : packing || tfindcold() ? 3 :
+		       quiet < 2 ? quiet + 1 : 0;
 		if (trim)
 			timeout = trim == 3 ? 0 : trim == 1 ? QUIETMS : RESTMS;
 

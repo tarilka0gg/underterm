@@ -427,6 +427,15 @@ wcopyrow(WBuf *b, int yd, const WBuf *f, int ys, int x0, int x1)
 		memcpy(d, s, (size_t)n * 4);
 }
 
+/* What a picture of all of the window takes, in whole pages. */
+static size_t
+wbytes(void)
+{
+	size_t page = sysconf(_SC_PAGESIZE);
+
+	return ((size_t)win.w * win.h * 4 + page - 1) & ~(page - 1);
+}
+
 /* The buffer's first h pixel rows are about to be drawn in: memory for them
  * at once, not page by page. */
 static void
@@ -594,13 +603,16 @@ wfresh(int x0, int y0, int x1, int y1)
 /*
  * The cells x1 to x2 of a row of the terminal are drawn, with their part of
  * the borders (see xdrawglyphfontspecs): nothing of what their pixels held
- * is kept.
+ * is kept. But a row that ends blank and did so before is only drawn as far
+ * as one of the two has something: painting the background of a whole window
+ * is more work than its text.
  */
 void
 xdrawline_back(Line line, int x1, int y1, int x2)
 {
 	WBuf *b = xw.back;
-	int y = win.vborderpx + y1 * win.ch, end = y + win.ch, x, px, plain;
+	int y = win.vborderpx + y1 * win.ch, end = y + win.ch, x, px, plain, i;
+	int to = x2, had = win.w;
 	int px1 = x1 == 0 ? 0 : MIN(win.hborderpx + x1 * win.cw, win.w);
 	int px2 = x2 == xw.cols ? win.w : MIN(win.hborderpx + x2 * win.cw, win.w);
 	uint32_t bg = wbackground();
@@ -613,17 +625,27 @@ xdrawline_back(Line line, int x1, int y1, int x2)
 	for (x = x2; plain && x > x1 && line[x-1].u == ' ' && !line[x-1].mode &&
 	     line[x-1].bg == defaultbg; x--)
 		;
+	if (plain && x == x1 && (end = MIN(end, xw.band)) <= y)
+		return; /* a blank row under the band is there already */
 	plainkeep = plain;
-	if (plain && x == x1 && end > xw.band) {
-		/* a blank row under the band is there already */
-		end = MAX(y, xw.band);
-		wfresh(px1, y, px2, end);
-		XftDrawRect(xw.draw, &dc.col[IS_SET(MODE_REVERSE) ?
-				defaultfg : defaultbg], px1, y, px2 - px1, end - y);
+	wneed(end);
+	if (plain && x2 == xw.cols) {
+		/* how far the row had something in this buffer */
+		for (had = 0, i = y; i < end; i++)
+			had = MAX(had, b->plainc[i] == bg ? b->plainx[i] : win.w);
+		to = (MAX(had - win.hborderpx, 0) + win.cw - 1) / win.cw;
+		to = MIN(MAX(to, x + 1), x2);
+	}
+	wfresh(px1, y, px2, end);
+	if (plain && x == x1) {
+		wsync(y, end);
+		wdamage(y, end);
+		if (px1 < MIN(had, px2))
+			XftDrawRect(xw.draw, &dc.col[IS_SET(MODE_REVERSE) ?
+					defaultfg : defaultbg], px1, y,
+					MIN(had, px2) - px1, end - y);
 	} else {
-		wneed(end);
-		wfresh(px1, y, px2, end);
-		xdrawline_back_(line, x1, y1, x2);
+		xdrawline_back_(line, x1, y1, to);
 	}
 	plainkeep = 0;
 	if (!plain)
@@ -678,14 +700,64 @@ wbuffree(WBuf *b)
 	memset(b, 0, sizeof(*b));
 }
 
+/* The memory is let go. */
+static void
+wmemfree(WMem *m)
+{
+	if (m->buf)
+		wl_buffer_destroy(m->buf);
+	if (m->data) {
+		munmap(m->data, m->size);
+		close(m->fd);
+	}
+	*m = (WMem){0};
+}
+
+/*
+ * A buffer of the size the window had: its memory is kept for one of the
+ * new size, once the compositor is done with it. While an edge is dragged
+ * the window goes from one such memory to the other, and none is taken from
+ * the system and cleared for each step (3 ms of 4 for a large window).
+ */
+static void
+wbufold(WBuf *b)
+{
+	WMem *m = xw.mem, *o = xw.mem + 1;
+
+	/* a free place, or that of one which is ready later */
+	if (m->data && (!o->data || o->busy > m->busy))
+		m = o;
+	if (b->data && !b->dma && !b->dmareq && b->dmafd < 0 &&
+	    (!m->data || m->busy > b->busy)) {
+		wmemfree(m);
+		*m = (WMem){ .data = b->data, .size = b->size, .fd = b->fd,
+				.had = (size_t)b->have * xw.memw * 4 };
+		if (b->busy) {
+			m->buf = b->buf;
+			m->busy = 1;
+			b->buf = NULL;
+		}
+		b->data = NULL;
+	}
+	wbuffree(b);
+}
+
 static void
 wbufrelease(void *data, struct wl_buffer *buf)
 {
 	WBuf *b;
+	WMem *m;
 
 	for (b = xw.bufs; b < xw.bufs + LEN(xw.bufs); b++) {
 		if (b->buf == buf || b->dma == buf)
 			b->busy = 0;
+	}
+	for (m = xw.mem; m < xw.mem + LEN(xw.mem); m++) {
+		if (m->buf == buf && m->busy) {
+			wl_buffer_destroy(m->buf);
+			m->buf = NULL;
+			m->busy = 0;
+		}
 	}
 	if (xw.wantdraw && !xw.framecb) {
 		xw.wantdraw = 0;
@@ -841,7 +913,8 @@ wdmaask(WBuf *b, int h)
 	if (b->dmareq || b->dmafd >= 0)
 		return 0;
 	b->dmah = h;
-	if ((b->dmafd = wudmabuf(b->fd, b->size)) < 0) {
+	/* (not all of a memory that was for a larger window) */
+	if ((b->dmafd = wudmabuf(b->fd, wbytes())) < 0) {
 		xw.direct = 0;
 		return 0;
 	}
@@ -1164,15 +1237,48 @@ wreading(WBuf *b)
 	return b->dma && poll(&p, 1, 0) == 0;
 }
 
+/* Memory the window had at another size, for a buffer of it now. */
+static int
+wbufagain(WBuf *b)
+{
+	WMem *m;
+	void *p;
+
+	for (m = xw.mem; m < xw.mem + LEN(xw.mem); m++) {
+		if (!m->data || m->busy)
+			continue;
+		if (m->size < b->size) {
+			if (ftruncate(m->fd, b->size) < 0 || (p = mremap(m->data,
+					m->size, b->size, MREMAP_MAYMOVE)) == MAP_FAILED) {
+				wmemfree(m);
+				continue;
+			}
+			m->data = p;
+			m->size = b->size;
+		}
+		if (m->had > b->size + b->size / 8 && !madvise((char *)m->data +
+				b->size, m->size - b->size, MADV_REMOVE))
+			m->had = b->size;  /* the window is much smaller */
+		b->data = m->data;
+		b->size = m->size;
+		b->fd = m->fd;
+		b->have = MIN(m->had / ((size_t)win.w * 4), win.h);
+		*m = (WMem){0};
+		return 1;
+	}
+	return 0;
+}
+
 static int
 wbufnew(WBuf *b)
 {
 	int fd, y;
 
-	/* (whole pages, and never made shorter: asked of a dma-buf) */
-	b->size = ((size_t)win.w * win.h * 4 + sysconf(_SC_PAGESIZE) - 1)
-			& ~((size_t)sysconf(_SC_PAGESIZE) - 1);
+	b->size = wbytes();
 	b->dmafd = -1;
+	xw.memw = win.w;
+	if (wbufagain(b))
+		goto have;
 	if ((fd = memfd_create("underterm", MFD_CLOEXEC | MFD_ALLOW_SEALING)) < 0)
 		return 0;
 	if (ftruncate(fd, b->size) < 0 || (b->data = mmap(NULL, b->size,
@@ -1181,8 +1287,10 @@ wbufnew(WBuf *b)
 		b->data = NULL;
 		return 0;
 	}
+	/* (never made shorter: asked of a dma-buf) */
 	fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK);
 	b->fd = fd;
+have:
 	b->img = pixman_image_create_bits_no_clear(PIXMAN_x8r8g8b8, win.w, win.h,
 			b->data, win.w * 4);
 	b->stale = xmalloc(win.h);
@@ -1198,21 +1306,38 @@ wbufnew(WBuf *b)
 	return 1;
 }
 
+/* Whether the picture is worth letting go, and drawing again later. */
+static int
+wlarge(void)
+{
+	return (size_t)xw.back->have * win.w * 4 > 1 << 20;
+}
+
 /*
  * A buffer the compositor has given back and that is not the one drawn in:
  * needed while frames follow each other, only memory when nothing moves
  * (as much as the whole window). With free set, they are let go; one is
- * made again at the next frame that needs it.
+ * made again at the next frame that needs it. That takes a large window 4 ms,
+ * and the first key after a pause would wait for it: the window with the
+ * focus keeps one if it is large after the first quiet moment (step 1).
  */
 static int
-wlspare(int free_them)
+wlspare(int step, int free_them)
 {
 	WBuf *b;
+	WMem *m;
 	LBuf *l;
-	int n = 0;
+	int n = 0, keep = step == 1 && IS_SET(MODE_FOCUSED) && wlarge();
 
+	for (m = xw.mem; m < xw.mem + LEN(xw.mem); m++) {
+		n += m->data != NULL;
+		if (free_them)
+			wmemfree(m);
+	}
 	for (b = xw.bufs; b < xw.bufs + LEN(xw.bufs); b++) {
 		if (!b->data || b->busy || b == xw.back || b == xw.front)
+			continue;
+		if (keep-- > 0)
 			continue;
 		n++;
 		if (free_them)
@@ -1224,13 +1349,6 @@ wlspare(int free_them)
 	if (free_them)
 		lbufexpire(1e300);
 	return n;
-}
-
-/* Whether the picture is worth letting go, and drawing again later. */
-static int
-wlarge(void)
-{
-	return (size_t)xw.back->have * win.w * 4 > 1 << 20;
 }
 
 /*
@@ -1356,7 +1474,7 @@ xresize(int col, int row)
 	xw.rows = row;
 
 	for (b = xw.bufs; b < xw.bufs + LEN(xw.bufs); b++)
-		wbuffree(b);
+		wbufold(b);
 	xw.front = NULL;
 	xw.resting = 0;
 	xw.back = &xw.bufs[0];
@@ -2642,9 +2760,9 @@ run(void)
 		/* nothing to wait for: spare buffers go after a while, and
 		 * then the picture of the window, and with each what else is
 		 * not needed (rest) */
-		trim = timeout >= 0 ? 0 : packing ? 3 :
-		       quiet < 1 || wlspare(0) ? 1 :
-		       quiet < 2 || wlrest(0) || wlgive(0) ? 2 : 0;
+		trim = timeout >= 0 ? 0 : packing || tfindcold() ? 3 :
+		       quiet < 1 || wlspare(1, 0) ? 1 :
+		       quiet < 2 || wlspare(2, 0) || wlrest(0) || wlgive(0) ? 2 : 0;
 		if (trim)
 			timeout = trim == 3 ? 0 : trim == 1 ? QUIETMS : RESTMS;
 
@@ -2674,9 +2792,8 @@ run(void)
 					continue;
 				}
 				packing = 1;
-				if (trim == 1)
-					wlspare(1);
-				else if (!wlrest(1))
+				wlspare(trim, 1);
+				if (trim == 2 && !wlrest(1))
 					wlgive(1);
 				rest(trim);
 				fontssave();

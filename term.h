@@ -113,6 +113,7 @@ int kscroll(int);
 int tpromptjump(int);
 void tfind(int);
 int tfinding(void);
+int tfindcold(void);
 void tfindgo(int);
 void tfindtext(const char *, size_t);
 int tfindbar(char *, size_t);
@@ -244,6 +245,7 @@ static inline void tsetimgplacementid(Glyph *g, uint32_t id) {
 Line tunderline(int y);
 void trest(void);
 int tpack(void);
+int twrapsome(int);
 int tunderspan(int, int *, int *, uint32_t *, uint32_t *, int *);
 int selectedrow(int);
 

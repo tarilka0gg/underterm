@@ -63,6 +63,10 @@
 #define HROWS			1024
 #define HBLOCKS			(histsize / HROWS + 2)
 #define HSLOTS			(HBLOCKS * HROWS)
+/* rows of the scrollback a resize wraps at once (HPart) */
+#ifndef HNEAR
+#define HNEAR 1500
+#endif
 /* a synchronized update left open is drawn anyway after this many ms */
 #define SYNC_TIMEOUT 200
 
@@ -187,7 +191,8 @@ typedef struct {
  */
 typedef struct {
 	int len;       /* cells */
-	int nbytes;    /* of d */
+	unsigned nbytes : 31; /* of d */
+	unsigned odd : 1; /* cells wrapping changes: ATTR_WRAP, pictures ... */
 	ushort mode0;  /* the flags of its first cell */
 	uchar d[];
 } PRow;
@@ -196,6 +201,8 @@ typedef struct {
  * own, 25 bytes and six for the character */
 #define PSIZE(nbytes) ((offsetof(PRow, d) + (nbytes) + 3) & ~(size_t)3)
 #define PROOM(len) (sizeof(PRow) + (size_t)(len) * 31 + 32)
+/* bytes that can be read after a block's last row: sixteen are read at once */
+#define HPAST 16
 
 /*
  * HROWS rows of the scrollback, one after another in d. When nothing happens
@@ -212,6 +219,22 @@ typedef struct {
 	unsigned id;   /* of a deflated one: no other has had it */
 	int solid;     /* it does not get smaller */
 } HBlock;
+
+/*
+ * The part of the scrollback that is not wrapped to the window's width yet:
+ * it is older than what term.hist has, and at the width the window had. A
+ * resize wraps the last HNEAR rows or so and puts the others here, for
+ * twall() to do when they are needed, or twrapsome() when nothing happens.
+ * (With 100000 rows each step of a window's edge took up to 50 ms.)
+ */
+typedef struct {
+	HBlock *hist;
+	int blocks;   /* the ring's */
+	int histi;    /* the newest row's slot */
+	int histn;    /* rows */
+	int col;      /* their width */
+	Glyph blank;  /* what fills a row a wide letter did not fit in */
+} HPart;
 
 /* Internal representation of the screen */
 typedef struct {
@@ -353,6 +376,9 @@ static Line hline(int);
 static const PRow *hrow(int);
 static const HBlock *hinflated(int);
 static void hfree(HBlock *);
+static void hopen(HBlock *);
+static void twall(void);
+static void partsfree(void);
 static inline int hslot(int i) { i %= HSLOTS; return i < 0 ? i + HSLOTS : i; }
 int rowlen(Line, int);
 static int rowlenfrom(Line, int, int);
@@ -375,12 +401,16 @@ static ssize_t xwrite(int, const char *, size_t);
 static Term term;
 static unsigned packed;  /* blocks of the scrollback deflated so far */
 static HBlock hspare;    /* memory to fill the next block in (hput1) */
+static HPart *parts;     /* the oldest first */
+static int nparts;
 /* the search in the scrollback (tfind) */
 static struct {
 	int on, n;
 	int miss;       /* 1: found nowhere, 2: no more that way */
 	int cased;
+	int cold;       /* some of the scrollback may be deflated */
 	Rune r[64];
+	uchar b[64];    /* each as findbyte has it */
 } find;
 int histsize = HISTSIZE;
 static Selection sel;
@@ -1579,10 +1609,13 @@ hmove(HBlock *h, int blocks, int last, int keep)
 void
 thistsize(int n)
 {
-	int had = term.histn, keep = MIN(term.histn, n), blocks = HBLOCKS;
+	int had, keep, blocks = HBLOCKS;
 
 	if (n == histsize)
 		return;
+	twall();
+	had = term.histn;
+	keep = MIN(had, n);
 	histsize = n;
 	if (!term.hist)
 		return;
@@ -1607,6 +1640,7 @@ tclearhist(void)
 	selclear();
 	if (term.scr)
 		tfulldirt();
+	partsfree();
 	term.histold |= term.histn > 0;
 	term.scr = term.histn = 0;
 	term.histgen++;
@@ -1627,7 +1661,7 @@ trest(void)
 	b = MAX(term.histi, 0) / HROWS;
 	if (term.hist && term.hist[b].at &&
 	    term.hist[b].cap - term.hist[b].used > 16384) {
-		term.hist[b].cap = MAX(term.hist[b].used, 1);
+		term.hist[b].cap = term.hist[b].used + HPAST;
 		term.hist[b].d = xrealloc(term.hist[b].d, term.hist[b].cap);
 	}
 	if (!term.histold)
@@ -1647,8 +1681,8 @@ trest(void)
 /*
  * A block of the scrollback is deflated: 1, or 0 when there is none left to
  * do. (Each takes a fraction of a millisecond, all of a long scrollback too
- * long for a key to wait.) The newest block stays as it is, and all of them
- * while the scrollback is searched.
+ * long for a key to wait.) The newest block stays as it is. While the
+ * scrollback is searched they are inflated again instead.
  */
 int
 tpack(void)
@@ -1658,8 +1692,18 @@ tpack(void)
 	uchar *z, *d;
 	int i;
 
-	if (!term.hist || term.histold || find.on)
-		return 0;
+	if (!term.hist || term.histold)
+		return find.cold = 0;
+	if (find.on) {
+		/* the other way: all of them are read for the first letter */
+		for (i = 0; i < HBLOCKS; i++) {
+			if (term.hist[i].d && !term.hist[i].at) {
+				hopen(&term.hist[i]);
+				return 1;
+			}
+		}
+		return find.cold = 0;
+	}
 	for (i = 0; i < HBLOCKS; i++) {
 		b = &term.hist[i];
 		if (!b->at || b->n < HROWS || b->solid || i == term.histi / HROWS)
@@ -1691,6 +1735,7 @@ tgetall(void)
 	Selection keep = sel;
 	char *s;
 
+	twall();
 	sel.type = SEL_REGULAR;
 	sel.snap = 0;
 	sel.alt = IS_SET(MODE_ALTSCREEN);
@@ -2208,7 +2253,7 @@ hpack(PRow *p, const Glyph *l, int len)
 	uchar *o, *f, *e;
 	ushort m0;
 	uint64_t u, k0, k1, w0, w1, pk0, pk1;
-	int i, n, pair, fl, c;
+	int i, n, pair, fl, c, odd = 0;
 
 	o = p->d;
 	pk0 = HBASE0;
@@ -2221,6 +2266,7 @@ hpack(PRow *p, const Glyph *l, int len)
 	for (i = 0; i < len; ) {
 		b = &l[i];
 		m0 = HPAIR(l, i, len) ? b->mode & ~ATTR_WIDE : b->mode;
+		odd |= m0;
 		/* the run's looks as two words, its flags as the header has them */
 		k0 = (hword(b, 4) & ~(uint64_t)0xffff) | m0;
 		k1 = hword(b, 12);
@@ -2338,6 +2384,8 @@ counted:
 	}
 	p->len = len;
 	p->nbytes = o - p->d;
+	p->odd = (odd & (ATTR_WRAP | ATTR_WIDE | ATTR_WDUMMY | ATTR_WPAD |
+			ATTR_IMAGE)) != 0;
 	p->mode0 = len ? l[0].mode : 0;
 	return PSIZE(p->nbytes);
 }
@@ -2415,9 +2463,9 @@ hinflate(const HBlock *b, HBlock *o)
 	uint32_t at;
 	int i;
 
-	if (o->cap < len) {
-		o->d = xrealloc(o->d, len);
-		o->cap = len;
+	if (o->cap < len + HPAST) {
+		o->cap = len + HPAST;
+		o->d = xrealloc(o->d, o->cap);
 	}
 	if (!o->at)
 		o->at = xmalloc(HROWS * sizeof(*o->at));
@@ -2483,14 +2531,13 @@ hrow(int slot)
 	return (const PRow *)(b->d + b->at[slot]);
 }
 
-/* A row more in a block that is not full. It is filled where there is room
- * to spare, the same memory for one after the other, and has its own of just
- * its size when it is full. */
-static void
-hput1(HBlock *b, const Glyph *l, int len)
+/* Where the next row of a block goes, with room for `most` bytes. It is
+ * filled where there is room to spare, the same memory for one after the
+ * other. */
+static PRow *
+hroom(HBlock *b, size_t most)
 {
-	size_t need = b->used + PROOM(len);
-	uchar *d;
+	size_t need = b->used + most + HPAST;
 
 	if (!b->at)
 		b->at = xmalloc(HROWS * sizeof(*b->at));
@@ -2503,17 +2550,44 @@ hput1(HBlock *b, const Glyph *l, int len)
 		b->cap = MAX(need, MIN(2 * (size_t)b->cap, UINT32_MAX));
 		b->d = xrealloc(b->d, b->cap);
 	}
+	return (PRow *)(b->d + b->used);
+}
+
+/* The row put there is so many bytes. A block that is full gets memory of
+ * its own of just its size. */
+static void
+hfilled(HBlock *b, size_t size)
+{
+	uchar *d;
+
 	b->at[b->n++] = b->used;
-	b->used += hpack((PRow *)(b->d + b->used), l, len);
+	b->used += size;
 	if (b->n == HROWS) {
-		d = xmalloc(b->used);
+		d = xmalloc(b->used + HPAST);
 		memcpy(d, b->d, b->used);
 		free(hspare.d);
 		hspare.d = b->d;
 		hspare.cap = b->cap;
 		b->d = d;
-		b->cap = b->used;
+		b->cap = b->used + HPAST;
 	}
+}
+
+/* A row more in a block that is not full. */
+static void
+hput1(HBlock *b, const Glyph *l, int len)
+{
+	hfilled(b, hpack(hroom(b, PROOM(len)), l, len));
+}
+
+/* ... which is packed already. */
+static void
+hputp(HBlock *b, const PRow *p)
+{
+	size_t size = PSIZE(p->nbytes);
+
+	memcpy(hroom(b, size), p, size);
+	hfilled(b, size);
 }
 
 /* The newest n rows are taken off the scrollback. */
@@ -2557,7 +2631,10 @@ hadd(const Glyph *l, int len)
 		hopen(b);
 	}
 	hput1(b, l, len);
-	term.histn += term.histn < histsize;
+	if (term.histn < histsize)
+		term.histn++;
+	else if (nparts)
+		partsfree(); /* older than all there is room for */
 }
 
 /*
@@ -2719,6 +2796,10 @@ tpromptjump(int dir)
 		if (h && h->len > 0 && (h->mode0 & ATTR_PROMPT))
 			break;
 	}
+	if (s > term.histn && nparts) {
+		twall();
+		return tpromptjump(dir);
+	}
 	if (s > term.histn)
 		return 1;
 	return kscroll(MAX(s, 0) - term.scr);
@@ -2731,6 +2812,8 @@ kscroll(int n)
 
 	if (IS_SET(MODE_ALTSCREEN))
 		return 0;
+	if (n > term.histn - term.scr)
+		twall();
 	scr = term.scr + n;
 	LIMIT(scr, 0, term.histn);
 	if (scr != term.scr) {
@@ -2763,6 +2846,146 @@ findeq(Rune u, Rune r)
 	if (u < 128)
 		return BETWEEN(u, 'A', 'Z') && u + 32 == r;
 	return towlower(u) == r;
+}
+
+/*
+ * A character as one byte, to look for the text in the packed rows: two that
+ * findeq calls equal have the same. Others may, too (all but ASCII is seven
+ * bits of it), so what is found that way is only a row worth looking at.
+ */
+static uchar findfold[0x600];  /* of those up to there, two bytes in a row */
+
+static uchar
+findbyte(Rune u)
+{
+	if (u >= 0x80 && !find.cased)
+		u = towlower(u);
+	if (u >= 0x80)
+		return 0x80 | (u & 0x7f);
+	return !find.cased && BETWEEN(u, 'A', 'Z') ? u + 32 : u;
+}
+
+/* Whether the n > 0 bytes at b are in the len at t, after which 16 more can
+ * be read. */
+static int
+findbytes(const uchar *t, int len, const uchar *b, int n)
+{
+	int i, end = len - n;
+
+#ifdef __SSE2__
+	const __m128i first = _mm_set1_epi8(b[0]), last = _mm_set1_epi8(b[n-1]);
+	unsigned m;
+
+	for (i = 0; i <= end; i += 16) {
+		m = _mm_movemask_epi8(_mm_and_si128(
+			_mm_cmpeq_epi8(first, _mm_loadu_si128((const __m128i *)(t + i))),
+			_mm_cmpeq_epi8(last, _mm_loadu_si128((const __m128i *)(t + i + n - 1)))));
+		if (end - i < 15)
+			m &= (2u << (end - i)) - 1;
+		for (; m; m &= m - 1) {
+			if (!memcmp(t + i + __builtin_ctz(m), b, n))
+				return 1;
+		}
+	}
+#else
+	for (i = 0; i <= end; i++) {
+		if (t[i] == b[0] && !memcmp(t + i, b, n))
+			return 1;
+	}
+#endif
+	return 0;
+}
+
+/*
+ * Whether the text searched for may begin in a row of the scrollback: 0 if
+ * not. The row is not laid out as cells for that, its characters are only
+ * brought together, a byte each: a letter typed goes through all the rows.
+ */
+static int
+findmay(int slot)
+{
+	static uchar *t;
+	static int cap;
+	const PRow *p = hrow(slot);
+	const uchar *s, *e;
+	uchar *o;
+	uint64_t v;
+	int n, fl, i, mode = 0, wraps = 0;
+#ifdef __SSE2__
+	const __m128i lower = _mm_set1_epi8(find.cased ? 0 : 32);
+#endif
+
+	if (!p)
+		return 1;
+	if (cap < p->len + (int)LEN(find.b) + 32) {
+		cap = p->len + LEN(find.b) + 256;
+		t = xrealloc(t, cap);
+	}
+	o = t;
+	for (s = p->d, e = s + p->nbytes; s < e; ) {
+		fl = *s++;
+		if (*s < 0x80)
+			n = *s++;
+		else
+			s = hget(s, &v), n = v;
+		if (fl) {
+			if (fl & 1)
+				s = hget(s, &v), mode = v;
+			for (i = fl >> 1; i; i &= i - 1)
+				s = hget(s, &v);
+		}
+		if (p->odd) {
+			/* cells that are passed over, or not: looked at */
+			if (mode & (ATTR_WIDE | ATTR_WDUMMY | ATTR_WPAD))
+				return 1;
+			wraps |= mode & ATTR_WRAP;
+		}
+		while (n > 0) {
+#ifdef __SSE2__
+			/* the next sixteen, or what is left, all ASCII */
+			__m128i a = _mm_loadu_si128((const __m128i *)s), up;
+
+			i = MIN(n, 16);
+			if (!(_mm_movemask_epi8(_mm_or_si128(a, _mm_cmpeq_epi8(a,
+					_mm_setzero_si128()))) & ((1 << i) - 1))) {
+				up = _mm_and_si128(_mm_cmpgt_epi8(a, _mm_set1_epi8('A' - 1)),
+						_mm_cmplt_epi8(a, _mm_set1_epi8('Z' + 1)));
+				a = _mm_or_si128(a, _mm_and_si128(up, lower));
+				_mm_storeu_si128((__m128i *)o, a);
+				n -= i;
+				s += i;
+				o += i;
+				continue;
+			}
+#endif
+			for (i = MIN(n, 32), n -= i; i > 0; i--) {
+				if (*s && *s < 0x80) {
+					*o++ = findfold[*s++];
+				} else if (*s && s[1] < sizeof(findfold) >> 7) {
+					*o++ = findfold[(*s & 0x7f) | s[1] << 7];
+					s += 2;
+				} else {
+					fl = *s == 0;  /* a wide letter, or a 0 */
+					s = hget(s + fl, &v);
+					*o++ = findbyte(v - (fl && v));
+				}
+			}
+		}
+	}
+	/* the row's empty end is spaces */
+	n = MIN(term.col - p->len, find.n);
+	if (n > 0) {
+		memset(o, ' ', n);
+		o += n;
+	}
+	if (findbytes(t, o - t, find.b, find.n))
+		return 1;
+	/* it may go on in the next row */
+	for (i = MIN(find.n - 1, o - t); wraps && i > 0; i--) {
+		if (!memcmp(o - i, find.b, i))
+			return 1;
+	}
+	return 0;
 }
 
 /* Whether the text searched for is at x, y, going on where the row is
@@ -2800,10 +3023,13 @@ void
 tfindgo(int dir)
 {
 	int x, y, ex, ey, here = sel.ob.x != -1 && sel.alt == IS_SET(MODE_ALTSCREEN);
-	int step = dir < 0 ? 1 : -1, top = HTOP, again = 0;
+	int step = dir < 0 ? 1 : -1, top, from, again = 0;
 
 	if (!find.on)
 		return;
+	if (find.n)
+		twall();
+	top = HTOP;
 	tfulldirt();
 	find.miss = 0;
 	if (!find.n) {
@@ -2812,13 +3038,23 @@ tfindgo(int dir)
 	}
 	y = here ? sel.nb.y : term.row - 1 - term.scr;
 	x = here ? sel.nb.x + (dir ? step : 0) : term.col - 1;
+	from = y;
 again:
 	for (; BETWEEN(y, top, term.row - 1); y += step, x = step < 0 ? term.col - 1 : 0) {
-		Line l = HLINE(y);
+		Line l;
 
+		if (y < 0 && !findmay(hslot(y + term.histi + 1)))
+			continue;
+		l = HLINE(y);
 		for (; BETWEEN(x, 0, term.col - 1); x += step) {
-			if (!findeq(l[x].u, find.r[0]) || !findat(x, y, &ex, &ey))
+			if (!findeq(l[x].u, find.r[0]))
 				continue;
+			if (!findat(x, y, &ex, &ey)) {
+				/* (it may have read rows enough for another
+				 * one to be in that memory: hline) */
+				l = HLINE(y);
+				continue;
+			}
 			selclear();
 			/* not in the view: to the middle of it */
 			if (!BETWEEN(y + term.scr, 0, term.row - 1) ||
@@ -2835,10 +3071,11 @@ again:
 	find.miss = dir && here ? 2 : 1;
 	if (find.miss == 2)
 		return;
-	/* neither here nor above: from the end of the screen, once */
+	/* neither here nor above: from the end of the screen to here, once */
 	selclear();
 	if (!dir && !again) {
 		again = 1;
+		top = from;
 		y = term.row - 1, x = term.col - 1;
 		goto again;
 	}
@@ -2850,7 +3087,7 @@ tfind(int on)
 {
 	if (on == find.on)
 		return;
-	find.on = on;
+	find.on = find.cold = on;
 	find.n = find.miss = 0;
 	selclear();
 	tfulldirt();
@@ -2860,6 +3097,13 @@ int
 tfinding(void)
 {
 	return find.on;
+}
+
+/* There is something for tpack to do now, before anything is quiet. */
+int
+tfindcold(void)
+{
+	return find.on && (find.cold || nparts);
 }
 
 /* Text typed or pasted while searching; NULL takes the last letter away. */
@@ -2880,6 +3124,10 @@ tfindtext(const char *s, size_t n)
 	/* all of it in lower case is compared so (findeq) */
 	for (find.cased = i = 0; i < find.n; i++)
 		find.cased |= towlower(find.r[i]) != find.r[i];
+	for (i = 0; i < find.n; i++)
+		find.b[i] = findbyte(find.r[i]);
+	for (i = 0; i < (int)sizeof(findfold); i++)
+		findfold[i] = findbyte(i);
 	tfindgo(0);
 }
 
@@ -5420,7 +5668,7 @@ newrow(int col, const Glyph *blank)
 	return l;
 }
 
-/* A row being made by treflow: room for col cells. */
+/* A row of cells for a Wrap: room for col of them. */
 static HRow *
 hnew(int col)
 {
@@ -5432,36 +5680,305 @@ hnew(int col)
 }
 
 /*
+ * Rows being wrapped at a new width. They stay packed (as the scrollback
+ * keeps them) all the way: one old row at a time is laid out as cells, and
+ * each new row is packed as soon as it is complete. Laid out as cells all at
+ * once, a full scrollback took twenty bytes a cell and a whole width a row:
+ * 100000 short lines made 360 MB for a moment.
+ */
+typedef struct {
+	HBlock *dst;  /* the new rows */
+	int cap;      /* blocks there is room for */
+	int n;        /* rows made */
+	int col;      /* their width */
+	int open;     /* the last of them is in d, not packed yet */
+	int joined;   /* the next old row goes on in it */
+	HRow *h;      /* the old row */
+	HRow *d;
+	Glyph blank;
+	int cx;       /* the cursor's cell in the old row, -1: not in this one */
+	int waits;    /* the cursor waits after its cell (CURSOR_WRAPNEXT) */
+	int ncx, ncy; /* where it is now */
+	int pending;  /* ... and waits there */
+} Wrap;
+
+static Wrap wrapping; /* of the parts, as far as twrapsome came */
+
+static void
+wrapnew(Wrap *w, int col, int rows, Glyph blank)
+{
+	*w = (Wrap){ .col = col, .cap = rows / HROWS + 2, .blank = blank,
+			.cx = -1, .ncy = -1 };
+	w->dst = xcalloc(w->cap, sizeof(HBlock));
+	w->h = hnew(col);
+	w->d = hnew(col);
+}
+
+/* The row being made is complete: packed. */
+static void
+wrapclose(Wrap *w)
+{
+	if (w->open)
+		hput1(&w->dst[(w->n - 1) / HROWS], w->d->g, w->d->len);
+	w->open = 0;
+}
+
+/* The block for one row more. */
+static HBlock *
+wrapslot(Wrap *w)
+{
+	wrapclose(w);
+	if (w->n == w->cap * HROWS) {
+		w->dst = xrealloc(w->dst, 2 * w->cap * sizeof(HBlock));
+		memset(w->dst + w->cap, 0, w->cap * sizeof(HBlock));
+		w->cap *= 2;
+	}
+	return &w->dst[w->n++ / HROWS];
+}
+
+/* A new row to make, in d. */
+static void
+wrapopen(Wrap *w)
+{
+	wrapslot(w);
+	w->d->len = 0;
+	w->open = 1;
+}
+
+/* The old row in h, of the width ocol; `last`: there is none after it. */
+static void
+wraprow(Wrap *w, int ocol, int last)
+{
+	const Glyph *l = w->h->g;
+	int i, x, len = w->h->len, col = w->col, joined = w->joined;
+	HRow *d = w->d;
+	Glyph g;
+
+	for (i = 0; i < len && !(l[i].mode & ATTR_IMAGE); i++)
+		;
+	if (i < len) {
+		/* a row of a picture: cut, never joined */
+		wrapopen(w);
+		for (i = 0; i < MIN(len, col); i++) {
+			d->g[i] = l[i];
+			d->g[i].mode &= ~ATTR_WRAP;
+		}
+		d->len = i;
+		if (w->cx >= 0) {
+			w->ncy = w->n - 1;
+			w->ncx = MIN(w->cx, col-1);
+		}
+		wrapclose(w);
+		w->joined = 0;
+		return;
+	}
+	w->joined = len == ocol && (l[ocol-1].mode & ATTR_WRAP) && !last;
+	if (!joined || !w->open)
+		wrapopen(w);
+	x = d->len;
+	for (i = 0; i < len; i++) {
+		g = l[i];
+		g.mode &= ~ATTR_WRAP;
+		if (g.mode & (ATTR_WDUMMY | ATTR_WPAD)) {
+			/* went with its first half, or was only filling */
+			if (i == w->cx) {
+				w->ncy = w->n - 1;
+				w->ncx = MAX(x-1, 0);
+			}
+			continue;
+		}
+		if ((g.mode & ATTR_WIDE) && col < 2) {
+			g.mode &= ~ATTR_WIDE;
+			g.u = ' ';
+		}
+		if (x + ((g.mode & ATTR_WIDE) ? 2 : 1) > col) {
+			if (x < col) {
+				d->g[x] = w->blank;
+				d->g[x].mode = ATTR_WPAD;
+			}
+			d->g[col-1].mode |= ATTR_WRAP;
+			d->len = col;
+			wrapopen(w);
+			x = 0;
+		}
+		if (i == w->cx) {
+			w->ncy = w->n - 1;
+			w->ncx = x;
+		}
+		d->g[x++] = g;
+		if (g.mode & ATTR_WIDE) {
+			d->g[x] = g;
+			d->g[x].u = '\0';
+			d->g[x++].mode = ATTR_WDUMMY;
+		}
+		d->len = x;
+		if (i == w->cx && w->waits) {
+			/* the cursor waits after this cell */
+			if (x < col)
+				w->ncx = x;
+			else
+				w->pending = 1;
+		}
+	}
+}
+
+/* An old row of the scrollback (NULL: an empty one). */
+static void
+wrappacked(Wrap *w, const PRow *p, int ocol)
+{
+	if (p && !p->odd && !w->joined && p->len <= w->col && w->col > 1) {
+		/* nearly all of them: it stays as it is */
+		hputp(wrapslot(w), p);
+		return;
+	}
+	if (p && p->len > w->h->cap) {
+		free(w->h);
+		w->h = hnew(p->len);
+	}
+	w->h->len = p ? hunpack(p, w->h->g, p->len) : 0;
+	wraprow(w, ocol, 0);
+}
+
+/* The rows are taken from it. */
+static void
+wrapend(Wrap *w)
+{
+	free(w->h);
+	free(w->d);
+	*w = (Wrap){0};
+}
+
+static void
+partfree(HPart *q)
+{
+	int i;
+
+	for (i = 0; i < q->blocks; i++)
+		hfree(&q->hist[i]);
+	free(q->hist);
+}
+
+/* One part more, at the end or (at 0) the start of them. */
+static void
+partadd(int at, HPart q)
+{
+	parts = xrealloc(parts, (nparts + 1) * sizeof(*parts));
+	memmove(parts + at + 1, parts + at, (nparts - at) * sizeof(*parts));
+	parts[at] = q;
+	nparts++;
+}
+
+/* The parts are let go. */
+static void
+partsfree(void)
+{
+	HPart done = { .hist = wrapping.dst, .blocks = wrapping.cap };
+
+	partfree(&done);
+	wrapend(&wrapping);
+	while (nparts > 0)
+		partfree(&parts[--nparts]);
+	free(parts);
+	parts = NULL;
+}
+
+/*
+ * Goes on with what a resize left (HPart): the next `max` rows, the oldest
+ * first, or some more, to the end of a line. When all of them are done they
+ * are the scrollback again, with the rows that came since. 1 while there are
+ * more.
+ */
+int
+twrapsome(int max)
+{
+	Wrap *w = &wrapping;
+	HPart *q;
+	HBlock *b;
+	const PRow *p;
+	int i, slot;
+
+	if (!nparts)
+		return 0;
+	if (!w->dst)
+		wrapnew(w, term.col, parts->histn, parts->blank);
+	for (; nparts && (max > 0 || w->joined); max--) {
+		q = parts;
+		slot = q->histi - q->histn + 1;
+		slot += slot < 0 ? q->blocks * HROWS : 0;
+		b = &q->hist[slot / HROWS];
+		if (b->d && !b->at)
+			hopen(b);
+		wrappacked(w, slot % HROWS < b->n ? (const PRow *)(b->d +
+				b->at[slot % HROWS]) : NULL, q->col);
+		q->histn--;
+		if (slot % HROWS == HROWS - 1)
+			hfree(b);
+		if (q->histn > 0)
+			continue;
+		partfree(q);
+		memmove(parts, parts + 1, --nparts * sizeof(*parts));
+		if (nparts)
+			w->blank = parts->blank;
+	}
+	if (nparts)
+		return 1;
+
+	for (i = term.histn - 1; i >= 0; i--) {
+		slot = hslot(term.histi - i);
+		if ((p = hrow(slot)))
+			hputp(wrapslot(w), p);
+		if (slot % HROWS == HROWS - 1)
+			hfree(&term.hist[slot / HROWS]);
+	}
+	wrapclose(w);
+	for (i = 0; i < HBLOCKS; i++)
+		hfree(&term.hist[i]);
+	free(term.hist);
+	hmove(w->dst, w->cap, w->n - 1, MIN(w->n, histsize));
+	wrapend(w);
+	partsfree();
+	hinflated(-1);
+	return 0;
+}
+
+/* All of it: what asks for the oldest rows does this first. */
+static void
+twall(void)
+{
+	while (twrapsome(INT_MAX))
+		;
+}
+
+/*
  * The main screen and its scrollback at a new size. Lines the terminal
  * wrapped are joined and wrapped again at the new width (a row with image
  * cells keeps its columns: the picture cannot be folded); the last rows
- * stay on the screen and the others are the scrollback. c is the main
- * screen's cursor and follows its cell. Returns the new screen.
- *
- * The rows stay packed (as the scrollback keeps them) all the way: one
- * old row at a time is laid out as cells, and each new row is packed as
- * soon as it is complete. Laid out as cells all at once, a full
- * scrollback took twenty bytes a cell and a whole width a row: 100000
- * short lines made 360 MB for a moment.
+ * stay on the screen and the others are the scrollback. The oldest rows of a
+ * long one are left for later (HPart). c is the main screen's cursor and
+ * follows its cell. Returns the new screen.
  */
 static Line *
 treflow(Line *scr, int col, int row, TCursor *c)
 {
-	int ocol = term.col, orow = term.row, hn = term.histn;
-	int nsrc, used, n = 0, cap, k, i, x, len, top, wrapped, joined;
-	int ocy = c->y, cy, cx = c->x, ncy = -1, ncx = 0, pending = 0;
-	int open = 0, hcap;
-	HBlock *dst, *b;
+	int ocol = term.col, orow = term.row, hn;
+	/* old rows that make all of a screen, however many go in one */
+	int need = 2 * row * (col / ocol + 2), near = MAX(HNEAR, 2 * need);
+	int nsrc, used, k, i, len, top, first = 0;
+	int ocy = c->y, cy, cx = c->x, ncy, ncx;
+	int pending = 0;
 	const PRow *p;
-	HRow *h, *d;
+	HBlock *b;
+	Wrap w;
 	Line *new;
 	const Glyph *l;
 	Glyph blank = { .u = ' ', .fg = c->attr.fg, .bg = c->attr.bg,
 			.decor = c->attr.decor };
-	Glyph g;
 
 	LIMIT(ocy, 0, orow-1);
 	LIMIT(cx, 0, ocol-1);
+	if (nparts && term.histn < (col == ocol ? row : need))
+		twall();
+	hn = term.histn;
 	/* rows in use: down to the cursor or the last one written */
 	for (used = orow; used > ocy+1 && rowlen(scr[used-1], ocol) == 0; used--)
 		;
@@ -5498,141 +6015,80 @@ treflow(Line *scr, int col, int row, TCursor *c)
 		goto done;
 	}
 
-	cap = nsrc / HROWS + 2;
-	dst = xcalloc(cap, sizeof(HBlock));
-	hcap = ocol;
-	h = hnew(hcap);
-	d = hnew(col);
-
-/* the row being made is complete: packed */
-#define HCLOSE() do { if (open) { hput1(&dst[(n-1) / HROWS], d->g, d->len); open = 0; } } while (0)
-/* a new row to make, in d */
-#define HOPEN() do { \
-		HCLOSE(); \
-		if (n++ == cap * HROWS) { \
-			dst = xrealloc(dst, 2 * cap * sizeof(HBlock)); \
-			memset(dst + cap, 0, cap * sizeof(HBlock)); \
-			cap *= 2; \
-		} \
-		d->len = 0; \
-		open = 1; \
-	} while (0)
-
-	for (k = 0, joined = 0, wrapped = 0; k < nsrc; k++, joined = wrapped) {
-		/* the old row k: from the scrollback (taken out of it) or the screen */
+	wrapnew(&w, col, MIN(nsrc, 2 * near + used), blank);
+	if (w.h->cap < ocol) {
+		free(w.h);
+		w.h = hnew(ocol);
+	}
+	w.waits = c->state & CURSOR_WRAPNEXT;
+	if (wrapping.dst) {
+		/* what is done of the parts is one more, at that width */
+		wrapclose(&wrapping);
+		partadd(0, (HPart){ .hist = wrapping.dst, .blocks = wrapping.cap,
+				.histi = wrapping.n - 1, .histn = wrapping.n,
+				.col = wrapping.col, .blank = wrapping.blank });
+		wrapend(&wrapping);
+	}
+	/* from the start of a line on */
+	for (first = hn > 2 * near ? hn - near : 0; first > 0; first--) {
+		p = hrow(hslot(term.histi - hn + first));
+		if (!p || !p->odd || p->len != ocol)
+			break;
+		hunpack(p, w.h->g, ocol);
+		if (!(w.h->g[ocol-1].mode & ATTR_WRAP))
+			break;
+	}
+	for (k = first; k < nsrc; k++) {
+		/* the old row k: from the scrollback (taken out of it, when
+		 * all of that is) or the screen */
 		if (k < hn) {
 			i = hslot(term.histi - hn + 1 + k);
-			p = hrow(i);
-			if (p && p->len > hcap) {
-				hcap = p->len;
-				h = xrealloc(h, sizeof(HRow) + hcap * sizeof(Glyph));
-			}
-			h->len = p ? hunpack(p, h->g, p->len) : 0;
-			/* the last one of its block */
-			if (i % HROWS == HROWS - 1)
+			wrappacked(&w, hrow(i), ocol);
+			if (!first && i % HROWS == HROWS - 1)
 				hfree(&term.hist[i / HROWS]);
-		} else {
-			len = rowlen(scr[k-hn], ocol);
-			if (k == cy)
-				len = MAX(len, cx+1);
-			memcpy(h->g, scr[k-hn], len * sizeof(Glyph));
-			h->len = len;
-		}
-		l = h->g;
-		len = h->len;
-		wrapped = len == ocol && (l[ocol-1].mode & ATTR_WRAP) && k+1 < nsrc;
-		for (i = 0; i < len && !(l[i].mode & ATTR_IMAGE); i++)
-			;
-		if (i < len) {
-			/* a row of a picture: cut, never joined */
-			HOPEN();
-			for (i = 0; i < MIN(len, col); i++) {
-				d->g[i] = l[i];
-				d->g[i].mode &= ~ATTR_WRAP;
-			}
-			d->len = i;
-			if (k == cy) {
-				ncy = n-1;
-				ncx = MIN(cx, col-1);
-			}
-			HCLOSE();
-			wrapped = 0;
 			continue;
 		}
-		if (!joined || !open)
-			HOPEN();
-		x = d->len;
-		for (i = 0; i < len; i++) {
-			g = l[i];
-			g.mode &= ~ATTR_WRAP;
-			if (g.mode & (ATTR_WDUMMY | ATTR_WPAD)) {
-				/* went with its first half, or was only filling */
-				if (k == cy && i == cx) {
-					ncy = n-1;
-					ncx = MAX(x-1, 0);
-				}
-				continue;
-			}
-			if ((g.mode & ATTR_WIDE) && col < 2) {
-				g.mode &= ~ATTR_WIDE;
-				g.u = ' ';
-			}
-			if (x + ((g.mode & ATTR_WIDE) ? 2 : 1) > col) {
-				if (x < col) {
-					d->g[x] = blank;
-					d->g[x].mode = ATTR_WPAD;
-				}
-				d->g[col-1].mode |= ATTR_WRAP;
-				d->len = col;
-				HOPEN();
-				x = 0;
-			}
-			if (k == cy && i == cx) {
-				ncy = n-1;
-				ncx = x;
-			}
-			d->g[x++] = g;
-			if (g.mode & ATTR_WIDE) {
-				d->g[x] = g;
-				d->g[x].u = '\0';
-				d->g[x++].mode = ATTR_WDUMMY;
-			}
-			d->len = x;
-			if (k == cy && i == cx && (c->state & CURSOR_WRAPNEXT)) {
-				/* the cursor waits after this cell */
-				if (x < col)
-					ncx = x;
-				else
-					pending = 1;
-			}
-		}
+		len = rowlen(scr[k-hn], ocol);
+		if (k == cy)
+			len = MAX(len, cx+1);
+		memcpy(w.h->g, scr[k-hn], len * sizeof(Glyph));
+		w.h->len = len;
+		w.cx = k == cy ? cx : -1;
+		wraprow(&w, ocol, k + 1 == nsrc);
 	}
-	HCLOSE();
-#undef HOPEN
-#undef HCLOSE
-	free(h);
-	free(d);
+	wrapclose(&w);
+	ncy = w.ncy;
+	ncx = w.ncx;
+	pending = w.pending;
 	if (ncy < 0) {
-		ncy = MAX(n-1, 0);
+		ncy = MAX(w.n-1, 0);
 		ncx = 0;
 	}
 
 	/* the last rows are the screen, but the cursor's row is always on it */
-	top = MIN(MAX(n - row, 0), ncy);
-	for (k = top; k < MIN(top + row, n); k++) {
-		b = &dst[k / HROWS];
+	top = MIN(MAX(w.n - row, 0), ncy);
+	for (k = top; k < MIN(top + row, w.n); k++) {
+		b = &w.dst[k / HROWS];
 		p = (const PRow *)(b->d + b->at[k % HROWS]);
 		hunpack(p, new[k-top], MIN(p->len, col));
 	}
 	/* those above it are the scrollback, as many as it holds */
-	for (k = 0; k < HBLOCKS; k++)
-		hfree(&term.hist[k]);
-	free(term.hist);
-	term.hist = dst;
-	term.histn = n;
-	term.histi = n - 1;
-	hdrop(n - top);
-	hmove(dst, cap, term.histi, MIN(top, histsize));
+	if (first > 0) {
+		hdrop(hn - first);
+		partadd(nparts, (HPart){ .hist = term.hist, .blocks = HBLOCKS,
+				.histi = term.histi, .histn = first, .col = ocol,
+				.blank = blank });
+	} else {
+		for (k = 0; k < HBLOCKS; k++)
+			hfree(&term.hist[k]);
+		free(term.hist);
+	}
+	term.hist = w.dst;
+	term.histn = w.n;
+	term.histi = w.n - 1;
+	hdrop(w.n - top);
+	hmove(w.dst, w.cap, term.histi, MIN(top, histsize));
+	wrapend(&w);
 
 done:
 	for (i = 0; i < orow; i++)
@@ -5648,11 +6104,6 @@ done:
 	c->state &= ~CURSOR_WRAPNEXT;
 	if (pending)
 		c->state |= CURSOR_WRAPNEXT;
-#ifdef __GLIBC__
-	/* many rows were freed and made again: the memory given back */
-	if (col != ocol && top > 1000)
-		malloc_trim(0);
-#endif
 	return scr;
 }
 

@@ -87,6 +87,23 @@ main(void)
 	snprintf(buf, sizeof(buf), "first\nrm -rf");
 	ttypaste(buf, strlen(buf), 1, 1); at("paste", "first");
 
+	/* matches over many rows of a narrow window, where others in the same row
+	 * go nearly as far: in reading those the row itself was lost once */
+	tfind(0); tresize(3, 60);
+	put("\r\n---");
+	for (i = 0; i < 60; i++)
+		put("a");
+	put("b\r\n");
+	for (i = 0; i < 70; i++)
+		put("-\r\n");
+	for (i = 1; i < 60; i++) {
+		memset(buf, 'a', i);
+		strcpy(buf + i, "b");
+		tfind(0); tfind(1); type(buf);
+		at("many rows", buf);
+	}
+	tresize(20, 5);
+
 	/* longer than the search takes, and other window sizes */
 	for (i = 0; i < 100; i++)
 		type("long");

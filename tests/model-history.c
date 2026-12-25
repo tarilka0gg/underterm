@@ -1,3 +1,4 @@
+#define HNEAR 30  /* a resize leaves most of the scrollback for later */
 #include "stubs.h"
 static unsigned long long rs = 88172645463325252ULL;
 static unsigned rnd(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return (unsigned)rs; }
@@ -9,6 +10,7 @@ static Rune *text; static int ntext, captext;
 static void put(Rune r) { if (ntext == captext) text = realloc(text, (captext = captext ? captext * 2 : 4096) * sizeof(Rune)); text[ntext++] = r; }
 static int extract(int *curoff) {
 	int y, x, len, lines = 0, off = 0, lastnon = 0;
+	twall();
 	ntext = 0; *curoff = -1;
 	for (y = HTOP; y < term.row; y++) {
 		Line l = HLINE(y);
@@ -120,6 +122,9 @@ int main(int argc, char **argv) {
 			if (rnd() % 4 == 0) kscroll(rnd() % 50);
 			if (rnd() % 2) while (tpack()) ;
 			tresize(ncol, nrow); touchall();
+			/* what is left of it is done in part, or not, when the next one comes */
+			while (rnd() % 3) if (!twrapsome(1 + rnd() % 200)) break;
+			if (k + 1 < steps && rnd() % 2) { touchall(); if (rnd() % 3 == 0) kscroll(rnd() % 90); continue; }
 			if (r % 3 == 0) feed("\033[?1049l", 8);
 			la = extract(&ca);
 			if (term.histn == HISTSIZE) break;  /* the oldest rows were dropped */
