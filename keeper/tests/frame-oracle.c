@@ -198,14 +198,25 @@ rowsame(const char *when, const char *what, int y, const Glyph *a, const Glyph *
 	cellssame(when, what, y, a, b, term.col);
 }
 
+/* Whether row a goes on in the row next, and whether its last cell is a part of the line then. */
 static void
-marksame(const char *when, const char *what, int y, const Glyph *a, const Glyph *b)
+marksame(const char *when, const char *what, int y, const Glyph *a, const Glyph *b, const Glyph *next)
 {
-	if (!(a[term.col-1].mode & ATTR_WRAP) != !(b[term.col-1].mode & ATTR_WRAP)) {
+	int ma = a[term.col-1].mode & (ATTR_WRAP | ATTR_WPAD), mb = b[term.col-1].mode & (ATTR_WRAP | ATTR_WPAD);
+
+	/* (that it is not can only be shown with a character that is wide for everybody, and it means nothing alone) */
+	if (!(ma & ATTR_WRAP))
+		ma = 0;
+	if (!(mb & ATTR_WRAP))
+		mb = 0;
+	if (term.col < 2 || (ma & ATTR_WPAD && !(mb & ATTR_WPAD) &&
+	    (!(next[0].mode & ATTR_WIDE) || (widthbits(cellbase(next[0].u)) & 3) != 2)))
+		ma &= ~ATTR_WPAD, mb &= ~ATTR_WPAD;
+	if (ma != mb) {
 		showrow("session", a, term.col);
 		showrow("client", b, term.col);
-		fail("%s: %s %d goes on: %d, client %d", when, what, y,
-		     a[term.col-1].mode & ATTR_WRAP, b[term.col-1].mode & ATTR_WRAP);
+		showrow("the next", next, term.col);
+		fail("%s: %s %d goes on: %x, client %x", when, what, y, ma, mb);
 	}
 }
 
@@ -449,7 +460,7 @@ compare(int seed, int nframe, int push, const FrameInfo *fi, int all)
 	for (y = 0; y < term.row && !fi->more; y++)
 		rowsame(when, "row", y, term.line[y], cl_row(y));
 	for (y = 0; y + 1 < term.row && !fi->more; y++)
-		marksame(when, "row", y, term.line[y], cl_row(y));
+		marksame(when, "row", y, term.line[y], cl_row(y), term.line[y+1]);
 	cl_cursor(&cx, &cy);
 	if (cx != term.c.x || cy != term.c.y)
 		fail("%s: cursor %d,%d, client %d,%d", when, term.c.x, term.c.y, cx, cy);
@@ -491,7 +502,7 @@ compare(int seed, int nframe, int push, const FrameInfo *fi, int all)
 			continue; /* (whether it goes on is on the other screen) */
 		rowsame(when, "scrollback", y, HLINE(y), b);
 		if (k > 1 ? !held[i+1].left : fi->alt == 0)
-			marksame(when, "scrollback", y, HLINE(y), b);
+			marksame(when, "scrollback", y, HLINE(y), b, y + 1 < 0 ? HLINE(y + 1) : term.line[0]);
 	}
 }
 
@@ -945,6 +956,7 @@ main(int argc, char **argv)
 	}
 	if ((cmdfd = open("/dev/null", O_RDWR)) < 0)
 		return 1;
+	iofd = -1; /* what is for a printer goes nowhere */
 	selinit();
 	dump = argc > 3 && !strcmp(argv[3], "dump");
 	hostile = argc > 3 && !strcmp(argv[3], "hostile");

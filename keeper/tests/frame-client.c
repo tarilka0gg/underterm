@@ -15,6 +15,7 @@ cl_new(int cols, int rows)
 
 	if (!cmdfd && (cmdfd = open("/dev/null", O_RDWR)) < 0)
 		die("/dev/null: %s\n", strerror(errno));
+	iofd = -1; /* what is for a printer goes nowhere */
 	if (term.row) {
 		/* the terminal as ESC c leaves it, its scrollback gone too */
 		twrite("\033c", 2, 0);

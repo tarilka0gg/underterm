@@ -60,7 +60,7 @@ typedef struct {
 	uchar rawok;      /* as long as raw is the same, so are the cells */
 	uchar on;         /* 1: the line goes on in the next row; 2: and the last cell
 	                   * was left empty, as a wide character did not fit there */
-	uchar up, low;    /* the client's marks: this row goes on; the one above goes on here */
+	uchar up, low;    /* the client's marks: this row goes on (as on says); the one above goes on here */
 } Row;
 
 struct Shadow {
@@ -332,7 +332,8 @@ makerow(Row *w, const Glyph *l, int cols)
 	memcpy(w->raw, l, cols * sizeof(Glyph));
 	w->rawok = !varies;
 	g = &l[cols-1];
-	w->on = !(g->mode & ATTR_WRAP) ? 0 : (g->mode & ATTR_WPAD) && cols > 1 && empty(&w->c[cols-1]) ? 2 : 1;
+	w->on = !(g->mode & ATTR_WRAP) ? 0 : (g->mode & ATTR_WPAD) && cols > 1 && w->c[cols-1].u == ' ' &&
+		!(w->c[cols-1].look & ATTR_IMAGE) ? 2 : 1;
 }
 
 static void
@@ -741,7 +742,7 @@ putrow(Pen *p, Row *r, Row *w, int y, int carry, int on, int new, int lowok)
 		carry += doubt;
 	}
 	/* w is what the client has now */
-	w->up = r->up || carry != 0;
+	w->up = carry ? on : r->up;
 	w->low = r->low;
 	t = *r;
 	*r = *w;
@@ -1067,8 +1068,9 @@ putrows(Pen *p, Shadow *s, const Way *q, int notop, size_t most)
 			on = goeson(w, next->c);
 		/* a mark that must go */
 		clear = (r->low && !before && !carry) || (r->up && !w->on);
-		/* the way to the next row has to be made: a mark is not there */
-		new = on && (y + 1 == rows || !r->up || !r[1].low || !r[1].hash);
+		/* the way to the next row has to be made: a mark is not there, or
+		 * says the wrong thing of the last cell */
+		new = on && (y + 1 == rows || (r->up != on && r->up != w->on) || !r[1].low || !r[1].hash);
 		if (w == r) {
 			if (!carry && !new && !clear)
 				continue;
