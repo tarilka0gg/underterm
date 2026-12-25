@@ -816,13 +816,35 @@ class Killed(unittest.TestCase):
         with Session(["less", "--", os.path.abspath(__file__)], size="80x24") as s:
             c = s.client(80, 24)
             c.shows("The keeper's promises")
+            top = c.screen.text()[0]
             c.type("4j")
+            c.until(lambda c: c.screen.text()[0] != top)
             c.quiet()
             before = c.screen.text()
             os.kill(s.keeper(), signal.SIGKILL)
             c.until(lambda c: c.closed)
             c.again(s.path)
             c.until(lambda c: c.screen.text() == before)
+
+    def test_program_that_draws_only_for_another_size(self):
+        """Told that the size changed, a program has something to finish, then it looks, and when the size is what it was it
+        does nothing. (less can miss the second of two changes, too.) And the size the session had by then stays,
+        whatever it was at its start."""
+        code = ("import os,signal,sys,time\nsizes=[]\n"
+                "def look(*_):\n time.sleep(0.02)\n size=os.get_terminal_size()\n if sizes[-1:]!=[size]:\n  sizes.append(size)\n"
+                "  sys.stdout.write('\\x1b[H\\x1b[2J'+' '.join('%dx%d'%s for s in sizes));sys.stdout.flush()\n"
+                "signal.signal(signal.SIGWINCH,look);look()\nwhile 1:signal.pause()")
+        with Session(["python3", "-c", code], size="80x24") as s:
+            c = s.client(80, 24)
+            c.shows("80x24")
+            c.resize(100, 30)
+            c.shows("80x24 100x30")
+            for _ in range(3):
+                os.kill(s.keeper(), signal.SIGKILL)
+                c.until(lambda c: c.closed)
+                c.again(s.path)
+                c.until(lambda c: any(row.endswith(" 100x31 100x30") for row in c.screen.text()), 3)
+                self.assertNotIn("80x24", c.screen.text()[0].partition(" ")[2])
 
 
 class Hostile(unittest.TestCase):

@@ -75,6 +75,7 @@ enum {
 #define AFTERTIME 5000          /* after the end, for a client that asks for rows still */
 #define MODETIME 30             /* after output, to look if the terminal shows what is typed */
 #define NOBODYTIME 2000         /* at most, between looks if somebody opened the terminal again */
+#define REDRAWTIME 100          /* for a program to see that it has another size (opt.again) */
 
 /* Who types: kept when the connection is lost, so that it can go on. */
 typedef struct {
@@ -151,6 +152,8 @@ static unsigned long actions;    /* counts what clients do, to know who was last
 /* the size's owner left: it stays until then, unless somebody else acts */
 static double sizeuntil;
 static unsigned long sizeacted;
+/* there was a keeper before this one: until then the terminal has a row more, */
+static double redraw;
 
 static struct {
 	Buf in, out;
@@ -1286,6 +1289,17 @@ fit(double t, double *wait)
 	Client *o = sizeowner();
 	int cols, rows;
 
+	if (redraw) {
+		if (t < redraw) {
+			*wait = least(*wait, redraw - t);
+			return;
+		}
+		redraw = 0;
+		if (!o) {
+			core_resize(opt.cols, opt.rows, 9, 18);
+			everybody(0);
+		}
+	}
 	if (!o)
 		return;
 	if (sizeuntil && o->acted < sizeacted) {
@@ -1582,9 +1596,11 @@ keeper_run(const struct keeper_options *o)
 	core_start(&opt);
 	if (opt.again) {
 		/* another size for a moment: a program that fills the screen
-		 * draws it anew when told so (SIGWINCH) */
+		 * draws it anew when told so (SIGWINCH). Many look first, and
+		 * do nothing if the size is what it was: so it has to stay
+		 * until they have looked */
 		core_resize(opt.cols, opt.rows + 1, 9, 18);
-		core_resize(opt.cols, opt.rows, 9, 18);
+		redraw = ms() + REDRAWTIME;
 	}
 	r = sandbox_enter(opt.master, opt.parent, opt.sandbox, opt.selftest);
 	if (opt.selftest || r < 0)

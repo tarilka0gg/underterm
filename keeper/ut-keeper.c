@@ -155,7 +155,9 @@ startkeeper(void)
 	s.fd = pair[0];
 	s.startedat = now();
 	s.clients = 0;
-	opt.again = 1; /* the next one */
+	/* the next one: on the same terminal, with the size that has then */
+	opt.again = 1;
+	opt.cols = opt.rows = 0;
 }
 
 /* To the keeper: a letter, a JSON text, a descriptor. It is not waited for. */
