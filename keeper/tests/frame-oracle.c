@@ -811,6 +811,8 @@ random_(int seed)
 	for (i = 0; i < 8; i++)
 		rnd();
 	begin(2 + pick(seed % 3 ? 120 : 12), 1 + pick(seed % 5 ? 40 : 6));
+	if (seed % 16 / 2 == 3) /* (rows are counted anew once in four billion) */
+		term.gone = UINT32_MAX - 1 - pick(300);
 	framemost = seed % 4 > 1 ? 0 : 1 + pick(3000);
 	push = seed % 2 ? 0 : 1 + pick(60);
 	s = shadow_new();
