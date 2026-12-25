@@ -31,6 +31,7 @@ static int extract(int *curoff) {
 	if (term.histn < 0 || term.histn > HISTSIZE || term.scr < 0 || term.scr > term.histn) FAIL("hist out");
 	return lines;
 }
+static size_t histtotal(void) { size_t n = 0; int i; for (i = 0; i < HISTSIZE; i++) n += hsize(term.hist[i]); return n; }
 static void touchall(void) {
 	int y, x; volatile unsigned sum = 0;
 	for (y = 0; y < term.row; y++) for (x = term.used[y]; x < term.col; x++) { Glyph *g = &term.line[y][x];
@@ -78,6 +79,20 @@ int main(int argc, char **argv) {
 	for (i = 0; i < HISTSIZE + 700; i++) { n = sprintf(buf, "L%d\r\n", i); feed(buf, n); }
 	if (term.histn != HISTSIZE) FAIL("ring");
 	sprintf(buf, "L%d", HISTSIZE + 700 - 24); if (HLINE(-1)[1].u != (Rune)buf[1] || HLINE(-1)[strlen(buf)-1].u != (Rune)buf[strlen(buf)-1]) FAIL("ring newest");
+	/* a limit in bytes: the oldest rows go, the others keep their place and number */
+	tnew(80, 24); histbytesmax = 200000;
+	for (i = 0; i < 9000; i++) {
+		n = sprintf(buf, "N%d ", i); for (k = rnd() % 70; k > 0; k--) buf[n++] = 'a' + rnd() % 26;
+		if (i % 5 == 0) n += sprintf(buf + n, "\033[3%dmred\033[m", rnd() % 8);
+		buf[n++] = '\r'; buf[n++] = '\n'; feed(buf, n);
+		if (term.histbytes > histbytesmax || histtotal() != term.histbytes) FAIL("limit: %zu bytes counted, %zu there", term.histbytes, histtotal());
+	}
+	if (term.histn < 500 || term.histn > 5000 || term.gone != 9000 - 23) FAIL("limit: %d rows of %u", term.histn, term.gone);
+	for (i = -term.histn; i < 0; i++) { sprintf(buf, "N%d ", (int)term.gone + i); for (k = 0; buf[k]; k++) if (HLINE(i)[k].u != (Rune)buf[k]) FAIL("limit: row %d", i); }
+	k = term.histn; histbytesmax = 100000; feed("\r\n", 2); if (term.histn >= k || term.histbytes > histbytesmax) FAIL("limit: made smaller");
+	for (i = 0; i < 40; i++) { tresize(20 + rnd() % 150, 3 + rnd() % 60); if (term.histbytes > histbytesmax || histtotal() != term.histbytes) FAIL("limit: after a resize"); }
+	feed("\033[3J", 4); if (term.histbytes || histtotal() || term.histn) FAIL("limit: cleared");
+	histbytesmax = 0;
 	/* 2: resizing keeps every line's text and the cursor's place in its line */
 	for (r = 0; r < rounds; r++) {
 		Rune *before; int nb, lb, cb, ca, la, steps, col = 20 + rnd() % 150, row = 5 + rnd() % 50;

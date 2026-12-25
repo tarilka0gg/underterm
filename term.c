@@ -226,6 +226,7 @@ typedef struct {
 	Rune lastc;   /* last printed char outside of sequence, 0 if control */
 	PRow **hist;  /* rows scrolled off the top of the main screen: a ring */
 	unsigned histgen; /* changes with every change to it */
+	size_t histbytes; /* memory its rows take */
 	int histi;    /* the newest row's slot */
 	int histn;    /* rows kept */
 	/*
@@ -355,6 +356,9 @@ static int iofd = 1;
 static int cmdfd;
 static int cmdnb; /* cmdfd does not block */
 static int softtop, softbot = -1; /* rows tsoftdirt marked, still marked */
+/* the scrollback's rows may take this many bytes together, the oldest go when
+ * they take more: a row can be 30 bytes or 3000. 0: as many as they like */
+size_t histbytesmax;
 static pid_t pid;
 
 static const uchar utfbyte[UTF_SIZ + 1] = {0x80,    0, 0xC0, 0xE0, 0xF0};
@@ -1499,6 +1503,29 @@ ttyuse(int fd)
 	cmdnb = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) == 0;
 }
 
+/* What a row of the scrollback takes, malloc's own part too. */
+static inline size_t
+hsize(const PRow *p)
+{
+	return p ? sizeof(PRow) + p->cap + 16 : 0;
+}
+
+/* The n oldest rows of the scrollback are let go, and their memory. */
+static void
+thistdrop(int n)
+{
+	int i;
+
+	for (; n > 0 && term.histn > 0; n--, term.histn--) {
+		i = (term.histi - term.histn + 1 + HISTSIZE) % HISTSIZE;
+		term.histbytes -= hsize(term.hist[i]);
+		free(term.hist[i]);
+		term.hist[i] = NULL;
+	}
+	term.histgen++;
+	term.scr = MIN(term.scr, term.histn);
+}
+
 /* The rows are counted anew, from the oldest one kept: another epoch. */
 static void
 trenumber(void)
@@ -1516,6 +1543,8 @@ tclearhist(void)
 	selclear();
 	if (term.scr)
 		tfulldirt();
+	if (histbytesmax)
+		thistdrop(term.histn);
 	term.scr = term.histn = 0;
 	term.histgen++;
 	trenumber();
@@ -2293,10 +2322,14 @@ tscrollup(int orig, int n)
 				__builtin_prefetch(old, 1);
 				__builtin_prefetch(old + 64, 1);
 			}
+			term.histbytes -= hsize(term.hist[term.histi]);
 			term.hist[term.histi] = hpack(term.hist[term.histi],
 					term.line[i], rowlenfrom(term.line[i], term.col, term.used[i]));
+			term.histbytes += hsize(term.hist[term.histi]);
 			if (term.histn < HISTSIZE)
 				term.histn++;
+			while (histbytesmax && term.histbytes > histbytesmax && term.histn > 1)
+				thistdrop(1);
 			if (++term.gone == UINT32_MAX)
 				trenumber();
 		}
@@ -5278,8 +5311,11 @@ treflow(Line *scr, int col, int row, TCursor *c)
 			term.hist[k] = NULL;
 		}
 	}
-	for (k = 0; k < nh; k++)
+	term.histbytes = 0;
+	for (k = 0; k < nh; k++) {
 		term.hist[k] = dst[top - nh + k];
+		term.histbytes += hsize(term.hist[k]);
+	}
 	/* rows as wide as before keep their numbers, unless some came back to
 	 * the screen, where they may change */
 	term.histn = nh;
@@ -5287,6 +5323,8 @@ treflow(Line *scr, int col, int row, TCursor *c)
 	if (col != ocol || top < hn)
 		trenumber();
 	term.histi = nh ? nh-1 : 0;
+	while (histbytesmax && term.histbytes > histbytesmax && term.histn > 1)
+		thistdrop(1);
 	term.histgen++;
 	term.scr = 0;
 
