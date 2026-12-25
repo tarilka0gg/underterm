@@ -57,7 +57,7 @@ for abi; do
 	done
 	$CC -shared -o "$O/libutcore.so" -Wl,-soname,libutcore.so "$B/android.o" "$B/term.o" \
 		"$B/graphics.o" "$B/rowcolumn_diacritics_helpers.o" -L"$O" -lutdeps -lz -lm -llog \
-		-Wl,-z,max-page-size=16384
+		-Wl,-z,max-page-size=16384 -Wl,-z,defs
 
 	$CC $CF -c "$here/host.c" -o "$B/host.o"
 	$TC/bin/llvm-objcopy --redefine-syms="$B/rename" "$B/host.o"

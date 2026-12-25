@@ -10,6 +10,7 @@
 static UtCallbacks cb;
 static int bufw, bufh; /* the size xw.px was made at */
 static int ttyover;    /* the tty has ended: nothing more to read */
+static int ttyfd = -1;
 
 /* The end of the tty does not end the app: the terminal is marked. */
 void
@@ -107,6 +108,14 @@ ut_paste(const char *s)
 }
 
 /* ---- the picture of the window ---- */
+
+/* Nobody but us draws in the app's surface: a picture has no layer of its own. */
+int
+xlayer(uint32_t image_id, uint32_t placement_id, int x, int y, int cols,
+		int rows, int fresh)
+{
+	return 0;
+}
 
 /* One buffer, always the latest picture: only what was put off is due. */
 static void
@@ -603,7 +612,7 @@ ut_init(int tty, int cols, int rows, const char *cachedir)
 	xsel.primary = NULL;
 	xsel.clipboard = NULL;
 	selinit();
-	ttyuse(tty);
+	ttyuse(ttyfd = tty);
 	gr_init(xw.dpy, xw.vis, xw.cmap);
 	xresize(cols, rows);
 }
@@ -630,6 +639,15 @@ ut_surface(int w, int h, int shown)
 		redraw();
 }
 
+/* When a program of ours is on the other side of the tty (a client of a
+ * session kept elsewhere) it hears of the size as programs do; a socket has none. */
+static void
+tellsize(void)
+{
+	if (isatty(ttyfd))
+		ttyresize(win.tw, win.th);
+}
+
 void
 ut_setsize(int cols, int rows)
 {
@@ -639,6 +657,7 @@ ut_setsize(int cols, int rows)
 		return;
 	tresize(cols, rows);
 	xresize(cols, rows);
+	tellsize();
 	redraw();
 }
 
@@ -648,6 +667,7 @@ ut_fontsize(double px)
 	xunloadfonts();
 	xloadfonts(usedfont, px);
 	xresize(xw.cols, xw.rows);
+	tellsize();
 	redraw();
 }
 
