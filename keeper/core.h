@@ -27,9 +27,14 @@ ms(void)
 void core_prepare(void);
 void core_start(const struct keeper_options *);
 
-/* Reads what the program prints, for about so many ms at most. Bytes read; -1: nobody has the other side of the
- * terminal open (which may change). *more: it has not all been read. */
-ssize_t core_read(double most, int *more);
+/* Reads what the program prints, for about so many ms at most; with stop also not further than the end of an update
+ * (mode 2026), so that a frame can be made of it. Bytes read; -1: nobody has the other side of the terminal open (which
+ * may change). *more: it may not all have been read. */
+ssize_t core_read(double most, int stop, int *more);
+
+/* For a client that comes back and has the rows before top in a scrollback of its own: its first frame brings only
+ * those that are newer. Nothing is done when the epoch is over, or some of them are gone. */
+void core_resume(Shadow *, uint32_t epoch, uint32_t top);
 
 /* Bytes and pasted text for the program (the text is changed on the way). What the terminal has no room for waits.
  * They return a place in all that was written: core_given() reaches it when the program can read it. */

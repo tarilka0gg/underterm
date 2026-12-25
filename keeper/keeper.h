@@ -36,8 +36,8 @@ struct keeper_options {
 	int clipboard;          /* 1: a program may set the clipboard of the client that types (OSC 52) */
 	int sandbox;            /* KEEPER_SANDBOX... */
 	int selftest;           /* 1: try to break out of the sandbox, say on stderr how it went, and return */
-	int histrows;           /* rows of scrollback; default 100000, which is the most */
-	size_t histbytes;       /* ... and the memory they take; default 32 MiB */
+	size_t histbytes;       /* the memory the scrollback takes; default 32 MiB */
+	int histrows;           /* ... and rows at most, whatever their width; default and most: 500000 */
 	size_t picturebytes;    /* the memory pictures take; default 64 MiB */
 	int clients;            /* connections at a time; default and most: 32 */
 	/* The pace of the frames. */
@@ -46,6 +46,7 @@ struct keeper_options {
 	int roundtrip;          /* ... or this part of the client's round trip, in percent; default 50, -1: none */
 	int settle;             /* ms a program has to answer a key before a frame says it did not; default 50 */
 	int again;              /* 1: the keeper before this one died: the program is made to draw its screen again */
+	const char *term;       /* TERM as the program has it, for the clients to know; default: not told */
 };
 
 /*

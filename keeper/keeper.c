@@ -7,8 +7,8 @@
  *   what a client sent       one message (1 MiB) and what came with it (64 KiB)
  *   what is for a client     256 KiB of answers and one message (16 MiB); of
  *                            the screen never more than the next frame
- *   what is for the program  1 MiB, then no client's input is taken until the
- *                            program reads; and 1 MiB of answers
+ *   what is for the program  1 MiB, then only a little more is taken of every
+ *                            client until the program reads; and 1 MiB of answers
  *
  * So a client that does not read, or never stops sending, costs that and
  * holds up nobody else.
@@ -43,9 +43,14 @@ enum {
 	READSIZE = 64 << 10,     /* of a client at a time */
 	OUTFULL = 256 << 10,     /* so much not sent yet: nothing more is answered */
 	INPUTFULL = 1 << 20,     /* so much not read by the program: no more is taken */
+	INPUTLITTLE = 64 << 10,  /* ... but this, of those who did not fill it */
 	ROWSFULL = 4 << 20,      /* a ROWS message ends here */
 	MOSTROWS = 2000,
 	MOSTHITS = 1000,
+	/* a session's size. (A page that is folded to nothing must not break
+	 * the whole scrollback into rows of one cell) */
+	LEASTCOLS = 20,
+	LEASTLINES = 4,
 	MOSTCOLS = 1000,
 	MOSTLINES = 500,
 	MOSTCELLS = 250000,
@@ -58,6 +63,8 @@ enum {
 #define DRAINTIME 500           /* for what an ended program left in the terminal */
 #define EVENTTIME 50            /* between two events for a client */
 #define SIZETIME 5000           /* the size of one that left stays: it may be back at once */
+#define AFTERTIME 5000          /* after the end, for a client that asks for rows still */
+#define MODETIME 30             /* after output, to look if the terminal shows what is typed */
 #define NOBODYTIME 2000         /* at most, between looks if somebody opened the terminal again */
 
 /* Who types: kept when the connection is lost, so that it can go on. */
@@ -70,6 +77,8 @@ typedef struct {
 	uint32_t given;          /* given to the program, */
 	uint32_t read;           /* ... before the last look for output, */
 	uint32_t settled;        /* ... and since long enough for an answer */
+	uint64_t end;            /* core_given() when the program has all of it */
+	size_t waiting;          /* the bytes of it, until then */
 } Peer;
 
 typedef struct {
@@ -78,11 +87,15 @@ typedef struct {
 	int write;               /* it may type: the parent says so and it wants to */
 	int ready;               /* it said HELLO */
 	int leaving;             /* nothing more is read from it, it goes when all is sent */
-	int held;                /* its next message has to wait */
+	int toldend;             /* it had END: it may still ask, but that is all */
+	int held;                /* its next message has to wait: the kind, */
+	size_t heldsize;         /* ... and how long it is */
 	int eof;
 	double since;            /* when it came, or began to leave */
 	char name[128];
 	int push;
+	int has;                 /* it was here before: its own scrollback has the rows */
+	uint32_t epoch, top;     /* ... of this epoch before this one */
 	Peer *peer;              /* NULL: it does not type */
 	int cols, rows, cw, ch;  /* its window; cols 0: it takes the size there is */
 	unsigned long acted;     /* when it typed, resized or got the focus last (a count) */
@@ -98,6 +111,7 @@ typedef struct {
 	double credit, creditat; /* how many may go at once, and since when that is so */
 	double roundtrip;        /* smoothed; 0: not known yet */
 	uint32_t written, settled; /* as told in the last frame */
+	int secret;
 	/* what it knows besides */
 	int telltitle, tellclients;
 	unsigned bells;
@@ -136,8 +150,12 @@ static struct {
 static char title[sizeof(front.title)];
 static int over;                 /* the program ended (or the session is ended) */
 static char status[64];          /* ... END's JSON */
-static double overat, overuntil;
+static double overuntil;
+static int hurry;                /* ... and nobody is waited for */
 static int seen;                 /* a client was there to see the end */
+
+static int secret;               /* the terminal takes a line and does not show it: a password */
+static double secretat;          /* when to look at that again; 0: not before something happens */
 
 static double
 least(double a, double b)
@@ -343,7 +361,8 @@ dropclient(Client *c, double t)
 /* ---- what clients say ---- */
 
 typedef struct {
-	int v, cols, rows, cw, ch, write, push, cid, theme;
+	int v, cols, rows, cw, ch, write, push, cid, theme, has;
+	uint32_t epoch, top;
 	unsigned char id[16];
 	char name[128];
 	uint32_t colour[3];      /* fg, bg, cursor */
@@ -377,6 +396,12 @@ hellomember(void *arg, const char *name, int kind, const char *text, double num)
 		h->ch = n;
 	} else if (kind == 'n' && !strcmp(name, "push")) {
 		h->push = n;
+	} else if (kind == 'n' && num >= 0 && num <= UINT32_MAX && !strcmp(name, "epoch")) {
+		h->epoch = num;
+		h->has |= 1;
+	} else if (kind == 'n' && num >= 0 && num <= UINT32_MAX && !strcmp(name, "top")) {
+		h->top = num;
+		h->has |= 2;
 	} else if (kind == 'b' && !strcmp(name, "write")) {
 		h->write = n;
 	} else if (kind == 's' && !strcmp(name, "name")) {
@@ -403,8 +428,8 @@ setwindow(Client *c, int cols, int rows, int cw, int ch)
 	c->cols = cols;
 	c->rows = rows;
 	if (cols && rows) {
-		limit(&c->cols, 1, MOSTCOLS);
-		limit(&c->rows, 1, MIN(MOSTLINES, MOSTCELLS / c->cols));
+		limit(&c->cols, LEASTCOLS, MOSTCOLS);
+		limit(&c->rows, LEASTLINES, MIN(MOSTLINES, MOSTCELLS / c->cols));
 	} else {
 		c->cols = c->rows = 0;
 	}
@@ -428,6 +453,9 @@ hello(Client *c, const unsigned char *p, size_t n, double t)
 		return "HELLO without a cid";
 	snprintf(c->name, sizeof(c->name), "%s", h.name);
 	c->push = h.push;
+	c->has = h.has == 3;
+	c->epoch = h.epoch;
+	c->top = h.top;
 	setwindow(c, h.cols, h.rows, h.cw, h.ch);
 	if (c->write) {
 		c->peer = findpeer(h.id, &back);
@@ -459,8 +487,13 @@ hello(Client *c, const unsigned char *p, size_t n, double t)
 	json_text(&c->out, opt.id, strlen(opt.id));
 	buf_printf(&c->out, ",\"name\":");
 	json_text(&c->out, opt.name, strlen(opt.name));
-	buf_printf(&c->out, ",\"write\":%s,\"client\":%d,\"got\":%u,\"unicode\":\"17.0\"}",
+	buf_printf(&c->out, ",\"write\":%s,\"client\":%d,\"got\":%u,\"unicode\":\"17.0\"",
 	           c->write ? "true" : "false", c->number, c->peer ? c->peer->got : 0);
+	if (opt.term) {
+		buf_printf(&c->out, ",\"term\":");
+		json_text(&c->out, opt.term, strlen(opt.term));
+	}
+	buf_printf(&c->out, "}");
 	msg_end(&c->out, at);
 	return NULL;
 }
@@ -505,27 +538,44 @@ settle(double t, double *wait)
 	nmarks = k;
 }
 
+/*
+ * Whether a password is being asked: the terminal itself takes a line and does
+ * not show it. Nobody tells us when a program changes that, but it does so
+ * around its output or before it reads: so that is when we look, and a moment
+ * after.
+ */
+static void
+looksecret(void)
+{
+	struct termios s;
+
+	if (!over && !ioctl(opt.master, TCGETS, &s))
+		secret = (s.c_lflag & (ICANON | ECHO)) == ICANON;
+}
+
 static const char *
 input(Client *c, int kind, unsigned char *p, size_t n)
 {
+	Peer *of = c->peer;
 	uint32_t serial;
-	uint64_t end;
 
 	if (n < 4 || !(serial = get32(p)))
 		return "input without a serial";
 	/* from one that may only watch: as if it had not come */
-	if (!c->peer)
+	if (!of || over)
 		return NULL;
-	if (c->peer->got && serial <= c->peer->got)
+	if (of->got && serial <= of->got)
 		return NULL; /* it did not know that this one had arrived */
-	if (c->peer->got && serial != c->peer->got + 1)
+	if (of->got && serial != of->got + 1)
 		return "input is missing";
-	c->peer->got = serial;
+	of->got = serial;
+	looksecret();
+	of->waiting = n - 4 + (core_given() < of->end ? of->waiting : 0);
 	if (kind == M_PASTE)
-		end = core_paste((char *)p + 4, n - 4);
+		of->end = core_paste((char *)p + 4, n - 4);
 	else
-		end = core_type((char *)p + 4, n - 4);
-	mark(c->peer, serial, end);
+		of->end = core_type((char *)p + 4, n - 4);
+	mark(of, serial, of->end);
 	act(c);
 	return NULL;
 }
@@ -592,6 +642,7 @@ ack(Client *c, uint32_t number, double t)
 	if (took < 2000)
 		c->roundtrip = c->roundtrip ? c->roundtrip * 7 / 8 + took / 8 : took;
 	c->acked = number;
+	seen |= c->toldend && c->acked == c->sent;
 	return NULL;
 }
 
@@ -603,6 +654,8 @@ message(Client *c, int kind, unsigned char *p, size_t n, double t)
 
 	if (!c->ready)
 		return kind == M_HELLO ? hello(c, p, n, t) : "HELLO comes first";
+	if (kind == M_ROWS || kind == M_FIND || kind == M_PICTURE)
+		c->since = t; /* (only counts after the end) */
 	switch (kind) {
 	case M_INPUT:
 	case M_PASTE:
@@ -610,7 +663,7 @@ message(Client *c, int kind, unsigned char *p, size_t n, double t)
 	case M_RESIZE:
 		if (n != 8)
 			break;
-		if (c->write) {
+		if (c->write && !over) {
 			setwindow(c, get16(p), get16(p + 2), get16(p + 4), get16(p + 6));
 			act(c);
 		}
@@ -634,7 +687,7 @@ message(Client *c, int kind, unsigned char *p, size_t n, double t)
 	case M_FOCUS:
 		if (n != 1 || p[0] > 1)
 			break;
-		if (c->write) {
+		if (c->write && !over) {
 			setfocus(c, p[0]);
 			if (p[0])
 				act(c);
@@ -659,12 +712,16 @@ message(Client *c, int kind, unsigned char *p, size_t n, double t)
 	return "a message that is too long or too short";
 }
 
-/* Whether a message has to wait until there is room for what it brings. */
+/* Whether a message of n bytes has to wait until there is room for what it
+ * brings. (Somebody who types does not wait for one who pasted a book.) */
 static int
-mustwait(const Client *c, int kind)
+mustwait(const Client *c, int kind, size_t n)
 {
+	const Peer *of = c->peer;
+
 	if (kind == M_INPUT || kind == M_PASTE)
-		return c->peer && core_waiting() > INPUTFULL;
+		return of && core_waiting() > INPUTFULL &&
+			n + (core_given() < of->end ? of->waiting : 0) > INPUTLITTLE;
 	return kind != M_ACK && pending(c) > OUTFULL;
 }
 
@@ -685,8 +742,9 @@ messages(Client *c, unsigned char *p, size_t n, double t)
 		}
 		if (n - done - 4 < len)
 			break;
-		if (mustwait(c, p[done + 4])) {
-			c->held = 1;
+		if (mustwait(c, p[done + 4], len)) {
+			c->held = p[done + 4];
+			c->heldsize = len;
 			break;
 		}
 		if ((wrong = message(c, p[done + 4], p + done + 5, len - 1, t)))
@@ -829,6 +887,19 @@ interval(const Client *c)
 	return MAX(MAX(opt.interval, 0), c->roundtrip * MAX(opt.roundtrip, 0) / 100);
 }
 
+/* Whether somebody would get a frame now if there was something new. */
+static int
+wanted(double t)
+{
+	const Client *c;
+
+	for (c = clients; c < clients + LEN(clients); c++) {
+		if (present(c) && c->sent - c->acked < (uint32_t)opt.ahead && !pending(c) && t - c->last >= interval(c))
+			return 1;
+	}
+	return 0;
+}
+
 /*
  * Whether a frame may go to this client now; if only later, *wait is brought
  * down to when.
@@ -843,7 +914,7 @@ mayframe(Client *c, double t, int more, double *wait)
 {
 	double every = interval(c), left;
 
-	if (!c->dirty && !(c->peer && c->peer->settled != c->settled))
+	if (!c->dirty && !(c->peer && c->peer->settled != c->settled) && c->secret == secret)
 		return 0;
 	if (c->sent - c->acked >= (uint32_t)opt.ahead || pending(c))
 		return 0; /* an ACK, or room in the socket, wakes us */
@@ -871,6 +942,8 @@ sendframe(Client *c, double t, int more)
 	FrameInfo fi;
 	int differs, tries;
 
+	if (!c->sent && c->push && c->has)
+		core_resume(c->shadow, c->epoch, c->top);
 	for (tries = 0;; tries++) {
 		c->out.n = head;
 		buf_more(&c->out, FRAMEHEAD);
@@ -887,7 +960,7 @@ sendframe(Client *c, double t, int more)
 		core_droplinks();
 	}
 	c->dirty = 0;
-	if (!differs && settled == c->settled && c->sent) {
+	if (!differs && settled == c->settled && secret == c->secret && c->sent) {
 		c->out.n = at;
 		return;
 	}
@@ -900,7 +973,7 @@ sendframe(Client *c, double t, int more)
 	put32(p + 20, fi.top);
 	put16(p + 24, fi.cols);
 	put16(p + 26, fi.rows);
-	p[28] = (fi.alt ? FRAME_ALT : 0) | (more ? FRAME_MORE : 0);
+	p[28] = (fi.alt ? FRAME_ALT : 0) | (more ? FRAME_MORE : 0) | (secret ? FRAME_SECRET : 0);
 	p[29] = p[30] = p[31] = 0;
 	msg_end(&c->out, at);
 	c->sent++;
@@ -909,9 +982,12 @@ sendframe(Client *c, double t, int more)
 	c->credit = MAX(c->credit - 1, 0);
 	c->written = written;
 	c->settled = settled;
+	c->secret = secret;
 }
 
-/* The end: the last screen, and why. */
+/* The end: the last screen, and why. The client may ask for rows of the
+ * scrollback after it: a program that printed a lot and ended at once would
+ * otherwise have said it to nobody. */
 static void
 tellend(Client *c, double t)
 {
@@ -923,8 +999,11 @@ tellend(Client *c, double t)
 	at = msg_begin(&c->out, K_END);
 	buf_printf(&c->out, "%s", status);
 	msg_end(&c->out, at);
-	sendaway(c, t);
-	c->eof = 0;
+	c->toldend = 1;
+	c->since = t;
+	seen |= c->acked == c->sent; /* the last screen was there before the end */
+	if (hurry)
+		sendaway(c, t);
 }
 
 /* ---- the parent ---- */
@@ -958,10 +1037,9 @@ end(const char *why, double t, int linger)
 	if (over)
 		return;
 	over = 1;
-	overat = t;
 	overuntil = t + linger * 1000.0;
 	snprintf(status, sizeof(status), "%s", why);
-	while (more && ms() - t < DRAINTIME && core_read(READTIME, &more) > 0)
+	while (more && ms() - t < DRAINTIME && core_read(READTIME, 0, &more) > 0)
 		;
 	everybody(0);
 }
@@ -976,8 +1054,8 @@ order(const unsigned char *p, size_t n, double t)
 	int fd = -1;
 
 	if (p[0] == 'Q') {
+		hurry = 1;
 		end("{\"signal\":1}", t, 0);
-		seen = 1;
 		return 1;
 	}
 	if (n < 5)
@@ -1119,19 +1197,20 @@ fit(double t, double *wait)
 	}
 	core_resize(o->cols, o->rows, cw ? cw : 9, ch ? ch : 18);
 	everybody(0);
-	/* another size is told in a frame made from nothing */
-	for (o = clients; o < clients + LEN(clients); o++) {
-		if (o->shadow && (cols != o->cols || rows != o->rows))
-			shadow_forget(o->shadow);
-	}
 }
 
 /* What the program's output changed besides the screen. */
 static void
-look(double t)
+look(double t, double *wait)
 {
 	int i;
 
+	if (secretat && t >= secretat) {
+		looksecret();
+		secretat = 0;
+	}
+	if (secretat)
+		*wait = least(*wait, secretat - t);
 	if (strcmp(title, front.title)) {
 		memcpy(title, front.title, sizeof(title));
 		for (i = 0; i < LEN(clients); i++)
@@ -1145,9 +1224,12 @@ talk(Client *c, double t, int more, double *wait)
 {
 	int broken = 0;
 
-	if (over && c->ready && !c->leaving) {
+	/* answers and what is left of a frame go first. What does not go now
+	 * goes when poll says so, and we are here again */
+	sendout(c->fd, &c->out, &c->off, &broken);
+	if (over && present(c) && !c->toldend) {
 		tellend(c, t);
-	} else if (present(c) && !pending(c)) {
+	} else if (!broken && !over && present(c) && !pending(c)) {
 		events(c, t, wait);
 		sendout(c->fd, &c->out, &c->off, &broken);
 		if (!broken && mayframe(c, t, more, wait))
@@ -1158,6 +1240,8 @@ talk(Client *c, double t, int more, double *wait)
 	if (broken) {
 		c->eof = c->leaving = 1;
 		c->out.n = c->off = 0;
+	} else if (c->held && !mustwait(c, c->held, c->heldsize)) {
+		*wait = 0; /* there is room now, and poll does not say so */
 	}
 }
 
@@ -1165,20 +1249,14 @@ talk(Client *c, double t, int more, double *wait)
 static void
 clean(Client *c, double t, double *wait)
 {
-	int sent = !pending(c);
+	double most = c->leaving ? LEAVETIME : c->toldend ? AFTERTIME : HELLOTIME;
+	int timed = c->leaving || c->toldend || !c->ready;
 
-	if (c->leaving && sent) {
-		seen |= over && c->ready;
+	if ((c->leaving ? !pending(c) : c->eof) || (timed && t - c->since >= most)) {
 		dropclient(c, t);
-	} else if (c->eof && !c->leaving) {
-		dropclient(c, t);
-	} else if (c->leaving || !c->ready) {
-		double most = c->leaving ? LEAVETIME : HELLOTIME;
-
-		if (t - c->since >= most)
-			dropclient(c, t);
-		else
-			*wait = least(*wait, c->since + most - t);
+		*wait = 0; /* one more round: the size and the others depend on it */
+	} else if (timed) {
+		*wait = least(*wait, c->since + most - t);
 	}
 }
 
@@ -1194,7 +1272,7 @@ done(double t, double *wait)
 		if (clients[i].fd >= 0)
 			return 0;
 	}
-	if (seen || t >= overuntil)
+	if (seen || hurry || t >= overuntil)
 		return 1;
 	*wait = least(*wait, overuntil - t);
 	return 0;
@@ -1239,9 +1317,9 @@ loop(void)
 
 		if (p[1].revents)
 			hearparent(t);
-		if (parent.gone && !over) {
+		if (parent.gone && !hurry) {
+			hurry = 1;
 			end("{\"signal\":1}", t, 0);
-			seen = 1;
 		}
 
 		/* what was given to the program before now can have been
@@ -1259,10 +1337,13 @@ loop(void)
 				goon(c, t);
 		}
 		if (!over && (more || p[0].revents & ~POLLOUT || (nobody && t >= nobodyat))) {
-			ssize_t r = core_read(READTIME, &more);
+			ssize_t r = core_read(READTIME, wanted(t), &more);
 
-			if (r > 0)
+			if (r > 0) {
 				everybody(0);
+				looksecret();
+				secretat = ms() + MODETIME;
+			}
 			/* nobody there: the parent will say that the program
 			 * ended, but it may also open its terminal again */
 			nobody = r >= 0 ? 0 : nobody ? MIN(2 * nobody, NOBODYTIME) : 10;
@@ -1276,7 +1357,7 @@ loop(void)
 
 		settle(t, &wait);
 		fit(t, &wait);
-		look(t);
+		look(t, &wait);
 		core_look();
 		for (i = 0; i < LEN(clients); i++) {
 			c = &clients[i];
@@ -1316,11 +1397,9 @@ defaults(const struct keeper_options *o)
 		opt.cols = w.ws_col ? w.ws_col : 80;
 		opt.rows = w.ws_row ? w.ws_row : 24;
 	}
-	limit(&opt.cols, 1, MOSTCOLS);
-	limit(&opt.rows, 1, MIN(MOSTLINES, MOSTCELLS / opt.cols));
+	limit(&opt.cols, LEASTCOLS, MOSTCOLS);
+	limit(&opt.rows, LEASTLINES, MIN(MOSTLINES, MOSTCELLS / opt.cols));
 	opt.linger = MAX(opt.linger, 0);
-	if (opt.histrows <= 0)
-		opt.histrows = 100000;
 	if (!opt.histbytes)
 		opt.histbytes = 32 << 20;
 	if (!opt.picturebytes)

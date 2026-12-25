@@ -422,8 +422,8 @@ usage(void)
 	        "         --view PATH        a second one, for clients that may only watch\n"
 	        "         --linger S         keep the last screen so long for a client to see it (10)\n"
 	        "         --clipboard        programs may set the clipboard of the client that types\n"
-	        "         --history N        rows of scrollback (100000)\n"
-	        "         --history-bytes N  ... and their memory (33554432)\n"
+	        "         --history-bytes N  memory for the scrollback (33554432)\n"
+	        "         --history N        ... and its rows at most (500000)\n"
 	        "         --picture-bytes N  memory for pictures (67108864)\n"
 	        "         --pace N,MS,P      frames on the way at most, ms between them, or P %% of the round trip (2,8,50)\n"
 	        "         --term NAME        TERM for the program (xterm-256color)\n"
@@ -566,6 +566,7 @@ new(int argc, char **argv)
 	}
 	opt.id = s.id;
 	opt.name = s.name;
+	opt.term = term;
 	s.command = argv;
 	s.created = time(NULL);
 	s.cols = opt.cols;

@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define CLUSTERS 1 /* as in core.c */
 #include "../term.h"
 #include "../graphics.h"
 #include "core.h"

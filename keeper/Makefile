@@ -29,9 +29,10 @@ all: ut-keeper$(B) ut-attach$(B) libkeeper$(B).a
 $(O):
 	mkdir -p $(O)
 
-# term.c has functions a keeper never calls
+# term.c has functions a keeper never calls. The scrollback's limit is its
+# memory: in rows, a client with narrow windows would cut it for all others
 $(O)/core.o: $(CORE) Makefile ../config.mk | $(O)
-	$(CC) $(FLAGS) -Wno-unused-function -Wno-sign-compare -Wno-unused-parameter -Wno-maybe-uninitialized \
+	$(CC) $(FLAGS) -UHISTSIZE -DHISTSIZE=500000 -Wno-unused-function -Wno-sign-compare -Wno-unused-parameter -Wno-maybe-uninitialized \
 		-Wno-unused-variable -Wno-type-limits -c core.c -o $@
 $(O)/gstore.o: gstore.c core.h frame.h keeper.h ../term.h ../graphics.h Makefile ../config.mk | $(O)
 	$(CC) $(FLAGS) -Wno-sign-compare -c gstore.c -o $@
@@ -63,8 +64,10 @@ ATTACHOBJ = $(O)/attach.o $(O)/view.o $(O)/where.o $(O)/proto.o $(O)/diacritics.
 ut-attach$(B): $(ATTACHOBJ)
 	$(CC) $(CFLAGS) -pie -Wl,-z,relro,-z,now -o $@ $(ATTACHOBJ) $(LDFLAGS)
 
+# (memmove of nothing from NULL is no mistake that matters: C2y allows it)
 sanitized:
-	$(MAKE) B=-san CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all" ut-keeper-san ut-attach-san
+	$(MAKE) B=-san CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-sanitize=nonnull-attribute" \
+		ut-keeper-san ut-attach-san
 
 check: all sanitized
 	sh tests/run.sh

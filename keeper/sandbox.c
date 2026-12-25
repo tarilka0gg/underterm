@@ -248,12 +248,13 @@ systemcalls(void)
 		BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, PROT_EXEC, 1, 0),
 		ANSWER(SECCOMP_RET_ALLOW),
 		NO,
-		/* the terminal's size, its foreground job and its session: not
-		 * its settings, and above all no typing for others (TIOCSTI) */
+		/* the terminal's size, its foreground job and its session, and
+		 * a look at its settings: not to change them, and above all no
+		 * typing for others (TIOCSTI) */
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_ioctl, 1, 0),
 		NO,
 		LOAD(args[1]),
-		ALLOW(TIOCSWINSZ), ALLOW(TIOCGPGRP), ALLOW(TIOCGSID),
+		ALLOW(TIOCSWINSZ), ALLOW(TIOCGPGRP), ALLOW(TIOCGSID), ALLOW(TCGETS),
 		NO,
 	};
 	struct sock_fprog p = { sizeof(f) / sizeof(*f), f };
@@ -337,6 +338,7 @@ breakout(const char *layer, int master, int root, pid_t parent)
 	static char *const noargs[] = { NULL };
 	char byte = 'x', *map;
 	struct iovec mine = { &byte, 1 }, its = { (void *)&allowed, 1 };
+	struct termios s;
 	long r;
 
 	allowed = 0;
@@ -360,6 +362,7 @@ breakout(const char *layer, int master, int root, pid_t parent)
 	try("start a process", tryfork());
 	trywith("run a program", execve("/ut-keeper-selftest", noargs, noargs), ENOENT);
 	try("type into the terminal from outside (TIOCSTI)", ioctl(master, TIOCSTI, &byte));
+	try("change the terminal's settings", ioctl(master, TCGETS, &s) ? -1 : ioctl(master, TCSETS, &s));
 	trywith("mount", mount("none", "/", "tmpfs", 0, NULL), EBUSY);
 	trywith("make another user namespace", unshare(CLONE_NEWUSER), EUSERS);
 	try("become root", setuid(0));

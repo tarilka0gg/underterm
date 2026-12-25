@@ -5,12 +5,14 @@
  * itself. core.h says what the rest of the keeper may ask.
  */
 #define WAYLAND /* graphics.h: only the names of its types, from shim/pixman.h */
+#define CLUSTERS 1 /* term.h: a letter keeps its marks */
 #include "../term.c"
 
 #include <locale.h>
 #include <sys/random.h>
 
 #include "core.h"
+#include "proto.h"
 
 /* The longest string sequences: a picture's data in one piece, a clipboard
  * text in base64, anything else. What is longer is thrown away whole. */
@@ -298,28 +300,44 @@ core_droplinks(void)
 	}
 }
 
+/* Where the first update (mode 2026) in what was read ends; 0: none does. */
+static int
+updateend(const char *s, int n)
+{
+	static const char begins[] = "\033[?2026h", ends[] = "\033[?2026l";
+	const char *p = memmem(s, n, ends, sizeof(ends) - 1);
+
+	/* (one that says so without an update costs nothing) */
+	if (!p || (!term.sync && !memmem(s, p - s, begins, sizeof(begins) - 1)))
+		return 0;
+	return p + sizeof(ends) - 1 - s;
+}
+
 ssize_t
-core_read(double most, int *more)
+core_read(double most, int stop, int *more)
 {
 	static char buf[BUFSIZ];
-	static int len, piece = BUFSIZ;
+	static int len, piece = BUFSIZ, rest;
 	double start = ms(), before = start, now;
 	ssize_t r, got = 0;
-	int used;
+	int used, end;
 
 	gone = 0;
 	for (*more = 1;;) {
-		r = read(cmdfd, buf + len, MAX(piece - len, 8));
+		/* (rest: what came after the end of an update is still to be done) */
+		r = rest ? 0 : read(cmdfd, buf + len, MAX(piece - len, 8));
 		if (r < 0 && errno == EINTR)
 			continue;
-		if (r <= 0) {
+		if (r <= 0 && !rest) {
 			gone = !r || errno != EAGAIN;
 			*more = 0;
 			break;
 		}
-		got += r;
 		len += r;
-		used = twrite(buf, len, 0);
+		end = stop ? updateend(buf, len) : 0;
+		rest = end && end < len;
+		used = twrite(buf, end ? end : len, 0);
+		got += MAX(used, 1);
 		len -= used;
 		/* the beginning of a character waits for its end */
 		if (len > 0)
@@ -328,6 +346,8 @@ core_read(double most, int *more)
 		boundlinks();
 		if (histrowsmax && term.histn > histrowsmax)
 			thistdrop(term.histn - histrowsmax);
+		if (end)
+			break; /* a whole picture: time to show it */
 		/* a few bytes can ask for a lot of work (CSI 65535 b): then
 		 * less is taken at a time, so that this never takes long */
 		now = ms();
@@ -356,8 +376,10 @@ core_type(const char *s, size_t n)
 /*
  * Pasted text: what marks its end is taken out, as often as it appears, then
  * every control character but tabs and line ends, which become the return of
- * the Enter key. So it cannot go on as if it had been typed. The marks are
- * not put in as answers are: those may be dropped when too many wait.
+ * the Enter key. So it cannot go on as if it had been typed. What is no UTF-8
+ * goes too: whole characters only, one after the other, never make a control
+ * character that was not there. The marks are not put in as answers are: those
+ * may be dropped when too many wait.
  */
 uint64_t
 core_paste(char *s, size_t n)
@@ -365,6 +387,7 @@ core_paste(char *s, size_t n)
 	static const char *const ends[] = { "\033[201~", "\302\233201~" };
 	size_t i, o, k, len;
 	int marked = xmodeset(MODE_BRCKTPASTE);
+	uint32_t u;
 
 	for (i = o = 0; i < n; i++) {
 		s[o++] = s[i];
@@ -374,14 +397,15 @@ core_paste(char *s, size_t n)
 				o -= len;
 		}
 	}
-	for (n = o, i = o = 0; i < n; i++) {
-		if (s[i] == '\r' || s[i] == '\n') {
-			i += s[i] == '\r' && i + 1 < n && s[i+1] == '\n';
+	for (n = o, i = o = 0; i < n; i += MAX(len, 1)) {
+		if (!(len = utf8_rune((uchar *)s + i, n - i, &u)))
+			continue;
+		if (u == '\r' || u == '\n') {
+			len += u == '\r' && i + 1 < n && s[i+1] == '\n';
 			s[o++] = '\r';
-		} else if (s[i] == '\302' && i + 1 < n && BETWEEN((uchar)s[i+1], 0x80, 0x9f)) {
-			i++;
-		} else if (s[i] == '\t' || ((uchar)s[i] >= ' ' && s[i] != 0x7f)) {
-			s[o++] = s[i];
+		} else if (u == '\t' || (u >= ' ' && !BETWEEN(u, 0x7f, 0x9f))) {
+			memmove(s + o, s + i, len);
+			o += len;
 		}
 	}
 	if (marked)
@@ -539,3 +563,17 @@ core_start(const struct keeper_options *o)
 }
 
 #include "frame.c"
+
+void
+core_resume(Shadow *s, uint32_t epoch, uint32_t top)
+{
+	if (epoch != term.epoch || term.gone - top > (uint32_t)term.histn)
+		return;
+	workspace();
+	newscreen(s); /* what frame_make begins with when it knows nothing */
+	s->known = 1;
+	s->first = 0;
+	s->pushed = top;
+	s->epoch = epoch;
+	s->top = top;
+}

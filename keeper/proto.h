@@ -39,8 +39,9 @@ enum {
 	CLIENTMSG = 1 << 20,    /* the longest message of a client, */
 	KEEPERMSG = 16 << 20,   /* and of a keeper */
 	FRAMEHEAD = 32,         /* a frame's header */
-	FRAME_ALT = 1,          /* its flags */
-	FRAME_MORE = 2
+	FRAME_ALT = 1,          /* its flags: the alternate screen, */
+	FRAME_MORE = 2,         /* the program has printed more already, */
+	FRAME_SECRET = 4        /* the terminal does not show what is typed: a password */
 };
 
 static inline void
