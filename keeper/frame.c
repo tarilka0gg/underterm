@@ -704,9 +704,14 @@ putrow(Pen *p, Row *r, Row *w, int y, int carry, int on, int new, int lowok)
 			    !(n[i].look & (LINES | ATTR_IMAGE)))
 				setlooks(p, n[i].look, n[i].fg, n[i].bg, n[i].decor);
 		} else if (maybenarrow(&n[x]) && !(empty(&o[x+1]) && o[x+1].bg == n[x].bg)) {
-			/* then the second cell would stay as it was */
+			/* then the second cell would stay as it was (and half of
+			 * another one after it, which in some terminals spoils
+			 * the cell before it when it is written over) */
+			k = x + 2 < cols && (o[x+2].look & ATTR_WDUMMY);
 			setlooks(p, n[x].look, n[x].fg, n[x].bg, n[x].decor);
-			putstr(p->b, "\033[2X");
+			putcsi(p->b, "", 2 + k, -1, "X");
+			if (k)
+				setempty(&o[x+2], p->bg);
 		}
 		doubt = putcell(p, &n[x]);
 		waits = x == last;

@@ -25,8 +25,11 @@ objcopy --wildcard --keep-global-symbol='cl_*' "$out/client.o" "$out/client-only
 $cc $flags -o "$out/frame-oracle" keeper/tests/frame-oracle.c "$out/client-only.o" -lm -lutil
 "$out/frame-oracle" "${1:-1000}" ${2:+"$2"}
 
-# two rounds of each, one with rows pushed
-[ -z "$RECORDINGS" ] || "$out/frame-oracle" $(( 2 * $(ls "$RECORDINGS"/*.rec | wc -l) + 1 )) "${2:-1}" test "$RECORDINGS"/*.rec
+# two rounds of each, one with rows pushed, and some more with damaged bytes
+if [ -n "$RECORDINGS" ]; then
+	"$out/frame-oracle" $(( 2 * $(ls "$RECORDINGS"/*.rec | wc -l) + 1 )) "${2:-1}" test "$RECORDINGS"/*.rec
+	"$out/frame-oracle" $(( ${1:-1000} / 10 + 1 )) "${2:-1}" hostile "$RECORDINGS"/*.rec
+fi
 
 [ -n "$XTERM" ] || exit 0
 some=$(( (${1:-1000} + 9) / 10 ))

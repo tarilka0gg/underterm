@@ -5,9 +5,10 @@
  * sequences, frames at random points (so what was between them is never
  * seen), random sizes, both screens.
  *
- * frame-oracle [streams] [first seed] [dump|test] [recording ...]
+ * frame-oracle [streams] [first seed] [dump|test|hostile] [recording ...]
  *
- * With recordings of real programs (bench/recordings) those are the streams.
+ * With recordings of real programs (bench/recordings) those are the streams;
+ * "hostile" changes bytes in them here and there, and the size.
  * With "dump" it writes for each frame what a terminal has to show after it,
  * a line of JSON each, for the test with xterm.js (frame-xterm.mjs).
  */
@@ -53,7 +54,7 @@ static const char *more[] = {
 };
 
 static Buf out;              /* the frame */
-static int dump;
+static int dump, hostile;
 static unsigned long long frames, bytes, fed, cut;
 
 /* What the client's own scrollback has to hold: rows by number, and in
@@ -832,6 +833,7 @@ random_(int seed)
 static void
 recording(const char *name, int seed)
 {
+	static const char other[] = "0123456789;:?=>[]()\033\033\033 mHfABCDGdJKLMPX@STZbghlnrsuqEM78c\r\n\t\b\016\017";
 	static char buf[1 << 20];
 	int cols, rows, kind, i, k, nframe = 0, push;
 	Shadow *s = shadow_new();
@@ -847,6 +849,8 @@ recording(const char *name, int seed)
 		rnd();
 	push = seed % 2 ? 0 : 1 + pick(200);
 	framemost = 0;
+	if (hostile)
+		hostile = 1 << (2 + pick(12));
 	begin(cols, rows);
 	while ((kind = fgetc(f)) != EOF && fread(&us, 8, 1, f) && fread(&n, 4, 1, f)) {
 		if (n > sizeof(buf) || fread(buf, 1, n, f) != n)
@@ -855,6 +859,14 @@ recording(const char *name, int seed)
 			continue;
 		fed += n;
 		sofar += n;
+		for (i = 0; hostile && i < (int)n; i++) {
+			if (!pick(hostile))
+				buf[i] = pick(4) ? other[pick(sizeof(other) - 1)] : pick(256);
+		}
+		if (hostile && sofar > 400000)
+			break;
+		if (hostile && !pick(200))
+			tresize(1 + pick(200), 1 + pick(60));
 		/* (a long one gets fewer frames) */
 		for (i = 0; i < (int)n; i += k) {
 			k = pick(2) ? (int)n - i : 1 + pick(n - i);
@@ -935,6 +947,7 @@ main(int argc, char **argv)
 		return 1;
 	selinit();
 	dump = argc > 3 && !strcmp(argv[3], "dump");
+	hostile = argc > 3 && !strcmp(argv[3], "hostile");
 	for (i = 0; i < 3 && argc <= 3; i++)
 		toolarge(i);
 	for (i = 0; i < n; i++) {
