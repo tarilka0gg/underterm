@@ -49,7 +49,7 @@ for abi; do
 		-I$here/gen -I$here -I$top -I$P/include -I$P/include/freetype2 -I$P/include/harfbuzz
 		-I$P/include/pixman-1 -I$P/include/libpng16 -Wno-unused-function -Wno-parentheses"
 	$CC $CF -c "$here/gen/android.c" -o "$B/android.o"
-	$CC $CF -c "$here/gen/term.c" -o "$B/term.o"
+	$CC $CF -c "$top/term.c" -o "$B/term.o"
 	$CC $CF -c "$here/gen/graphics.c" -o "$B/graphics.o"
 	$CC $CF -c "$top/rowcolumn_diacritics_helpers.c" -o "$B/rowcolumn_diacritics_helpers.o"
 	for o in android term graphics rowcolumn_diacritics_helpers; do

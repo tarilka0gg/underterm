@@ -8,6 +8,7 @@ wchar_t *worddelimiters = L" ";
 int allowaltscreen = 1, allowwindowops = 0;
 unsigned int tabspaces = 8, defaultfg = 258, defaultbg = 259, defaultcs = 256;
 GraphicsCommandResult graphics_command_result;
+void ttygone(void) { exit(0); }
 void xbell(void) {}
 void xclipcopy(void) {}
 void xdrawcursor(int a, int b, Glyph c, int d, int e, Glyph f) {}

@@ -31,7 +31,7 @@ gone = ['clipcopy', 'clippaste', 'selpaste', 'propnotify', 'selnotify', 'xclipco
         'xgeommasktogravity', 'ximopen', 'ximinstantiate', 'ximdestroy', 'xicdestroy',
         'xinit', 'xsetenv', 'xseticontitle', 'xsettitle', 'xstartdraw', 'xscroll',
         'xfinishdraw', 'xximspot', 'expose', 'visibility', 'unmap', 'xsetpointermotion',
-        'xseturgency', 'xbell', 'focus', 'kpress', 'krelease', 'cmessage', 'resize', 'run', 'main',
+        'xseturgency', 'ttygone', 'xbell', 'focus', 'kpress', 'krelease', 'cmessage', 'resize', 'run', 'main',
         'xdrawundercurl', 'xdndsend', 'xdndpick', 'xdndmessage', 'xdndreceive', 'xuserfiles',
         'xopenurl']
 for f in gone:
@@ -92,19 +92,3 @@ shm_unlink(const char *name)
 
 ''' + a)
 open(os.path.join(g, 'graphics.c'), 'w').write(gr)
-
-# the end of the tty does not end the app: the terminal is marked gone
-t = rd(top, 'term.c')
-a = """		if (ret == 0)
-			exit(0);
-"""
-assert t.count(a) == 1
-t = t.replace(a, """		if (ret == 0) {
-			uttygone(); /* the Android build: see android/code.c */
-			return 0;
-		}
-""")
-a = 'static ssize_t xwrite(int, const char *, size_t);\n'
-assert t.count(a) == 1
-t = t.replace(a, a + 'void uttygone(void);\n')
-open(os.path.join(g, 'term.c'), 'w').write(t)

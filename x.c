@@ -3765,6 +3765,13 @@ xseturgency(int add)
 	XFree(h);
 }
 
+/* The shell has ended, and with it the window. */
+void
+ttygone(void)
+{
+	exit(0);
+}
+
 void
 xbell(void)
 {

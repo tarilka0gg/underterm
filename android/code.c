@@ -9,13 +9,13 @@
  */
 static UtCallbacks cb;
 static int bufw, bufh; /* the size xw.px was made at */
-static int ttygone;    /* the tty has ended: nothing more to read */
+static int ttyover;    /* the tty has ended: nothing more to read */
 
-/* What term.c does at the end of the tty here, instead of exit(0). */
+/* The end of the tty does not end the app: the terminal is marked. */
 void
-uttygone(void)
+ttygone(void)
 {
-	ttygone = 1;
+	ttyover = 1;
 }
 
 void
@@ -679,11 +679,11 @@ ut_service(int ready)
 	double timeout;
 	int xev;
 
-	if (ready && !ttygone)
+	if (ready && !ttyover)
 		ttyread();
-	if (!ttygone)
+	if (!ttyover)
 		ttyflush();
-	if (ttygone && !xw.need)
+	if (ttyover && !xw.need)
 		return -2;
 	xev = xw.need;
 	xw.need = 0;
@@ -727,7 +727,7 @@ ut_service(int ready)
 		timeout = timeout < 0 ? graphics_next_redraw_delay
 		                      : MIN(timeout, graphics_next_redraw_delay);
 	/* the host waits for the tty to be read only */
-	if (ttywaiting() && !ttygone)
+	if (ttywaiting() && !ttyover)
 		timeout = timeout < 0 ? 5 : MIN(timeout, 5);
 	return timeout < 0 ? -1 : (int)ceil(timeout);
 }

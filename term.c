@@ -1301,8 +1301,12 @@ ttyread(void)
 			break;
 		if (ret <= 0 && turn > 0)
 			break; /* the next call says what it is */
-		if (ret == 0)
-			exit(0);
+		if (ret == 0 || (ret < 0 && errno == EIO)) {
+			/* nothing more will come (Linux says EIO when nobody
+			 * has the other side open any more) */
+			ttygone();
+			break;
+		}
 		if (ret < 0)
 			die("couldn't read from shell: %s\n", strerror(errno));
 
@@ -1390,6 +1394,8 @@ ttywriteraw(const char *s, size_t n)
 			continue;
 		if (r < 0 && errno == EAGAIN)
 			break;
+		if (r < 0 && errno == EIO)
+			return; /* nobody is left to read it */
 		if (r < 0)
 			die("write error on tty: %s\n", strerror(errno));
 		s += r;
@@ -1424,6 +1430,8 @@ ttyflush(void)
 			continue;
 		if (r < 0 && errno == EAGAIN)
 			return 1;
+		if (r < 0 && errno == EIO)
+			break;
 		if (r < 0)
 			die("write error on tty: %s\n", strerror(errno));
 		ttyq.off += r;

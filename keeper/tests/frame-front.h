@@ -36,6 +36,7 @@ void xsetmode(int set, unsigned int f) { MODBIT(front.mode, set, f); }
 int xmodeset(unsigned int f) { return (front.mode & f) != 0; }
 int xsetcursor(int n) { if (!BETWEEN(n, 0, 7)) return 1; front.cursorshape = n; return 0; }
 void xbell(void) { front.bells++; }
+void ttygone(void) {}
 void xsettitle(char *s) { snprintf(front.title, sizeof(front.title), "%s", s ? s : ""); }
 void xseticontitle(char *s) { (void)s; }
 

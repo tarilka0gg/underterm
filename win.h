@@ -23,6 +23,7 @@ enum win_mode {
 	                  |MODE_MOUSEMANY,
 };
 
+void ttygone(void); /* the tty has ended: there is nothing more to read */
 void xbell(void);
 void xclipcopy(void);
 void xdrawcursor(int, int, Glyph, int, int, Glyph);
