@@ -7,7 +7,7 @@ import struct
 import unittest
 import zlib
 
-from client import KPICTURE, PICTURE, PLACEHOLDER, SANITIZED, Session, status
+from client import KPICTURE, PICTURE, PLACEHOLDER, SANITIZED, Session, cpu, status
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -283,6 +283,13 @@ class Pictures(unittest.TestCase):
         self.said("\033_Ga=d\033\\")
         self.client.quiet(0.1)
         self.assertEqual(self.client.screen.text()[0], "hello world")
+        # two of them, one on the other, that go together
+        self.said("\033[H" + kitty("a=T,f=100,i=7,c=5,r=1", png(18, 18)) + "\033[H" + kitty("a=T,f=100,i=8,c=3,r=1", png(9, 9)))
+        self.client.quiet(0.1)
+        self.assertEqual(len({cell[0] for cell in seen(self.client).values()}), 2)
+        self.said("\033_Ga=d\033\\")
+        self.client.quiet(0.1)
+        self.assertEqual(self.client.screen.text()[0], "hello world")
 
     def deletion(self, command, *left):
         """Three pictures at fixed places; which are left after the command."""
@@ -449,6 +456,26 @@ class Limit(unittest.TestCase):
             answer = s.program.said(kitty("a=T,f=24,s=700,v=500,i=200", b"x" * 700 * 500 * 3)).decode()
             self.assertRegex(answer, r"^\033_Gi=200;(EFBIG|ENOSPC):[^\033]*\033\\$")
             self.assertIsNotNone(picture(c, block(seen(c))[0]))
+
+    def test_many_go_at_once(self):
+        """A large picture pushes thousands of small ones out. They go together: the keeper does nothing else meanwhile."""
+        with Session(None, "--picture-bytes", "4000000", size="300x100") as s:
+            c = s.client(300, 100)
+            for i in range(0, 4000, 200):
+                s.program.said("".join("\033[%d;%dH%s" % (k % 100 + 1, k // 100 + 1, kitty("a=T,f=24,s=10,v=20,i=%d,c=1,r=1,C=1,q=2" % (k + 1), b"x" * 600))
+                                       for k in range(i, i + 200)))
+            c.quiet()
+            self.assertGreater(len(seen(c)), 3000)
+            large = "\033[H" + kitty("a=T,f=24,s=1000,v=1300,i=9999,c=2,r=2,C=1,q=2", bytes(3900000))
+            took = []
+            for _ in range(2):
+                before = cpu(s.keeper())
+                s.program.said(large)
+                c.quiet()
+                self.assertLess(len(seen(c)), 200)  # (some have room beside it)
+                took.append(cpu(s.keeper()) - before)
+            # the second time there is only one to push out
+            self.assertLess(took[0] - took[1], 0.1 if not SANITIZED else 0.3)
 
     def test_many_small(self):
         """Placements and images without end: their number is limited too."""

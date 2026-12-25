@@ -81,7 +81,8 @@ struct Image {
 	int w, h;
 	int format;              /* f: 24, 32, 100 */
 	int zlib;
-	int shown;               /* some of it is on a screen (findshown) */
+	int shown;               /* some of it is on a screen (makeroom) */
+	int doomed;              /* to be deleted */
 	unsigned char *data;
 	size_t len;
 	View *views;
@@ -242,7 +243,9 @@ written(Glyph *g, uint32_t high)
 	return findvirtual((high ? high - 1 : 0) << 24 | (g->fg & 0xffffff), tgetimgplacementid(g));
 }
 
-/* The cells of placements that go: what was there before. */
+/* The cells of placements that go: what was there before. (With one picture on
+ * another, term.c has stored the text under both; or a cell of the lower one,
+ * if there was no text: when that is gone too, clients see a blank.) */
 static int
 uncover(void *arg, int x, int y, Glyph *g)
 {
@@ -442,30 +445,46 @@ freeview(View **i)
 	free(v);
 }
 
+/* (it has no placements any more) */
 static void
-freeimage(Image *im)
+freeimage(Image **i)
 {
-	Image **i;
-	Placement *p;
+	Image *im = *i, **c;
 
-	if (im->placements) {
-		for (p = im->placements; p; p = p->next)
-			p->doomed = 1;
-		deletedoomed();
-	}
+	*i = im->next;
+	for (c = &ids[bucket(im->id, 0)]; *c && *c != im; c = &(*c)->chain)
+		;
+	if (*c)
+		*c = im->chain;
 	while (im->views)
 		freeview(&im->views);
-	for (i = &images; *i != im; i = &(*i)->next)
-		;
-	*i = im->next;
-	for (i = &ids[bucket(im->id, 0)]; *i && *i != im; i = &(*i)->chain)
-		;
-	if (*i)
-		*i = im->chain;
 	bytes -= sizeof(*im) + im->len;
 	nimages--;
 	free(im->data);
 	free(im);
+}
+
+/* The doomed images go with all their placements: the screens and the lists
+ * are gone through once, however many they are. */
+static void
+deleteimages(void)
+{
+	Image **i, *im;
+	Placement *p;
+	int placements = 0;
+
+	for (im = images; im; im = im->next) {
+		for (p = im->doomed ? im->placements : NULL; p; p = p->next)
+			placements = p->doomed = 1;
+	}
+	if (placements)
+		deletedoomed();
+	for (i = &images; (im = *i);) {
+		if (im->doomed)
+			freeimage(i);
+		else
+			i = &im->next;
+	}
 }
 
 static int
@@ -479,6 +498,13 @@ markshown(void *arg, int x, int y, Glyph *g)
 	return 0;
 }
 
+/* Whether there is room for one more when there are so many. */
+static int
+fits(size_t size, int ni, int np)
+{
+	return size <= most && ni < MOSTIMAGES && np < MOSTPLACEMENTS;
+}
+
 /*
  * Room for so much more: the oldest pictures go, first those of which nothing
  * is on a screen now. Not the one given. 0: there is no room.
@@ -486,28 +512,37 @@ markshown(void *arg, int x, int y, Glyph *g)
 static int
 makeroom(size_t need, const Image *not)
 {
-	Image *im, *old, *oldshown;
+	static Image *all[MOSTIMAGES]; /* the newest first */
+	size_t left = bytes;
+	int n = 0, i, shown, ni = nimages, np = nplacements;
+	Image *im;
+	Placement *p;
 
 	if (need > most)
 		return 0;
-	if (bytes + need <= most && nimages < MOSTIMAGES && nplacements < MOSTPLACEMENTS)
+	if (fits(bytes + need, nimages, nplacements))
 		return 1;
-	for (im = images; im; im = im->next)
+	for (im = images; im; im = im->next) {
 		im->shown = 0;
-	core_eachpicture(1, markshown, NULL);
-	while (bytes + need > most || nimages >= MOSTIMAGES || nplacements >= MOSTPLACEMENTS) {
-		old = oldshown = NULL;
-		for (im = images; im; im = im->next) {
-			if (im != not && im->shown)
-				oldshown = im;
-			else if (im != not)
-				old = im;
-		}
-		if (!old && !oldshown)
-			return 0;
-		freeimage(old ? old : oldshown);
+		all[n++] = im;
 	}
-	return 1;
+	core_eachpicture(1, markshown, NULL);
+	for (shown = 0; shown < 2; shown++) {
+		for (i = n - 1; i >= 0 && !fits(left + need, ni, np); i--) {
+			im = all[i];
+			if (im == not || im->shown != shown)
+				continue;
+			im->doomed = 1;
+			ni--;
+			left -= sizeof(*im) + im->len + im->nviews * sizeof(View);
+			for (p = im->placements; p; p = p->next) {
+				np--;
+				left -= sizeof(*p) + (p->under ? undersize(p->view) : 0);
+			}
+		}
+	}
+	deleteimages();
+	return fits(bytes + need, nimages, nplacements);
 }
 
 /* The number of a part of an image in so many cells. One that nothing shows
@@ -874,8 +909,10 @@ finish(void)
 		return;
 	}
 	/* the same id again: the old picture goes with all its placements */
-	if (c->n['i'] && (im = findid(c->n['i'])))
-		freeimage(im);
+	if (c->n['i'] && (im = findid(c->n['i']))) {
+		im->doomed = 1;
+		deleteimages();
+	}
 	if (!makeroom(sizeof(*im) + sizeof(View) + sizeof(Placement) + up.data.n, NULL)) {
 		answer(c, "ENOSPC:No room for this image");
 		return;
@@ -987,7 +1024,7 @@ delete(const Command *c)
 {
 	int how = c->l['d'] ? tolower(c->l['d']) : 'a', free = isupper(c->l['d']) != 0, byid;
 	Which w = { c, how, (int)c->n['x'] - 1, (int)c->n['y'] - 1 };
-	Image *im, *next, *one = NULL;
+	Image *im, *one = NULL;
 	Placement *p;
 
 	if (!strchr("aicnpqrxyz", how))
@@ -1016,11 +1053,9 @@ delete(const Command *c)
 			im->shown = p->doomed;
 	}
 	deletedoomed();
-	for (im = images; im && free; im = next) {
-		next = im->next;
-		if (im->shown && !im->placements)
-			freeimage(im);
-	}
+	for (im = images; im && free; im = im->next)
+		im->doomed = im->shown && !im->placements;
+	deleteimages();
 }
 
 /* ---- commands ---- */
