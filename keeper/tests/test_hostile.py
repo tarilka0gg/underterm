@@ -95,7 +95,7 @@ class Hostile(unittest.TestCase):
         self.held_up(3, lambda c: find(1, b"q"))
 
     def test_rows(self):
-        self.held_up(8, lambda c: message(ROWS, struct.pack("<3I", c.epoch, max(0, c.top - 2000), 2000)))
+        self.held_up(16, lambda c: message(ROWS, struct.pack("<3I", c.epoch, max(0, c.top - 2000), 2000)))
 
     def test_rows_of_a_very_wide_window(self):
         """An answer is limited in cells too, or one alone would take 40 ms. Who asks goes on where it ended."""

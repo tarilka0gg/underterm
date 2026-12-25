@@ -745,6 +745,52 @@ class Scrollback(unittest.TestCase):
             epoch, start, rows = c.rows(0, 10, c.epoch + 1)
             self.assertEqual((epoch, rows), (c.epoch, []))
 
+    def pushed(self, client):
+        """The rows of a client with a scrollback of its own, and those of its screen: the numbers in them (from 0 on), and
+        None for the row that says how many are missing there (which is checked)."""
+        out = []
+        for row in client.screen.scrollback + client.screen.text():
+            gap = re.fullmatch("··· ([0-9]+) rows not shown here ···", row)
+            if gap:
+                out.append((None, int(gap[1])))
+            elif row:
+                out.append((int(row.split()[0]), 0))
+        for at, (number, missing) in enumerate(out):
+            if number is None:
+                self.assertEqual(out[at + 1][0], (out[at - 1][0] if at else -1) + missing + 1)
+            elif at and out[at - 1][0]:
+                self.assertEqual(number, out[at - 1][0] + 1)
+        return [number for number, _ in out]
+
+    def test_for_a_scrollback_of_the_clients_own(self):
+        """They come 1000 in a frame, each once and in their order, and the screen is right all the time."""
+        with Session(size="80x24") as s:
+            s.program.said("".join("%d\r\n" % n for n in range(5000)))
+            c = s.client(80, 24, push=3000)
+            c.until(lambda c: c.top == 5000 - 23, 10)
+            self.assertEqual(self.pushed(c), [None, *range(5000 - 23 - 3000, 5000)])
+            self.assertGreaterEqual(len(c.frames), 3)
+            s.program.print("".join("%d\r\n" % n for n in range(5000, 9000)))
+            c.until(lambda c: c.top == 9000 - 23, 10)
+            self.assertEqual(self.pushed(c)[-3000:], [*range(6000, 9000)])
+
+    def test_for_a_scrollback_of_its_own_at_the_end(self):
+        """A program prints a lot and ends at once. What cannot be sent in the last frames is left out in the middle, not at
+        the end; and the frames are no larger for it."""
+        for rows in 4000, 200000:
+            command = "stty -echo; echo 0 ready; read x; seq 1 %d | sed 's/$/ %s/'" % (rows, "x" * 70)
+            with Session(command, size="80x24") as s:
+                c = s.client(80, 24, push=500000)
+                c.shows("ready")
+                c.type("\r")
+                self.assertEqual(c.ends(20), {"status": 0})
+                got = self.pushed(c)
+                self.assertEqual(got[-1], rows)
+                self.assertEqual(got[-3000:], [*range(rows - 2999, rows + 1)])
+                if rows == 4000:
+                    self.assertEqual(got, [*range(rows + 1)])
+                self.assertLess(max(length for _, _, length in c.frames), 9 << 20)
+
     def test_order(self):
         """Many questions at once are answered one after the other, in the order they were asked."""
         with Session("seq 1 50000; cat", size="80x24") as s:
