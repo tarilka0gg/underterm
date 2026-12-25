@@ -281,12 +281,22 @@ class Attached(unittest.TestCase):
             self.assertEqual(re.sub(rb"\033\[20[01]~", b"", heard).decode(), large)
 
     def test_mouse_and_focus(self):
+        on = "\033[?1002h\033[?1006h\033[?1004h"
+        with Session(size="80x24") as s:
+            s.program.said(on)
+            with Nested(s) as n:
+                n.outside.until(lambda c: {1002, 1006} <= c.screen.modes)
+                self.assertEqual(s.program.hears(b"I"), b"\033[I")  # it is there now, and has the focus
+                n.outside.type("\033[<0;12;5M\033[<0;12;5m")
+                self.assertEqual(s.program.hears(b"m"), b"\033[<0;12;5M\033[<0;12;5m")
+                n.outside.type("\033[O\033[I")
+                self.assertEqual(s.program.hears(b"I"), b"\033[O\033[I")
+        # to a program that asks later only changes are told, as xterm does it
         with Session(size="80x24") as s, Nested(s) as n:
-            s.program.said("\033[?1002h\033[?1006h\033[?1004h")
-            n.outside.until(lambda c: {1002, 1006} <= c.screen.modes)
-            self.assertEqual(s.program.hears(b"I"), b"\033[I")  # it is there now, and has the focus
-            n.outside.type("\033[<0;12;5M\033[<0;12;5m")
-            self.assertEqual(s.program.hears(b"m"), b"\033[<0;12;5M\033[<0;12;5m")
+            n.outside.until(lambda c: 1004 in c.screen.modes)
+            n.outside.type("x")
+            s.program.hears(b"x")
+            self.assertEqual(s.program.said(on), b"")
             n.outside.type("\033[O\033[I")
             self.assertEqual(s.program.hears(b"I"), b"\033[O\033[I")
 
