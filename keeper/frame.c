@@ -1321,9 +1321,11 @@ frame_make(Shadow *s, int push, Buf *out, FrameInfo *fi)
 		s->pushed = term.gone - (q.history - q.done);
 		s->first = 0;
 	}
-	/* the first row that is not in the client's own scrollback (yet) */
+	/* the first row that is not in the client's own scrollback (yet). If
+	 * that has none, it is the first of all: should the client come back
+	 * with it, it still has to hear how many it does not get. */
 	if (push > 0)
-		fi->top = s->first ? term.gone - MIN(push, term.histn) : s->pushed;
+		fi->top = s->first ? 0 : s->pushed;
 	differs = fi->full || s->epoch != fi->epoch || s->top != fi->top;
 	plain(&p);
 	putmodes(s, out);

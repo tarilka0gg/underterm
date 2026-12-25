@@ -12,7 +12,7 @@
 typedef struct { unsigned char *p; size_t n, cap; } Buf;            /* grows */
 typedef struct Shadow Shadow;                                        /* what one client shows */
 typedef struct {
-	uint32_t epoch, top;      /* section 5; with push: the first row that is not in the client's own scrollback */
+	uint32_t epoch, top;      /* section 5; with push: the first row that is not in the client's own scrollback (0: it has none) */
 	uint16_t cols, rows;
 	uint8_t  alt;             /* the alternate screen is shown */
 	uint8_t  full;            /* made from nothing: the client resets first */

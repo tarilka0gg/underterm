@@ -230,7 +230,7 @@ hold(const FrameInfo *fi, int push)
 		nheld = 0, nothingheld = 1;
 	since = nothingheld ? term.gone : term.gone - pushed;
 	n = MIN(since, MIN(push, term.histn));
-	was = nothingheld ? term.gone - MIN(push, term.histn) : pushed;
+	was = nothingheld ? 0 : pushed;
 	if (!push || fi->alt || (fi->more && fi->top == was)) {
 		if (fi->top != (push ? was : term.gone))
 			fail("a frame says %u rows are above, not %u", fi->top, push ? was : term.gone);
@@ -951,6 +951,22 @@ toolarge(int kind)
 	shadow_free(sh);
 }
 
+/* A client comes back that has the rows before top in its scrollback (as core_resume does it). */
+static void
+resume(Shadow *sh, uint32_t epoch, uint32_t top)
+{
+	if (epoch != term.epoch || term.gone - top > (uint32_t)term.histn) {
+		shadow_forget(sh);
+		return;
+	}
+	workspace();
+	newscreen(sh);
+	sh->known = 1;
+	sh->first = 0;
+	sh->pushed = sh->top = top;
+	sh->epoch = epoch;
+}
+
 /*
  * A long history comes in slices, so that nobody else waits: 1000 rows at
  * most and about so many bytes in each. One line without an end is a part of
@@ -995,9 +1011,7 @@ slices(size_t most, int comesback)
 			fail("%s: %u rows above the screen, %d in the scrollback, more %d", when, fi.top, rows, fi.more);
 		if (comesback && frames % 3 == 0) {
 			cl_write("\033[2J\033[H", 7);
-			newscreen(sh); /* (as core_resume does it) */
-			sh->first = 0;
-			sh->pushed = sh->top = fi.top;
+			resume(sh, fi.epoch, fi.top);
 		}
 	} while (fi.more);
 	for (y = -rows; y < term.row; y++) {
@@ -1008,6 +1022,52 @@ slices(size_t most, int comesback)
 			marksame(when, "row", y, l, cl_row(y), HLINE(y + 1));
 	}
 	printf("a history of %d rows in %d slices of %zu bytes%s\n", rows, frames, most, comesback ? ", with new connections" : "");
+	framemost = 0;
+	shadow_free(sh);
+}
+
+/*
+ * The connection breaks before anything is in the client's scrollback: it came
+ * while a program had the whole screen (alt), or its first frame ended early.
+ * When it has come back it hears all the same how many rows it does not get.
+ */
+static void
+cameback(int alt, int lines)
+{
+	char when[64], s[64];
+	Shadow *sh = shadow_new();
+	int i, x, y, n;
+	FrameInfo fi;
+
+	begin(80, 24);
+	for (i = 0; i < lines; i++)
+		feed(s, sprintf(s, "row %d\r\n", i));
+	if (alt)
+		feed("\033[?1049h", 8);
+	framemost = 1;
+	for (i = 0; i < 2 || fi.more; i++) {
+		out.n = 0;
+		frame_make(sh, 500, &out, &fi);
+		if (fi.full)
+			cl_new(fi.cols, fi.rows);
+		cl_write((char *)out.p, out.n);
+		if (i)
+			continue;
+		cl_write("\033[?1049l\033[2J\033[H", 15);
+		resume(sh, fi.epoch, fi.top);
+		if (alt)
+			feed("\033[?1049l", 8);
+	}
+	snprintf(when, sizeof(when), "came back, alt %d, %d lines", alt, lines);
+	if (cl_histn() != 501)
+		fail("%s: %d rows in the scrollback", when, cl_histn());
+	n = sprintf(s, "... %u rows not shown here ...", term.gone - 500);
+	for (x = 0; x < n; x++) {
+		if (cl_row(-501)[x].u != (s[x] == '.' ? 0xb7 : (Rune)s[x]))
+			fail("%s: it does not say \"%s\"", when, s);
+	}
+	for (y = -500; y < term.row; y++)
+		rowsame(when, "row", y, HLINE(y), cl_row(y));
 	framemost = 0;
 	shadow_free(sh);
 }
@@ -1071,6 +1131,8 @@ main(int argc, char **argv)
 		slices(30000, 0);
 		slices(10000000, 0);
 		slices(20000, 1);
+		for (i = 0; i < 4; i++)
+			cameback(i & 1, i & 2 ? HISTSIZE + 2000 : 3000);
 		film(5000);
 		film(1);
 	}
