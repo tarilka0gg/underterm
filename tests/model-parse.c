@@ -191,6 +191,10 @@ static void copying(void) {
 	expect("a wrapped row is copied as one line", copies(77, 0, 1, 2, SEL_REGULAR, "xx and on\nne"));
 	expect("a rectangle is its rows", copies(78, 0, 79, 1, SEL_RECTANGULAR, "x\n\n"));
 	fresh("");
+	for (i = 0; i < 78; i++) put("x");
+	put("\xe6\xbc\xa2on");
+	expect("so is one that ends in a wide character", copies(77, 0, 1, 1, SEL_REGULAR, "x\xe6\xbc\xa2on"));
+	fresh("");
 }
 
 int main(void) {

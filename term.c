@@ -4631,8 +4631,10 @@ check_control_code:
 
 	gp = &term.line[term.c.y][term.c.x];
 	if (IS_SET(MODE_WRAP) && (term.c.state & CURSOR_WRAPNEXT)) {
-		gp->mode |= ATTR_WRAP;
-		USED(term.c.y, term.c.x + 1);
+		/* (a wide character at the row's end: the cursor waits on its
+		 * first half, the mark goes on the last cell all the same) */
+		term.line[term.c.y][term.col-1].mode |= ATTR_WRAP;
+		USED(term.c.y, term.col);
 		tnewline(1);
 		gp = &term.line[term.c.y][term.c.x];
 	}
