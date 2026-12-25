@@ -7,7 +7,8 @@
  *   what a client sent       one message (1 MiB) and what came with it (64 KiB);
  *                            2 MiB of input that waits for the program
  *   what is for a client     256 KiB of answers and one message (16 MiB); of
- *                            the screen never more than the next frame
+ *                            the screen never more than the next frame. 64 MiB
+ *                            for all of them together
  *   what is for the program  1 MiB, then only a little more is taken of every
  *                            client until the program reads; and 1 MiB of answers
  *
@@ -161,7 +162,7 @@ static struct {
 	int fds[8], nfds;        /* handed over, their message not read yet */
 	int gone;
 	double last;             /* when it was told something */
-	char told[1024];
+	char told[4 * sizeof(front.title)]; /* what: all of it, or it would look new each time */
 } parent;
 
 static char title[sizeof(front.title)];

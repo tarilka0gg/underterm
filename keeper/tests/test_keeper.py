@@ -609,6 +609,20 @@ class Pace(unittest.TestCase):
             time.sleep(5)
             self.assertEqual([status(p, "voluntary_ctxt_switches") for p in (keeper, s.process.pid)], before)
 
+    def test_only_news_for_the_parent(self):
+        """It is told how the session is when that changes, not whenever something happens."""
+        with Session(size="80x24") as s:
+            c = s.client(80, 24)
+            # (as JSON this title is twice as long)
+            s.program.said("\033]2;" + '"' * 600 + "\a")
+            c.quiet(0.3)
+            self.assertEqual(s.state()["title"], '"' * 511)
+            before = status(s.process.pid, "voluntary_ctxt_switches")
+            for n in range(10):
+                c.ask(PING, struct.pack("<I", n), PONG)
+                time.sleep(0.06)
+            self.assertEqual(status(s.process.pid, "voluntary_ctxt_switches"), before)
+
     def test_updates_in_one_piece(self):
         """Mode 2026: a frame never shows an update half done."""
         code = ("import sys,time\nfor i in range(200):\n sys.stdout.write('\\x1b[?2026h\\x1b[H\\x1b[2J');sys.stdout.flush()\n"
