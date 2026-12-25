@@ -457,6 +457,19 @@ class Limit(unittest.TestCase):
             self.assertRegex(answer, r"^\033_Gi=200;(EFBIG|ENOSPC):[^\033]*\033\\$")
             self.assertIsNotNone(picture(c, block(seen(c))[0]))
 
+    def test_a_place_that_is_too_large(self):
+        """The text under a picture counts, too. When both are too much the program is told, and nothing has changed."""
+        with Session(None, "--picture-bytes", "20000", size="80x24") as s:
+            c = s.client(80, 24)
+            self.assertIn("OK", s.program.said(kitty("a=t,f=24,s=50,v=100,i=1", bytes(15000))).decode())
+            answer = s.program.said("\033_Ga=p,i=1,c=40,r=15\033\\").decode()
+            self.assertRegex(answer, r"^\033_Gi=1;ENOSPC:[^\033]*\033\\$")
+            c.quiet()
+            self.assertEqual(seen(c), {})
+            self.assertIn("OK", s.program.said("\033_Ga=p,i=1,c=4,r=2\033\\").decode())
+            c.quiet()
+            self.assertEqual(len(seen(c)), 8)
+
     def test_many_go_at_once(self):
         """A large picture pushes thousands of small ones out. They go together: the keeper does nothing else meanwhile."""
         with Session(None, "--picture-bytes", "4000000", size="300x100") as s:
