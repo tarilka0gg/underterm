@@ -542,6 +542,81 @@ class Pace(unittest.TestCase):
             c.quiet(0.5)
             self.assertEqual(len(c.frames), 5)
 
+    # Counts the keys in the first row, each 5 ms after it came; all the time something changes below, a number in each row
+    # or a screen in colours.
+    FLOOD = ("import os,select,sys,time,tty\ntty.setraw(0)\nheard=n=0\nkeys=[]\nwhile 1:\n"
+             " if select.select([0],[],[],0.002)[0]: keys+=[time.monotonic()]*len(os.read(0,100))\n"
+             " while keys and time.monotonic()>keys[0]+0.005: heard+=1;keys.pop(0)\n n+=1\n"
+             " below=['\\x1b[%d;1H'%y+(''.join('\\x1b[38;5;%dmx'%((x*y+n)%256) for x in range(79)) if sys.argv[1]=='heavy' else str(n))"
+             " for y in range(2,24)]\n os.write(1,('\\x1b[m\\x1b[Hheard %d.'%heard+''.join(below)).encode())")
+
+    def far(self, load, trip, perbyte, keys):
+        """A client on a line that takes perbyte ms for each byte, one after the other, and trip ms for a frame to arrive and its
+        acknowledgement to come back. How long keys took until a frame showed them (without the line's time), and how many
+        frames were on the way at most, once the line was known."""
+        with Session(["python3", "-c", self.FLOOD, load], size="80x24") as s:
+            c = s.client(80, 24, ack=False)
+            acks, free, known, most, took = [], 0, 0, 0, []
+            key, typed = time.monotonic() + 1, False  # when the next one is to be typed, or was
+            while len(took) < keys:
+                now = time.monotonic()
+                for at, number, length in c.frames[known:]:
+                    free = max(free, at) + length * perbyte / 1e3
+                    acks.append((free + trip / 1e3, number))
+                    known += 1
+                    if known > 10:
+                        most = max(most, len(acks))
+                while acks and acks[0][0] <= now:
+                    c.send(ACK, struct.pack("<I", acks.pop(0)[1]))
+                if not typed and now >= key:
+                    c.type("x")
+                    key, typed = now, True
+                elif typed and c.screen.text()[0] == "heard %d." % (len(took) + 1):
+                    took.append((c.frames[-1][0] - key) * 1e3)
+                    key, typed = now + 0.21 + 0.017 * (len(took) % 7), False
+                self.assertLess(now - key, 5, "a key is not answered")
+                c.step(0.001)
+            return sorted(took), most
+
+    def test_an_answer_on_a_long_way(self):
+        """While a program prints all the time, there are always two frames on the way. A key's answer does not wait until one
+        of them has arrived."""
+        took, most = self.far("light", 200, 0, 12)
+        self.assertLess(took[6], 30 if not SANITIZED else 60, took)
+        self.assertEqual(most, 3)
+
+    def test_large_frames_on_a_slow_line(self):
+        """What comes after a large frame waits behind it. So while one is on a slow line, no other goes; a quick one has two."""
+        self.assertEqual(self.far("heavy", 50, 0.003, 3)[1], 1)
+        self.assertGreaterEqual(self.far("heavy", 50, 0, 3)[1], 2)
+
+    def test_answers_without_acknowledgement(self):
+        with Session(size="80x24") as s:
+            c = s.client(80, 24, ack=False)
+            c.until(lambda c: c.number == 1)
+            s.program.print("two\r\n")
+            c.quiet(0.1)
+            s.program.print("not told\r\n")
+            c.quiet(0.1)
+            self.assertEqual((c.number, c.screen.text()[0]), (2, "two"))
+            # a frame goes for a key all the same, and one more to say that it has settled
+            at = time.monotonic()
+            c.type("x")
+            c.until(lambda c: c.screen.text()[1] == "not told", 1)
+            self.assertLess(time.monotonic() - at, 0.04 if not SANITIZED else 1)
+            c.until(lambda c: c.settled == 1, 1)
+            # and so on, while these frames are small
+            for n in range(40):
+                c.type("y")
+                s.program.hears(b"y")
+                s.program.print("%d " % n)
+                c.quiet(0.02)
+            self.assertEqual(c.screen.text()[1], "not told")
+            # ... but not without end
+            self.assertLessEqual(c.number, 16)
+            c.send(ACK, struct.pack("<I", c.number))
+            c.shows(" 38 39")
+
     def test_not_too_often(self):
         with Session("while :; do seq 1 1000; done", size="80x24") as s:
             c = s.client(80, 24)

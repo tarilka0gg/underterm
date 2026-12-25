@@ -44,7 +44,8 @@ struct keeper_options {
 	size_t picturebytes;    /* the memory pictures take; default 64 MiB */
 	int clients;            /* connections at a time; default and most: 32 */
 	/* The pace of the frames. */
-	int ahead;              /* frames on the way to a client, not yet acknowledged; default 2 */
+	int ahead;              /* frames on the way to a client, not yet acknowledged; default 2. One more goes for
+	                         * a key's answer; but after so many bytes that a slow line is busy with them, none */
 	int interval;           /* ms between frames while output keeps coming; default 8, -1: none */
 	int roundtrip;          /* ... or this part of the client's round trip, in percent; default 50, -1: none */
 	int settle;             /* ms a program has to answer a key before a frame says it did not; default 50 */

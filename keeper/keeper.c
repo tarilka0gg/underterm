@@ -44,6 +44,10 @@ enum {
 	MOSTPEERS = 2 * MOSTCLIENTS,
 	MOSTMARKS = 256,
 	MOSTAHEAD = 16,
+	LIGHT = 4096,            /* bytes on the way: so few hold up nothing, */
+	HEAVY = 16384,           /* ... so many all that comes after them, on a slow line, */
+	LIGHTTIME = 6,           /* ... and on any line, the bytes that need so many ms */
+	HEAVYTIME = 25,
 	READSIZE = 64 << 10,     /* of a client at a time */
 	OUTFULL = 256 << 10,     /* so much not sent yet: nothing more is answered */
 	ALLFULL = 64 << 20,      /* ... to all clients together: somebody has to go */
@@ -90,6 +94,7 @@ typedef struct {
 	unsigned long acted;     /* as Client.acted */
 	uint32_t got;            /* the last input serial taken from it, */
 	uint32_t given;          /* given to the program, */
+	double givenat;          /* (when the last of it was) */
 	uint32_t read;           /* ... before the last look for output, */
 	uint32_t settled;        /* ... and since long enough for an answer */
 	uint64_t end;            /* core_given() when the program has all of it */
@@ -127,10 +132,14 @@ typedef struct {
 	int dirty;               /* there may be something new since its last frame */
 	uint32_t sent, acked;    /* frames */
 	double sentat[MOSTAHEAD];
+	uint32_t sentsize[MOSTAHEAD]; /* their bytes; 0: it changed nothing */
+	uint32_t sentwith[MOSTAHEAD]; /* all the bytes on the way then, its own among them */
+	double quickest, perbyte; /* the shortest round trip, and what a byte on the way adds to it (ms) */
 	double last;             /* when the last one went */
 	double credit, creditat; /* how many may go at once, and since when that is so */
 	double roundtrip;        /* smoothed; 0: not known yet */
 	uint32_t written, settled; /* as told in the last frame */
+	uint32_t answered;       /* input that had a frame after the program had time to answer */
 	int secret;
 	/* what it knows besides */
 	int telltitle, tellclients;
@@ -505,6 +514,7 @@ hello(Client *c, const unsigned char *p, size_t n, double t)
 	c->ready = c->dirty = c->telltitle = 1;
 	c->bells = front.bells;
 	c->shadow = shadow_new();
+	c->perbyte = (double)HEAVYTIME / HEAVY;
 	c->credit = BURST;
 	c->creditat = c->last = t;
 	everybody(1);
@@ -553,6 +563,7 @@ settle(double t, double *wait)
 		if (!m->at && given >= m->end) {
 			m->at = t;
 			m->peer->given = m->serial;
+			m->peer->givenat = t;
 		}
 		if (m->at && t - m->at >= opt.settle) {
 			m->peer->settled = m->serial;
@@ -678,6 +689,27 @@ search(void)
 	return going > 0;
 }
 
+/*
+ * What a byte costs on this line: a frame that had so many bytes on the way
+ * with it was answered so much later than the quickest one. The lowest prices
+ * count. A frame that was lost and sent again says nothing about the line, and
+ * on a line that is taken for a slow one only one goes at a time: then nothing
+ * follows it that tells TCP at once that something of it was lost.
+ */
+static void
+learn(Client *c, double took, uint32_t bytes)
+{
+	double price;
+
+	if (!c->quickest)
+		c->quickest = took;
+	c->quickest = MIN(took, c->quickest + (took - c->quickest) / 256);
+	if (bytes > LIGHT) {
+		price = (took - c->quickest) / bytes;
+		c->perbyte = MIN(price, c->perbyte + (price - c->perbyte) / 32);
+	}
+}
+
 static const char *
 ack(Client *c, uint32_t number, double t)
 {
@@ -689,8 +721,10 @@ ack(Client *c, uint32_t number, double t)
 		return NULL;
 	/* a page that was hidden answers late: that says nothing about the way */
 	took = t - c->sentat[number % MOSTAHEAD];
-	if (took < 2000)
+	if (took < 2000) {
 		c->roundtrip = c->roundtrip ? c->roundtrip * 7 / 8 + took / 8 : took;
+		learn(c, took, c->sentwith[number % MOSTAHEAD]);
+	}
 	c->acked = number;
 	seen |= c->toldend && c->acked == c->sent;
 	return NULL;
@@ -993,14 +1027,75 @@ interval(const Client *c)
 	return MAX(MAX(opt.interval, 0), c->roundtrip * MAX(opt.roundtrip, 0) / 100);
 }
 
+/* Of the frames on the way to this client: how many change something, and
+ * their bytes. */
+static uint32_t
+onway(const Client *c, uint32_t *bytes)
+{
+	uint32_t i, size, some = 0;
+
+	*bytes = 0;
+	for (i = 0; i < MIN(c->sent - c->acked, MOSTAHEAD); i++) {
+		size = c->sentsize[(c->sent - i) % MOSTAHEAD];
+		some += size > 0;
+		*bytes += size;
+	}
+	return some;
+}
+
+/* Whether a frame may bring an answer to this client's input: there is some
+ * that the program has had time for since, and that had no frame yet. (In a
+ * flood there is always something new, but not at once that.) If only later,
+ * *wait says when. */
+static int
+answers(const Client *c, double t, double *wait)
+{
+	double left;
+
+	if (!c->peer || c->peer->given == c->answered)
+		return 0;
+	left = c->peer->givenat + MAX(opt.interval, 0) - t;
+	if (left > 0)
+		*wait = least(*wait, left);
+	return left <= 0;
+}
+
+/*
+ * Whether one more frame may be on its way to this client; else an ACK, or
+ * room in its socket, wakes us. changes: it does not only say that input has
+ * settled.
+ *
+ * On a long way those that may be there (opt.ahead) mostly are when a key is
+ * typed, and its answer would wait for one of them to be acknowledged. So one
+ * more may go for an answer, and any number while all of them together are few
+ * bytes. But large frames fill a slow line, and what comes after them waits
+ * behind them: while so much is on the way that the line is busy with it for
+ * long, nothing else goes.
+ */
+static int
+hasroom(const Client *c, int changes, int answer)
+{
+	uint32_t bytes, n = onway(c, &bytes), ahead = opt.ahead;
+	double busy = bytes * c->perbyte;
+
+	if (pending(c) || c->sent - c->acked >= MOSTAHEAD || (bytes > HEAVY && busy > HEAVYTIME))
+		return 0;
+	return !changes || n < ahead || (answer && (n == ahead || bytes <= LIGHT || busy <= LIGHTTIME));
+}
+
 /* Whether somebody would get a frame now if there was something new. */
 static int
 wanted(double t)
 {
 	const Client *c;
+	double later = HUGE_VAL;
+	int answer;
 
 	for (c = clients; c < clients + LEN(clients); c++) {
-		if (present(c) && c->sent - c->acked < (uint32_t)opt.ahead && !pending(c) && t - c->last >= interval(c))
+		if (!present(c))
+			continue;
+		answer = answers(c, t, &later);
+		if (hasroom(c, 1, answer) && (answer || t - c->last >= interval(c)))
 			return 1;
 	}
 	return 0;
@@ -1018,24 +1113,29 @@ wanted(double t)
 static int
 mayframe(Client *c, double t, int more, double *wait)
 {
-	double every = interval(c), left;
+	double every = interval(c), left, later = HUGE_VAL;
+	int answer;
 
 	if (!c->dirty && !(c->peer && c->peer->settled != c->settled) && c->secret == secret)
 		return 0;
-	if (c->sent - c->acked >= (uint32_t)opt.ahead || pending(c))
-		return 0; /* an ACK, or room in the socket, wakes us */
+	answer = answers(c, t, &later);
+	if (!hasroom(c, c->dirty, answer)) {
+		if (hasroom(c, c->dirty, 1))
+			*wait = least(*wait, later);
+		return 0;
+	}
 	if (core_sync(&left)) {
 		*wait = least(*wait, left);
 		return 0;
 	}
-	if (every <= 0)
+	if (every <= 0 || answer)
 		return 1;
 	c->credit = MIN(BURST, c->credit + (t - c->creditat) / every);
 	c->creditat = t;
 	left = more ? c->last + every - t : (1 - c->credit) * every;
 	if (left <= 0)
 		return 1;
-	*wait = least(*wait, left);
+	*wait = least(*wait, least(left, later));
 	return 0;
 }
 
@@ -1053,6 +1153,7 @@ sendframe(Client *c, double t, int more, size_t cut)
 {
 	uint32_t written = c->peer ? c->peer->read : 0, settled = c->peer ? c->peer->settled : 0;
 	size_t at = msg_begin(&c->out, K_FRAME), head = c->out.n;
+	double later = HUGE_VAL;
 	unsigned char *p;
 	FrameInfo fi;
 	int differs;
@@ -1098,10 +1199,14 @@ sendframe(Client *c, double t, int more, size_t cut)
 	msg_end(&c->out, at);
 	c->sent++;
 	c->sentat[c->sent % MOSTAHEAD] = t;
+	c->sentsize[c->sent % MOSTAHEAD] = differs ? c->out.n - at : 0;
+	onway(c, &c->sentwith[c->sent % MOSTAHEAD]);
 	c->last = t;
 	c->credit = MAX(c->credit - 1, 0);
 	c->written = written;
 	c->settled = settled;
+	if (answers(c, t, &later))
+		c->answered = written;
 	c->secret = secret;
 }
 
