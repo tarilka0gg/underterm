@@ -307,7 +307,7 @@ class Measure:
                                      stdout=subprocess.PIPE, check=True, text=True, env=env).stdout.split()
                 add("sandbox %s, the socket serves" % sandbox, float(out[0]))
                 add("sandbox %s, a client shows the first output" % sandbox, float(out[1]))
-                subprocess.run([KEEPER, "end", out[2]], env=env, check=True)
+                subprocess.run([KEEPER, "end", out[2]], env=env, check=True, stdout=subprocess.DEVNULL)
         with Session("exec cat", size="120x40") as s:
             for _ in range(self.args.r * 10):
                 out = subprocess.run([SPEED, "first", s.path], stdout=subprocess.PIPE, check=True, text=True).stdout.split()
