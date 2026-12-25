@@ -2,23 +2,117 @@
  * The frame maker (see frame.h). Part of core.c's translation unit, after
  * term.c: it reads the screens and the scrollback as term.c has them.
  *
- * This first version makes a full frame every time.
+ * A Shadow is the screen as a client shows it. frame_make writes what turns
+ * it into the session's screen, and does to the shadow whatever it writes, so
+ * that in the end both are the same. A full frame is the same work from an
+ * empty shadow. In this order:
+ *
+ *   1. rows that scrolled off go through the client's screen into its own
+ *      scrollback, if it has one (`push`): the client's screen first becomes
+ *      the oldest of them, then row after row is added at the bottom;
+ *   2. rows that are still there, but higher or lower, are moved (moverows);
+ *   3. what still differs is written, cell by cell (putrow).
+ *
+ * Clients are not all alike, so frames keep to what terminals share:
+ *
+ *   - they do not agree on the width of every character. After one in doubt
+ *     (widthbits 4) the place of the cursor counts as unknown;
+ *   - that a line goes on in the next row is remembered by some on the upper
+ *     row (underterm, kitty, foot), by others on the lower one (xterm.js,
+ *     Ghostty). Row has both marks. They are set by writing the last cell and
+ *     then the next row's first; the upper one is cleared by writing the last
+ *     cell again, the lower one only by erasing its whole row;
+ *   - what is on the screen after CSI ? 1049 l is not the same everywhere, so
+ *     it counts as unknown: every row is erased or written then.
  */
 #include "frame.h"
 
+/* gstore.c: image cell x of a row as a client gets it, or a blank cell */
+void gr_clientcell(const Glyph *line, int x, Glyph *g);
+
+/* what can be seen of a cell's mode; what can be seen of a blank cell */
+#define LOOKS (ATTR_BOLD | ATTR_FAINT | ATTR_ITALIC | ATTR_UNDERLINE | \
+		ATTR_BLINK | ATTR_REVERSE | ATTR_INVISIBLE | ATTR_STRUCK)
+#define LINES (ATTR_UNDERLINE | ATTR_REVERSE | ATTR_STRUCK)
+
+/* u of a flag, two letters in two cells: written together, as many terminals
+ * make one picture of them */
+#define FLAG 0x200000
+#define ISFLAGLETTER(u) BETWEEN(u, 0x1f1e6, 0x1f1ff)
+
+/* A cell as it is shown: the same for two that nobody can tell apart. */
+typedef struct {
+	uint32_t u;       /* a character, a cluster, a flag; of a picture its row, column, high byte */
+	ushort look;      /* LOOKS, ATTR_WIDE, ATTR_WDUMMY, ATTR_IMAGE */
+	ushort id;        /* the link in linkurl; good for this frame only, not compared */
+	uint32_t fg, bg, decor;
+	uint32_t link;    /* made from the link's address; 0: none */
+} Cell;
+
+typedef struct {
+	Cell *c;
+	Glyph *raw;       /* the row of the core it was made from */
+	uint64_t hash;    /* of the cells; 0: unknown what is there */
+	int cost;         /* the bytes it takes to write it, about */
+	uchar rawok;      /* as long as raw is the same, so are the cells */
+	uchar on;         /* 1: the line goes on in the next row; 2: and the last cell
+	                   * was left empty, as a wide character did not fit there */
+	uchar up, low;    /* the client's marks: this row goes on; the one above goes on here */
+} Row;
+
 struct Shadow {
-	Buf last;         /* the last frame */
-	int known;        /* ... is what the client shows */
+	int known;                /* 0: the next frame is a full one */
+	int cols, rows, alt;
+	Row *row;
+	uint32_t epoch, top;      /* as the last frame said */
+	uint32_t pushed;          /* the first row that is not in the client's scrollback */
+	int first;                /* ... which is empty so far */
+	int cx, cy;               /* its cursor */
+	uint mode;
+	int kbd[2], shape;
+	uint32_t palette[260];    /* 1 << 24 | rgb; 0: not changed */
 };
 
-void
-buf_add(Buf *b, const void *p, size_t n)
+/* Where the client's cursor is and how the next characters look. */
+typedef struct {
+	Buf *b;
+	int x, y;                 /* x is cols behind the last cell, -1 when it is not known */
+	int cols;
+	uint look;
+	uint32_t fg, bg, decor, link;
+} Pen;
+
+/* What the client is to get: rows of the scrollback it has not got, before
+ * them one that says how many it will not get, and then the screen. */
+typedef struct {
+	uint32_t left;            /* so many are left out */
+	int history;              /* rows before the screen, with the one that says so */
+} Way;
+
+/* Rows being made, for all shadows. want[y] is what row y becomes; NULL: it stays. */
+static struct {
+	int cols, rows;
+	Row *row, **want, spare[2];
+	int *gain, *loss;         /* moverows */
+	uint64_t *now, *then;
+} work;
+
+/* ---- bytes ---- */
+
+static char *
+room(Buf *b, size_t n)
 {
 	if (b->n + n > b->cap) {
 		b->cap = MAX(2 * b->cap, b->n + n + 256);
 		b->p = xrealloc(b->p, b->cap);
 	}
-	memcpy(b->p + b->n, p, n);
+	return (char *)b->p + b->n;
+}
+
+void
+buf_add(Buf *b, const void *p, size_t n)
+{
+	memcpy(room(b, n), p, n);
 	b->n += n;
 }
 
@@ -35,43 +129,261 @@ putstr(Buf *b, const char *s)
 	buf_add(b, s, strlen(s));
 }
 
-__attribute__((format(printf, 2, 3))) static void
-putfmt(Buf *b, const char *fmt, ...)
+static char *
+digits(char *s, uint n)
 {
-	char s[128];
-	va_list ap;
-	int n;
+	char d[12];
+	int i = 0;
 
-	va_start(ap, fmt);
-	n = vsnprintf(s, sizeof(s), fmt, ap);
-	va_end(ap);
-	buf_add(b, s, MIN(n, (int)sizeof(s) - 1));
-}
-
-Shadow *
-shadow_new(void)
-{
-	Shadow *s = xmalloc(sizeof(*s));
-
-	memset(s, 0, sizeof(*s));
+	do
+		d[i++] = '0' + n % 10;
+	while (n /= 10);
+	while (i)
+		*s++ = d[--i];
 	return s;
 }
 
-void
-shadow_free(Shadow *s)
+/* CSI, lead, one number or two (b < 0: one), end */
+static void
+putcsi(Buf *out, const char *lead, int a, int b, const char *end)
 {
-	if (s)
-		buf_free(&s->last);
-	free(s);
+	char *s = room(out, 48), *o = s;
+
+	*o++ = '\033', *o++ = '[';
+	while (*lead)
+		*o++ = *lead++;
+	o = digits(o, a);
+	if (b >= 0) {
+		*o++ = ';';
+		o = digits(o, b);
+	}
+	while (*end)
+		*o++ = *end++;
+	out->n += o - s;
 }
 
-void
-shadow_forget(Shadow *s)
+/* ---- cells and rows ---- */
+
+/* A number for a link's address, 0 for none. The core uses the ids of links
+ * again and the keeper forgets old addresses, so an id says nothing about the
+ * frame before. */
+static uint32_t
+linknumber(int id)
 {
-	s->known = 0;
+	const uchar *s = id ? (uchar *)linkurl[id] : NULL;
+	uint32_t h = 2166136261u;
+	int n;
+
+	if (!s || !*s)
+		return 0;
+	for (n = 0; s[n]; n++) {
+		if (n == 4096)
+			return 0;
+		h = (h ^ s[n]) * 16777619u;
+	}
+	return h ? h : 1;
 }
 
-/* the marks that say which row and column of a picture a cell shows */
+static inline int
+same(const Cell *a, const Cell *b)
+{
+	return !((a->u ^ b->u) | (a->look ^ b->look) | (a->fg ^ b->fg) | (a->bg ^ b->bg) |
+		(a->decor ^ b->decor) | (a->link ^ b->link));
+}
+
+/* Nothing to be seen but its background. */
+static inline int
+blank(const Cell *c)
+{
+	return c->u == ' ' && !c->look;
+}
+
+/* ... and no link either: as if it had been erased. */
+static inline int
+empty(const Cell *c)
+{
+	return c->u == ' ' && !c->look && !c->link;
+}
+
+static inline void
+setempty(Cell *c, uint32_t bg)
+{
+	*c = (Cell){ .u = ' ', .fg = defaultfg, .bg = bg, .decor = DECOR_DEFAULT_COLOR };
+}
+
+/*
+ * Cell x of a row of the core as a client can show it: no half of a wide
+ * character alone, no control characters, and what cannot be seen is the same
+ * everywhere (the letters' colour of an empty cell). The cells before it are
+ * there already. Returns whether it can change while the core's row stays the
+ * same (links, pictures).
+ */
+static int
+cellof(Cell *c, const Glyph *l, int x, int cols)
+{
+	Glyph g = l[x];
+	int varies = (g.mode & ATTR_IMAGE) != 0, w = 1;
+
+	if (varies)
+		gr_clientcell(l, x, &g);
+	if (g.mode & ATTR_IMAGE) {
+		g.u &= (1 << 27) - 1;
+		g.mode = ATTR_IMAGE;
+	} else if (x > 0 && (c[-1].look & ATTR_WIDE)) {
+		/* (the second letter of a flag too) */
+		memset(c, 0, sizeof(*c));
+		c->look = ATTR_WDUMMY;
+		return 0;
+	} else {
+		if (g.u > 0x7e)
+			w = widthbits(cellbase(g.u)) & 3;
+		if ((g.mode & ATTR_WIDE) && x + 1 < cols && (l[x+1].mode & ATTR_WDUMMY) &&
+		    (w == 2 || isemojibase(cellbase(g.u)))) {
+			g.mode &= LOOKS | ATTR_WIDE;
+		} else {
+			/* (U+2028 and 2029 end a line in a browser) */
+			if (g.mode & (ATTR_WIDE | ATTR_WDUMMY) || g.u < ' ' || w != 1 || BETWEEN(g.u, 0x2028, 0x2029))
+				g.u = ' ';
+			g.mode &= LOOKS;
+		}
+	}
+	if (!(g.mode & ATTR_UNDERLINE))
+		g.decor = DECOR_DEFAULT_COLOR;
+	else if (!tgetdecorstyle(&g))
+		tsetdecorstyle(&g, UNDERLINE_STRAIGHT);
+	if (g.u == ' ' && !(g.mode & (LINES | ATTR_IMAGE))) {
+		g.mode = 0;
+		g.fg = defaultfg;
+	}
+	*c = (Cell){ .u = g.u, .look = g.mode, .id = g.link, .fg = g.fg, .bg = g.bg, .decor = g.decor };
+	if (g.link)
+		c->link = x > 0 && c[-1].id == g.link ? c[-1].link : linknumber(g.link);
+	if (ISFLAGLETTER(g.u) && x + 1 < cols && ISFLAGLETTER(l[x+1].u) &&
+	    !((l[x].mode ^ l[x+1].mode) & LOOKS) && g.fg == l[x+1].fg && g.bg == l[x+1].bg &&
+	    l[x].decor == l[x+1].decor && g.link == l[x+1].link) {
+		c->u = FLAG + (g.u - 0x1f1e6) * 26 + (l[x+1].u - 0x1f1e6);
+		c->look |= ATTR_WIDE;
+	}
+	return varies || g.link;
+}
+
+static inline uint64_t
+mix(uint64_t h, uint64_t v)
+{
+	h = (h ^ v) * 0x9e3779b97f4a7c15ULL;
+	return h ^ h >> 32;
+}
+
+/* Hash and cost of a row whose cells are there. */
+static void
+sumrow(Row *r, int cols)
+{
+	const Cell *c = r->c;
+	uint64_t h = 1;
+	uint32_t fg = defaultfg, bg = defaultbg;
+	uint look = 0;
+	int x, cost = 0, blanks = 0;
+
+	for (x = 0; x < cols; x++) {
+		h = mix(h, c[x].u | (uint64_t)c[x].look << 32);
+		h = mix(h, c[x].fg | (uint64_t)c[x].bg << 32);
+		h = mix(h, c[x].decor | (uint64_t)c[x].link << 32);
+		if (empty(&c[x]) && c[x].bg == bg) {
+			blanks++;
+			continue;
+		}
+		if (c[x].fg != fg || c[x].bg != bg || (c[x].look & LOOKS) != look) {
+			fg = c[x].fg, bg = c[x].bg, look = c[x].look & LOOKS;
+			cost += 10;
+		}
+		cost += MIN(blanks, 12) + (c[x].u < 0x80 ? 1 : 3);
+		blanks = 0;
+	}
+	r->hash = h ? h : 1;
+	r->cost = cost;
+}
+
+/* w becomes what the core has in l. */
+static void
+makerow(Row *w, const Glyph *l, int cols)
+{
+	const Glyph *g = l;
+	int x, varies = 0;
+
+	for (x = 0; x < cols; x++, g++) {
+		Cell *c = &w->c[x];
+
+		/* most of all cells: a letter, or nothing */
+		if (g->link || g->mode & (ATTR_IMAGE | ATTR_WIDE | ATTR_WDUMMY | LINES) || !BETWEEN(g->u, ' ', 0x7e)) {
+			varies |= cellof(c, l, x, cols);
+		} else {
+			*c = (Cell){ .u = g->u, .look = g->mode & LOOKS, .fg = g->fg, .bg = g->bg,
+				.decor = DECOR_DEFAULT_COLOR };
+			if (g->u == ' ')
+				c->look = 0, c->fg = defaultfg;
+		}
+	}
+	sumrow(w, cols);
+	memcpy(w->raw, l, cols * sizeof(Glyph));
+	w->rawok = !varies;
+	g = &l[cols-1];
+	w->on = !(g->mode & ATTR_WRAP) ? 0 : (g->mode & ATTR_WPAD) && cols > 1 && empty(&w->c[cols-1]) ? 2 : 1;
+}
+
+static void
+blankrow(Row *r, int cols)
+{
+	int x;
+
+	for (x = 0; x < cols; x++)
+		setempty(&r->c[x], defaultbg);
+	sumrow(r, cols);
+	r->rawok = r->on = r->up = r->low = 0;
+}
+
+static void
+newrows(Row *r, int n, int cols)
+{
+	for (; n > 0; n--, r++) {
+		memset(r, 0, sizeof(*r));
+		r->c = xmalloc(cols * sizeof(Cell));
+		r->raw = xmalloc(cols * sizeof(Glyph));
+	}
+}
+
+static void
+freerows(Row *r, int n)
+{
+	for (; n > 0; n--, r++) {
+		free(r->c);
+		free(r->raw);
+	}
+}
+
+static int
+samerow(const Row *a, const Row *b, int cols)
+{
+	int x;
+
+	if (a->hash != b->hash)
+		return 0;
+	for (x = 0; x < cols; x++) {
+		if (!same(&a->c[x], &b->c[x]))
+			return 0;
+	}
+	return 1;
+}
+
+/* Where the last character of a row begins. */
+static int
+lastof(const Cell *c, int cols)
+{
+	return cols - 1 - ((c[cols-1].look & ATTR_WDUMMY) != 0);
+}
+
+/* ---- writing ---- */
+
+/* The mark that says which row or column of a picture a cell shows. */
 static Rune
 diacritic(int num)
 {
@@ -88,303 +400,803 @@ diacritic(int num)
 	return num > 0 && num < (int)LEN(of) ? of[num] : 0;
 }
 
-#define LOOKS (ATTR_BOLD | ATTR_FAINT | ATTR_ITALIC | ATTR_UNDERLINE | \
-		ATTR_BLINK | ATTR_REVERSE | ATTR_INVISIBLE | ATTR_STRUCK)
-
-/* A cell as a client can show it: no half of a wide character alone, nothing
- * in it that is not to be seen. */
-static Glyph
-plaincell(const Glyph *l, int x, int cols)
+static char *
+colour(char *s, uint32_t c, int base)
 {
-	Glyph g = l[x];
-
-	if (g.mode & ATTR_IMAGE) {
-		g.mode = ATTR_IMAGE;
-		g.decor = DECOR_DEFAULT_COLOR;
-		return g;
+	*s++ = ';';
+	if (c < 16 && base < 50)
+		return digits(s, base + (c < 8 ? c : c + 52));
+	s = digits(s, base + 8);
+	if (!IS_TRUECOL(c)) {
+		*s++ = ';', *s++ = '5', *s++ = ';';
+		return digits(s, c);
 	}
-	if ((g.mode & ATTR_WIDE) && x + 1 < cols && (l[x+1].mode & ATTR_WDUMMY)) {
-		g.mode &= LOOKS | ATTR_WIDE;
-	} else if ((g.mode & ATTR_WDUMMY) && x > 0 && (l[x-1].mode & ATTR_WIDE)) {
-		g.mode = ATTR_WDUMMY;
-		g.u = 0;
-	} else {
-		if (g.mode & (ATTR_WIDE | ATTR_WDUMMY) || g.u < ' ' || BETWEEN(g.u, 0x7f, 0x9f))
-			g.u = ' ';
-		g.mode &= LOOKS;
-	}
-	if (!(g.mode & ATTR_UNDERLINE))
-		g.decor = DECOR_DEFAULT_COLOR;
-	return g;
-}
-
-static int
-isblank_(const Glyph *g)
-{
-	return g->u == ' ' && !g->link && g->bg == defaultbg &&
-		!(g->mode & (ATTR_UNDERLINE | ATTR_REVERSE | ATTR_STRUCK));
+	*s++ = ';', *s++ = '2', *s++ = ';';
+	s = digits(s, c >> 16 & 0xff), *s++ = ';';
+	s = digits(s, c >> 8 & 0xff), *s++ = ';';
+	return digits(s, c & 0xff);
 }
 
 static void
-putcolour(Buf *b, uint32_t c, int base)
+setlooks(Pen *p, uint look, uint32_t fg, uint32_t bg, uint32_t decor)
 {
-	if (IS_TRUECOL(c))
-		putfmt(b, ";%d;2;%d;%d;%d", base + 8, c >> 16 & 0xff, c >> 8 & 0xff, c & 0xff);
-	else if (c < 8 && base < 50)
-		putfmt(b, ";%d", base + c);
-	else if (c < 16 && base < 50)
-		putfmt(b, ";%d", base + 60 + c - 8);
-	else if (c < 256)
-		putfmt(b, ";%d;5;%d", base + 8, c);
-}
+	static const char sgr[] = "12345789"; /* by the bit */
+	uint32_t line = decor & 0x1ffffff;
+	int i, style = decor >> 25 & 7;
+	char *s, *o;
 
-static void
-putlooks(Buf *b, const Glyph *g)
-{
-	static const int sgr[] = { 1, 2, 3, 4, 5, 7, 8, 9 }; /* by the bit */
-	int i, style = tgetdecorstyle((Glyph *)g);
-
-	putstr(b, "\033[0");
-	for (i = 0; i < (int)LEN(sgr); i++) {
-		if (!(g->mode >> i & 1))
+	look &= LOOKS;
+	if (look == p->look && fg == p->fg && bg == p->bg && decor == p->decor)
+		return;
+	p->look = look, p->fg = fg, p->bg = bg, p->decor = decor;
+	s = o = room(p->b, 128);
+	*o++ = '\033', *o++ = '[', *o++ = '0';
+	for (i = 0; i < 8; i++) {
+		if (!(look >> i & 1))
 			continue;
-		if (sgr[i] == 4 && style > 1)
-			putfmt(b, ";4:%d", style);
-		else
-			putfmt(b, ";%d", sgr[i]);
+		*o++ = ';', *o++ = sgr[i];
+		if (sgr[i] == '4' && style > 1)
+			*o++ = ':', *o++ = '0' + MIN(style, 5);
 	}
-	putcolour(b, g->fg, 30);
-	putcolour(b, g->bg, 40);
-	if (tgetdecorcolor((Glyph *)g) != DECOR_DEFAULT_COLOR)
-		putcolour(b, tgetdecorcolor((Glyph *)g), 50);
-	putstr(b, "m");
+	if (fg < 256 || IS_TRUECOL(fg))
+		o = colour(o, fg, 30);
+	if (bg < 256 || IS_TRUECOL(bg))
+		o = colour(o, bg, 40);
+	if (look & ATTR_UNDERLINE && (line < 256 || IS_TRUECOL(line)))
+		o = colour(o, line, 50);
+	*o++ = 'm';
+	p->b->n += o - s;
 }
 
-/* a link's address, or its end: nothing but printable ASCII in it */
+/* A link begins (c is its first cell) or ends (NULL). Nothing but printable
+ * ASCII is in its address: the rest is written %XX. */
 static void
-putlink(Buf *b, int id)
+setlink(Pen *p, const Cell *c)
 {
-	const uchar *p = id ? (uchar *)linkurl[id] : NULL;
+	const uchar *a = c && c->link ? (uchar *)linkurl[c->id] : NULL;
+	uint32_t link = c ? c->link : 0;
+	char *s, *o;
 
-	putstr(b, "\033]8;;");
-	for (; p && *p; p++)
-		if (BETWEEN(*p, 0x21, 0x7e))
-			buf_add(b, p, 1);
-		else
-			putfmt(b, "%%%02X", *p);
-	putstr(b, "\033\\");
-}
-
-static void
-putrune(Buf *b, Rune u)
-{
-	char s[UTF_SIZ];
-
-	buf_add(b, s, utf8encode(u, s));
-}
-
-typedef struct {
-	Buf *b;
-	Glyph look;   /* how the next characters look */
-	int link;     /* the link they belong to */
-} Pen;
-
-static void
-putcell(Pen *p, const Glyph *g)
-{
-	if (g->mode & ATTR_WDUMMY)
+	if (link == p->link)
 		return;
-	if (((g->mode ^ p->look.mode) & LOOKS) || g->fg != p->look.fg ||
-	    g->bg != p->look.bg || g->decor != p->look.decor) {
-		p->look = *g;
-		p->look.mode &= LOOKS;
-		putlooks(p->b, g);
+	p->link = link;
+	s = o = room(p->b, 8 + (a ? 3 * strlen((char *)a) : 0));
+	memcpy(o, "\033]8;;", 5);
+	for (o += 5; a && *a; a++) {
+		if (BETWEEN(*a, 0x21, 0x7e)) {
+			*o++ = *a;
+		} else {
+			*o++ = '%';
+			*o++ = "0123456789ABCDEF"[*a >> 4];
+			*o++ = "0123456789ABCDEF"[*a & 15];
+		}
 	}
-	if (g->link != p->link)
-		putlink(p->b, p->link = g->link);
-	if (g->mode & ATTR_IMAGE) {
-		Glyph c = *g;
+	*o++ = '\033', *o++ = '\\';
+	p->b->n += o - s;
+}
 
-		putrune(p->b, IMAGE_PLACEHOLDER_CHAR);
-		if (tgetimgrow(&c))
-			putrune(p->b, diacritic(tgetimgrow(&c)));
-		if (tgetimgrow(&c) && tgetimgcol(&c))
-			putrune(p->b, diacritic(tgetimgcol(&c)));
-		if (tgetimgrow(&c) && tgetimgcol(&c) && tgetimgid4thbyteplus1(&c))
-			putrune(p->b, diacritic(tgetimgid4thbyteplus1(&c)));
-		return;
-	}
-	putrune(p->b, g->u);
-	/* two cells wide because it was asked for as an emoji */
-	if ((g->mode & ATTR_WIDE) && wcwidth(g->u) != 2)
-		putrune(p->b, 0xfe0f);
+/* As a frame begins and ends, and as rows have to be when others are added. */
+static void
+plain(Pen *p)
+{
+	setlink(p, NULL);
+	setlooks(p, 0, defaultfg, defaultbg, DECOR_DEFAULT_COLOR);
+}
+
+/* Erased cells get the background, and nothing else must be on. */
+static void
+eraser(Pen *p, uint32_t bg)
+{
+	setlink(p, NULL);
+	if (p->bg != bg || p->look & LINES)
+		setlooks(p, 0, defaultfg, bg, DECOR_DEFAULT_COLOR);
 }
 
 static void
-penoff(Pen *p)
+moveto(Pen *p, int y, int x)
 {
-	const Glyph none = { .fg = defaultfg, .bg = defaultbg, .decor = DECOR_DEFAULT_COLOR };
+	if (p->y != y || p->x != x)
+		putcsi(p->b, "", y + 1, x + 1, "H");
+	p->y = y;
+	p->x = x;
+}
 
-	if (p->link)
-		putlink(p->b, p->link = 0);
-	if (p->look.mode || p->look.fg != none.fg || p->look.bg != none.bg ||
-	    p->look.decor != none.decor)
-		putstr(p->b, "\033[0m");
-	p->look = none;
+/* The characters of a cell. Returns whether terminals may disagree on how many
+ * cells they take. */
+static int
+puttext(Buf *b, const Cell *c)
+{
+	char *s = room(b, CELLTEXT + 4 * UTF_SIZ);
+	int n, i, doubt = 0;
+	Rune u;
+
+	if (c->u < 0x80 && !(c->look & ATTR_IMAGE)) {
+		*s = c->u;
+		b->n++;
+		return 0;
+	}
+	if (c->look & ATTR_IMAGE) {
+		Glyph g = { .u = c->u };
+
+		n = utf8encode(IMAGE_PLACEHOLDER_CHAR, s);
+		if ((i = tgetimgrow(&g))) {
+			n += utf8encode(diacritic(i), s + n);
+			if ((i = tgetimgcol(&g))) {
+				n += utf8encode(diacritic(i), s + n);
+				if ((i = tgetimgid4thbyteplus1(&g)))
+					n += utf8encode(diacritic(i), s + n);
+			}
+		}
+	} else if (c->u >= FLAG) {
+		n = utf8encode(0x1f1e6 + (c->u - FLAG) / 26, s);
+		n += utf8encode(0x1f1e6 + (c->u - FLAG) % 26, s + n);
+		doubt = 1;
+	} else {
+		n = celltext(c->u, s);
+		if ((c->look & ATTR_WIDE) && (widthbits(cellbase(c->u)) & 3) != 2) {
+			/* wide because it was asked for as an emoji: U+FE0F says so */
+			doubt = 1;
+			for (i = 0; i + 3 <= n && memcmp(s + i, "\357\270\217", 3); i++)
+				;
+			if (i + 3 > n) {
+				for (i = 1; i < n && (s[i] & 0xc0) == 0x80; i++)
+					;
+				memmove(s + i + 3, s + i, n - i);
+				memcpy(s + i, "\357\270\217", 3);
+				n += 3;
+			}
+		}
+	}
+	b->n += n;
+	for (; !doubt && n > 0; s += i, n -= i) {
+		if (!(i = utf8decode(s, &u, n)))
+			break;
+		doubt = widthbits(u) >> 2 & 1;
+	}
+	return doubt;
+}
+
+/* Whether a blank cell can be written with the pen as it is. */
+static inline int
+blankfits(const Pen *p, const Cell *c)
+{
+	return p->bg == c->bg && !(p->look & LINES) && p->link == c->link;
+}
+
+/* A cell is written where the cursor is. Returns whether its width is in
+ * doubt, and with it the place of the cursor. */
+static int
+putcell(Pen *p, const Cell *c)
+{
+	int doubt;
+
+	setlink(p, c);
+	if (!blank(c))
+		setlooks(p, c->look, c->fg, c->bg, c->decor);
+	else if (!blankfits(p, c))
+		setlooks(p, 0, defaultfg, c->bg, DECOR_DEFAULT_COLOR);
+	doubt = puttext(p->b, c);
+	p->x += c->look & ATTR_WIDE ? 2 : 1;
+	if (doubt)
+		p->x = -1;
+	return doubt;
+}
+
+/* The bytes to write a cell with the pen as it is; many if it is not made for it. */
+static int
+textcost(const Pen *p, const Cell *c)
+{
+	if (blank(c))
+		return blankfits(p, c) ? 1 : 99;
+	if (c->look != p->look || c->fg != p->fg || c->bg != p->bg || c->decor != p->decor ||
+	    c->link != p->link || c->u >= 0x10000 || widthbits(c->u) != 1)
+		return 99;
+	return c->u < 0x80 ? 1 : c->u < 0x800 ? 2 : 3;
+}
+
+/* The cursor goes to cell x of row y: by a move, or by writing what is there
+ * already if that is shorter. */
+static void
+reach(Pen *p, const Cell *n, int y, int x)
+{
+	int i, cost = 0, move = 6 + (y > 8) + (y > 98) + (x > 8) + (x > 98);
+
+	if (p->y == y && p->x >= 0 && p->x < x) {
+		for (i = p->x; i < x && cost < move; i++)
+			cost += textcost(p, &n[i]);
+		if (cost < move) {
+			while (p->x < x)
+				putcell(p, &n[p->x]);
+		}
+	}
+	moveto(p, y, x);
 }
 
 /*
- * Whether row y goes on in the next one: 1, its last cell and the next one's
- * first are written with nothing between; 2, the last cell stays empty, as the
- * wide character that begins the next row did not fit there.
+ * Row y of the client, r, becomes w.
+ *
+ * carry: the row above goes on here, and the cursor waits at its end: the
+ * first character is written there and brings it here. 2: or it did not, the
+ * width of the last one was in doubt.
+ * on: it goes on in the next row (goeson). That one is reached so if the way
+ * is new, or the last cell is written here and the mark on it gone.
+ * lowok: the row above does go on here, if the client has a mark that says so.
+ * Returns the carry for the next row.
  */
 static int
-goeson(Line *l, int y, int rows, int cols)
+putrow(Pen *p, Row *r, Row *w, int y, int carry, int on, int new, int lowok)
 {
-	const Glyph *e = &l[y][cols-1], *n;
+	const Cell *n = w->c;
+	Cell *o = r->c;
+	int cols = p->cols, last = lastof(n, cols), end, x = 0, i, k;
+	int doubt = 0, waits = 0; /* the last thing written is the last cell */
+	Row t;
 
-	if (y + 1 >= rows || !(e->mode & ATTR_WRAP))
-		return 0;
-	n = l[y+1];
-	return (e->mode & ATTR_WPAD) && e->u == ' ' && cols > 1 &&
-		!(e->mode & (ATTR_UNDERLINE | ATTR_REVERSE | ATTR_STRUCK)) &&
-		(n[0].mode & ATTR_WIDE) && (n[1].mode & ATTR_WDUMMY) &&
-		wcwidth(n[0].u) == 2 ? 2 : 1;
+	if (carry) {
+		p->x = 0;
+		p->y = y;
+		doubt = putcell(p, &n[0]);
+		if (carry == 2) {
+			p->x = -1;
+			moveto(p, y, 0);
+			doubt = putcell(p, &n[0]);
+		}
+		x = n[0].look & ATTR_WIDE ? 2 : 1;
+		waits = last == 0;
+		r->low = 1;
+	}
+	if ((!r->hash || (r->low && !carry && !lowok)) && x < cols) {
+		/* unknown what is there, or a mark that only this clears */
+		moveto(p, y, x);
+		eraser(p, empty(&n[cols-1]) ? n[cols-1].bg : defaultbg);
+		putstr(p->b, "\033[K");
+		for (i = x; i < cols; i++)
+			setempty(&o[i], p->bg);
+		r->low = carry != 0;
+		r->up = 0;
+	} else if (r->up && !w->on) {
+		/* a mark that goes when the last cell is written */
+		o[last].u = o[cols-1].u = ~0;
+	}
+	/* from end on it is empty, and can be erased in one go */
+	for (end = cols; end > x && empty(&n[end-1]) && n[end-1].bg == n[cols-1].bg; end--)
+		;
+	while (x < end) {
+		if (same(&o[x], &n[x])) {
+			x++;
+			continue;
+		}
+		reach(p, n, y, x);
+		if (blank(&n[x])) {
+			for (i = k = x + 1; i < end && same(&n[i], &n[x]); i++) {
+				if (!same(&o[i], &n[i]))
+					k = i + 1;
+			}
+			if (k - x > 12 && !n[x].link) {
+				eraser(p, n[x].bg);
+				putcsi(p->b, "", k - x, -1, "X");
+				x = k;
+				continue;
+			}
+			/* with the looks of what follows, if one can: one change less */
+			if ((p->bg != n[x].bg || p->look & LINES) && i < end && n[i].bg == n[x].bg &&
+			    !(n[i].look & (LINES | ATTR_IMAGE)))
+				setlooks(p, n[i].look, n[i].fg, n[i].bg, n[i].decor);
+		} else if ((n[x].look & ATTR_WIDE) && !(empty(&o[x+1]) && o[x+1].bg == n[x].bg) &&
+		           (n[x].u >= CLUSTER || widthbits(n[x].u) != 2)) {
+			/* some take it for narrow, and leave the second cell as it was */
+			setlooks(p, n[x].look, n[x].fg, n[x].bg, n[x].decor);
+			putstr(p->b, "\033[2X");
+		}
+		doubt = putcell(p, &n[x]);
+		waits = x == last;
+		x += n[x].look & ATTR_WIDE ? 2 : 1;
+	}
+	if (waits)
+		r->up = 0;
+	for (; x < cols && same(&o[x], &n[x]); x++)
+		;
+	if (x < cols) {
+		/* anywhere between end and x will do */
+		if (p->y != y || !BETWEEN(p->x, end, x))
+			moveto(p, y, x);
+		eraser(p, n[cols-1].bg);
+		putstr(p->b, "\033[K");
+		r->up = waits = 0;
+	}
+	carry = on && (new || !r->up);
+	if (carry && on == 2) {
+		moveto(p, y, cols - 1);
+	} else if (carry) {
+		if (!waits) {
+			moveto(p, y, last);
+			doubt = putcell(p, &n[last]);
+		}
+		carry += doubt;
+	}
+	/* w is what the client has now */
+	w->up = r->up || carry;
+	w->low = r->low;
+	t = *r;
+	*r = *w;
+	*w = t;
+	return carry;
 }
 
-/* How many of a row's cells are to be written, when it does not go on. */
-static int
-rowends(const Glyph *l, int cols)
+/* ---- moving rows ---- */
+
+/* Rows top to bot go up by n (down if n < 0), and empty ones come after them. */
+static void
+shiftrows(Pen *p, Shadow *s, int top, int bot, int n)
 {
-	int x;
+	int i, k, part = top > 0 || bot < s->rows - 1;
+	Row t, *r = s->row;
 
-	for (x = cols; x > 0; x--) {
-		Glyph g = plaincell(l, x - 1, cols);
-
-		if (!isblank_(&g))
-			break;
+	plain(p);
+	if (part)
+		putcsi(p->b, "", top + 1, bot + 1, "r");
+	putcsi(p->b, "", abs(n), -1, n > 0 ? "S" : "T");
+	if (part) {
+		putstr(p->b, "\033[r");
+		p->x = -1; /* (in most terminals it is in the first cell now) */
 	}
-	return x;
+	for (k = abs(n); k > 0; k--) {
+		if (n > 0) {
+			t = r[top];
+			memmove(&r[top], &r[top+1], (bot - top) * sizeof(*r));
+			r[i = bot] = t;
+		} else {
+			t = r[bot];
+			memmove(&r[top+1], &r[top], (bot - top) * sizeof(*r));
+			r[i = top] = t;
+		}
+		blankrow(&r[i], s->cols);
+	}
+}
+
+/*
+ * What is still on the screen, but higher or lower, is moved there. Every
+ * distance is tried: rows that are right after the move save what writing
+ * them takes, rows that are right now and not after it cost that. The best
+ * stretch of rows for a distance is found in one pass over them. Again for
+ * what is left, as when two parts of the screen scrolled.
+ *
+ * notop: the first row does not go up, as it could go to a scrollback.
+ */
+static void
+moverows(Pen *p, Shadow *s, int notop)
+{
+	uint64_t *now = work.now, *then = work.then;
+	int *gain = work.gain, *loss = work.loss, rows = s->rows, cols = s->cols;
+	int turn, y, x, k, n, sum, from, lost, worth, best, top, bot, by;
+	Row *w;
+
+	for (turn = 0; turn < (rows > 200 ? 1 : 6); turn++) {
+		for (y = n = 0; y < rows; y++) {
+			w = work.want[y];
+			then[y] = s->row[y].hash;
+			now[y] = w ? w->hash : then[y];
+			gain[y] = loss[y] = 0;
+			if (now[y] == then[y]) {
+				loss[y] = s->row[y].cost + 8;
+				continue;
+			}
+			/* what it takes to write it over what is there now */
+			for (x = k = 0; then[y] && x < cols; x++)
+				k += !same(&w->c[x], &s->row[y].c[x]);
+			gain[y] = 8 + (then[y] ? MIN(k * 3 / 2, w->cost) : w->cost);
+			n++;
+		}
+		if (n < 2)
+			return;
+		best = 12;
+		by = top = bot = 0;
+		for (k = 1; k < rows; k++) {
+			/* up: row y is what row y + k was. Rows from .. y + k take
+			 * part, the last k of them are empty afterwards: lost */
+			for (y = lost = 0; y < k; y++)
+				lost += loss[y];
+			for (y = sum = from = 0; y + k < rows; y++) {
+				lost += loss[y+k] - loss[y];
+				if (sum <= 0)
+					sum = 0, from = y;
+				sum += now[y] == then[y+k] ? gain[y] : -loss[y];
+				worth = sum - lost - (from > 0 || y + k < rows - 1 ? 10 : 0);
+				if (worth > best && (from || !notop))
+					best = worth, top = from, bot = y + k, by = k;
+			}
+			/* down: row y is what row y - k was. Rows from - k .. y take
+			 * part, the first k of them are empty afterwards */
+			for (y = lost = 0; y < k; y++)
+				lost += loss[y];
+			for (y = from = k, sum = -lost; y < rows; y++) {
+				if (sum <= -lost)
+					sum = -lost, from = y;
+				sum += now[y] == then[y-k] ? gain[y] : -loss[y];
+				lost += loss[y] - loss[y-k];
+				worth = sum - (from > k || y < rows - 1 ? 10 : 0);
+				if (worth > best)
+					best = worth, top = from - k, bot = y, by = -k;
+			}
+		}
+		if (!by)
+			return;
+		/* rows that were to stay as they are: noted before they are gone */
+		for (y = top; y <= bot; y++) {
+			if (!work.want[y])
+				makerow(work.want[y] = &work.row[y], term.line[y], cols);
+		}
+		shiftrows(p, s, top, bot, by);
+	}
+}
+
+/* ---- a frame ---- */
+
+/* The shadow of an empty terminal of the session's size. */
+static void
+newscreen(Shadow *s)
+{
+	int y;
+
+	if (s->rows != term.row || s->cols != term.col) {
+		freerows(s->row, s->rows);
+		s->row = xrealloc(s->row, term.row * sizeof(Row));
+		newrows(s->row, term.row, term.col);
+		s->rows = term.row;
+		s->cols = term.col;
+	}
+	for (y = 0; y < s->rows; y++)
+		blankrow(&s->row[y], s->cols);
+	s->alt = s->cx = s->cy = 0;
+	s->first = 1;
+	s->mode = 0;
+	s->kbd[0] = s->kbd[1] = 0;
+	s->shape = -1;
+	memset(s->palette, 0, sizeof(s->palette));
 }
 
 static void
-makeall(Buf *b)
+workspace(void)
+{
+	int rows = term.row, cols = term.col;
+
+	if (work.rows == rows && work.cols == cols)
+		return;
+	freerows(work.row, work.rows);
+	freerows(work.spare, work.rows ? 2 : 0);
+	work.row = xrealloc(work.row, rows * sizeof(Row));
+	newrows(work.row, rows, cols);
+	newrows(work.spare, 2, cols);
+	work.want = xrealloc(work.want, rows * sizeof(Row *));
+	work.gain = xrealloc(work.gain, rows * sizeof(int));
+	work.loss = xrealloc(work.loss, rows * sizeof(int));
+	work.now = xrealloc(work.now, rows * sizeof(uint64_t));
+	work.then = xrealloc(work.then, rows * sizeof(uint64_t));
+	work.rows = rows;
+	work.cols = cols;
+}
+
+/* OSC code ; #rrggbb ST */
+static void
+putosc(Buf *b, const char *code, uint32_t rgb)
+{
+	char s[40];
+
+	buf_add(b, s, snprintf(s, sizeof(s), "\033]%s;#%06x\033\\", code, rgb & 0xffffff));
+}
+
+/* Colours a program changed. In reverse video (which has no sequence of its
+ * own in a frame) the two defaults change places. */
+static void
+putcolours(Shadow *s, Buf *b)
+{
+	static const struct { int i; const char *set, *unset; } own[] = {
+		{ 258, "10", "\033]110\033\\" }, { 259, "11", "\033]111\033\\" }, { 256, "12", "\033]112\033\\" },
+	};
+	uint32_t want[260];
+	char code[16];
+	int i, k, reset = 0;
+
+	for (i = 0; i < 260; i++)
+		want[i] = front.changed[i] ? 1 << 24 | front.palette[i] : 0;
+	want[257] = 0; /* (the character under the cursor: no terminal can be told) */
+	if (front.mode & MODE_REVERSE) {
+		want[258] = 1 << 24 | front.palette[259];
+		want[259] = 1 << 24 | front.palette[258];
+	}
+	if (!memcmp(want, s->palette, sizeof(want)))
+		return;
+	for (i = 0; i < 256; i++)
+		reset |= s->palette[i] && !want[i];
+	if (reset) {
+		putstr(b, "\033]104\033\\");
+		memset(s->palette, 0, 256 * sizeof(*want));
+	}
+	for (i = 0; i < 256; i++) {
+		if (want[i] != s->palette[i]) {
+			snprintf(code, sizeof(code), "4;%d", i);
+			putosc(b, code, want[i]);
+		}
+	}
+	for (k = 0; k < (int)LEN(own); k++) {
+		i = own[k].i;
+		/* (OSC 104 is for these too in some terminals) */
+		if (want[i] && (reset || want[i] != s->palette[i]))
+			putosc(b, own[k].set, want[i]);
+		else if (!want[i] && s->palette[i])
+			putstr(b, own[k].unset);
+	}
+	memcpy(s->palette, want, sizeof(want));
+}
+
+/* What keys and the mouse send, and the cursor's shape. */
+static void
+putmodes(Shadow *s, Buf *b)
 {
 	static const struct { uint flag; int n; } modes[] = {
-		{ MODE_APPCURSOR, 1 }, { MODE_MOUSEX10, 9 }, { MODE_MOUSEBTN, 1000 },
-		{ MODE_MOUSEMOTION, 1002 }, { MODE_MOUSEMANY, 1003 },
-		{ MODE_MOUSESGR, 1006 }, { MODE_FOCUS, 1004 }, { MODE_BRCKTPASTE, 2004 },
+		{ MODE_APPCURSOR, 1 }, { MODE_FOCUS, 1004 }, { MODE_MOUSESGR, 1006 }, { MODE_BRCKTPASTE, 2004 },
+		/* at most one of these is on */
+		{ MODE_MOUSEX10, 9 }, { MODE_MOUSEBTN, 1000 }, { MODE_MOUSEMOTION, 1002 }, { MODE_MOUSEMANY, 1003 },
 	};
-	static const struct { int n, osc; } three[] = { { 258, 10 }, { 259, 11 }, { 256, 12 } };
-	Pen pen = { .b = b };
-	int x, y, w, i, end, next, kbd, on = 0;
-	Glyph g;
+	uint diff = s->mode ^ front.mode;
+	int i, on, kbd = term.kbd[s->alt];
 
-	pen.look = (Glyph){ .fg = defaultfg, .bg = defaultbg, .decor = DECOR_DEFAULT_COLOR };
-	if (IS_SET(MODE_ALTSCREEN))
-		putstr(b, "\033[?1049h");
-	for (i = 0; i < 256; i++) {
-		if (front.changed[i])
-			putfmt(b, "\033]4;%d;#%06x\033\\", i, front.palette[i] & 0xffffff);
-	}
-	for (i = 0; i < (int)LEN(three); i++) {
-		if (front.changed[three[i].n])
-			putfmt(b, "\033]%d;#%06x\033\\", three[i].osc,
-			       front.palette[three[i].n] & 0xffffff);
-	}
-	for (y = 0; y < term.row; y++) {
-		next = goeson(term.line, y, term.row, term.col);
-		end = next ? term.col - (next == 2) : MAX(rowends(term.line[y], term.col), on);
-		/* on: the cursor waits at the end of the row before, and the
-		 * first character here brings it to this one */
-		if (end && !on)
-			putfmt(b, "\033[%d;1H", y + 1);
-		for (x = 0; x < end; x += w) {
-			g = plaincell(term.line[y], x, term.col);
-			w = g.mode & ATTR_WIDE ? 2 : 1;
-			putcell(&pen, &g);
-			/* a character terminals may take for wider or narrower */
-			if (g.u > 0x7e && x + w < end)
-				putfmt(b, "\033[%d;%dH", y + 1, x + w + 1);
-		}
-		on = next != 0;
-		if (next == 2) {
-			/* the cell left empty has a background too */
-			g = plaincell(term.line[y], term.col - 1, term.col);
-			putlooks(b, &g);
-			pen.look = g;
-			putfmt(b, "\033[%d;%dH\033[K", y + 1, term.col);
+	/* off first: in some terminals any of the mouse's turns all of them off */
+	for (on = 0; on < 2; on++) {
+		for (i = 0; i < (int)LEN(modes); i++) {
+			if ((diff & modes[i].flag) && !(front.mode & modes[i].flag) == !on)
+				putcsi(b, "?", modes[i].n, -1, on ? "h" : "l");
 		}
 	}
-	penoff(&pen);
-	for (i = 0; i < (int)LEN(modes); i++) {
-		if (front.mode & modes[i].flag)
-			putfmt(b, "\033[?%dh", modes[i].n);
+	if (diff & MODE_APPKEYPAD)
+		putstr(b, front.mode & MODE_APPKEYPAD ? "\033=" : "\033>");
+	if (kbd != s->kbd[s->alt])
+		putcsi(b, "=", kbd, 1, "u");
+	if (front.cursorshape != s->shape)
+		putcsi(b, "", front.cursorshape, -1, " q");
+	s->kbd[s->alt] = kbd;
+	s->shape = front.cursorshape;
+}
+
+/* ··· 123456 rows not shown here ··· */
+static const Glyph *
+leftout(uint32_t n)
+{
+	static Glyph *l;
+	static int cols;
+	Glyph g = { .mode = ATTR_FAINT, .fg = defaultfg, .bg = defaultbg, .decor = DECOR_DEFAULT_COLOR };
+	char s[64];
+	int i = 0, x;
+
+	if (cols != term.col)
+		l = xrealloc(l, (cols = term.col) * sizeof(Glyph));
+	snprintf(s, sizeof(s), "... %u row%s not shown here ...", n, n == 1 ? "" : "s");
+	for (x = 0; x < cols; x++) {
+		g.u = !s[i] ? ' ' : s[i] == '.' ? 0xb7 : s[i];
+		i += s[i] != 0;
+		l[x] = g;
 	}
-	if (front.mode & MODE_APPKEYPAD)
-		putstr(b, "\033=");
-	if ((kbd = tkbdflags()))
-		putfmt(b, "\033[=%d;1u", kbd);
-	putfmt(b, "\033[%d q", front.cursorshape);
-	putfmt(b, "\033[%d;%dH", term.c.y + 1, term.c.x + 1);
-	if (front.mode & MODE_HIDE)
-		putstr(b, "\033[?25l");
+	return l;
+}
+
+/* Row i of what the client is to get. */
+static const Glyph *
+wayrow(const Way *q, int i)
+{
+	if (q->left && !i)
+		return leftout(q->left);
+	return i < q->history ? HLINE(i - q->history) : term.line[i - q->history];
+}
+
+/* Whether w goes on in the row that begins with c: only a character that is
+ * wide by itself leaves the last cell empty. */
+static int
+goeson(const Row *w, const Cell *c)
+{
+	return w->on == 2 && (!(c->look & ATTR_WIDE) || c->u >= FLAG || (widthbits(cellbase(c->u)) & 3) != 2) ?
+		1 : w->on;
+}
+
+/* The first rows of the way take the place of those the client shows. Then
+ * its screen is full, and each row more moves it up. */
+static void
+putrows(Pen *p, Shadow *s, const Way *q, int notop)
+{
+	int cols = s->cols, rows = s->rows, y, i, on, new, carry = 0, before, clear;
+	Row *r, *w, *next = NULL, **want = work.want, t;
+	const Glyph *l;
+
+	for (y = 0; y < rows; y++) {
+		r = &s->row[y];
+		w = &work.row[y];
+		l = wayrow(q, y);
+		want[y] = NULL;
+		if (r->hash && r->rawok && !memcmp(r->raw, l, cols * sizeof(Glyph)))
+			continue;
+		makerow(w, l, cols);
+		if (r->on == w->on && samerow(r, w, cols)) {
+			/* it differs in nothing that can be seen */
+			memcpy(r->raw, l, cols * sizeof(Glyph));
+			r->rawok = w->rawok;
+			continue;
+		}
+		want[y] = w;
+	}
+	if (q->history)
+		makerow(next = &work.spare[0], wayrow(q, rows), cols);
+	else
+		moverows(p, s, notop);
+	/* does the row above the screen go on in it? (nobody asks without a scrollback) */
+	before = !notop || (!q->left && q->history < term.histn && HLINE(-q->history - 1)[cols-1].mode & ATTR_WRAP);
+	for (y = 0; y < rows; y++, before = on) {
+		r = &s->row[y];
+		w = want[y] ? want[y] : r;
+		on = 0;
+		if (y + 1 < rows)
+			on = goeson(w, want[y+1] ? want[y+1]->c : r[1].c);
+		else if (next)
+			on = goeson(w, next->c);
+		/* a mark that must go */
+		clear = (r->low && !before && !carry) || (r->up && !w->on);
+		/* the way to the next row has to be made: a mark is not there */
+		new = on && (y + 1 == rows || !r->up || !r[1].low || !r[1].hash);
+		if (w == r) {
+			if (!carry && !new && !clear)
+				continue;
+			makerow(w = &work.row[y], wayrow(q, y), cols);
+		}
+		carry = putrow(p, r, w, y, carry, on, new, before);
+	}
+	for (i = 0; i < q->history; i++) {
+		w = next;
+		next = NULL;
+		if (i + 1 < q->history)
+			makerow(next = &work.spare[w == &work.spare[0]], wayrow(q, rows + i + 1), cols);
+		if (!carry) {
+			plain(p);
+			if (p->y != rows - 1)
+				moveto(p, rows - 1, 0);
+			putstr(p->b, "\n");
+			if (p->x == cols)
+				p->x = -1;
+		}
+		r = &s->row[rows-1];
+		t = s->row[0];
+		memmove(&s->row[0], &s->row[1], (rows - 1) * sizeof(*r));
+		*r = t;
+		blankrow(r, cols);
+		/* (what colour the new row has when a character moved the screen up is not the same everywhere) */
+		if (carry && w->c[0].bg != defaultbg)
+			r->hash = 0;
+		carry = putrow(p, r, w, rows - 1, carry, next ? goeson(w, next->c) : 0, 1, 1);
+	}
+}
+
+Shadow *
+shadow_new(void)
+{
+	Shadow *s = xmalloc(sizeof(*s));
+
+	memset(s, 0, sizeof(*s));
+	return s;
+}
+
+void
+shadow_free(Shadow *s)
+{
+	if (!s)
+		return;
+	freerows(s->row, s->rows);
+	free(s->row);
+	free(s);
+}
+
+void
+shadow_forget(Shadow *s)
+{
+	s->known = 0;
 }
 
 int
 frame_make(Shadow *s, int push, Buf *out, FrameInfo *fi)
 {
-	Buf b = { 0 };
-	int same;
+	Pen p = { .b = out, .fg = defaultfg, .bg = defaultbg, .decor = DECOR_DEFAULT_COLOR, .cols = term.col };
+	int y, alt = IS_SET(MODE_ALTSCREEN) != 0, differs;
+	size_t begin = out->n;
+	uint32_t since;
+	Way q = { 0 };
 
-	(void)push;
 	fi->epoch = term.epoch;
 	fi->top = term.gone;
 	fi->cols = term.col;
 	fi->rows = term.row;
-	fi->alt = IS_SET(MODE_ALTSCREEN) != 0;
-	fi->full = 1;
-	makeall(&b);
-	same = s->known && b.n == s->last.n && !memcmp(b.p, s->last.p, b.n);
-	buf_free(&s->last);
-	s->last = b;
+	fi->alt = alt;
+	/* (a scrollback of the client's own cannot be changed, only begun anew) */
+	fi->full = !s->known || s->cols != term.col || s->rows != term.row ||
+		(push > 0 && s->epoch != term.epoch);
+	differs = fi->full || s->epoch != term.epoch || s->top != term.gone;
+	workspace();
+	if (fi->full)
+		newscreen(s);
+	p.x = s->cx;
+	p.y = s->cy;
+	if ((front.mode & MODE_HIDE) && !(s->mode & MODE_HIDE))
+		putstr(out, "\033[?25l");
+	putcolours(s, out);
+	if (alt != s->alt) {
+		putstr(out, alt ? "\033[?1049h" : "\033[?1049l");
+		for (y = 0; y < s->rows; y++) {
+			blankrow(&s->row[y], s->cols);
+			if (!alt)
+				s->row[y].hash = 0;
+		}
+		p.x = -1;
+		s->alt = alt;
+		if (s->kbd[alt] || term.kbd[alt])
+			s->kbd[alt] = -1;
+	}
+	if (push > 0 && !alt) {
+		since = s->first ? term.gone : term.gone - s->pushed;
+		q.history = MIN(since, (uint32_t)MIN(push, term.histn));
+		q.left = since - q.history;
+		q.history += q.left != 0;
+		s->pushed = term.gone;
+		s->first = 0;
+	}
+	putrows(&p, s, &q, push > 0 && !alt);
+	plain(&p);
+	putmodes(s, out);
+	moveto(&p, term.c.y, term.c.x);
+	if (!(front.mode & MODE_HIDE) && (s->mode & MODE_HIDE))
+		putstr(out, "\033[?25h");
+	s->mode = front.mode;
+	s->cx = p.x;
+	s->cy = p.y;
+	s->epoch = term.epoch;
+	s->top = term.gone;
 	s->known = 1;
-	if (same)
-		return 0;
-	buf_add(out, b.p, b.n);
-	return 1;
+	return differs || out->n != begin;
+}
+
+/* ---- the scrollback for clients that ask ---- */
+
+/* Row number y, in the scrollback or on the main screen. NULL: there is none. */
+static const Glyph *
+numbered(uint32_t y)
+{
+	if (y != term.gone && term.gone - y <= (uint32_t)term.histn)
+		return HLINE(-(int)(term.gone - y));
+	if (y - term.gone < (uint32_t)term.row)
+		return (IS_SET(MODE_ALTSCREEN) ? term.alt : term.line)[y - term.gone];
+	return NULL;
 }
 
 int
 frame_rows(uint32_t epoch, uint32_t first, uint32_t count, Buf *out)
 {
-	Pen pen = { .b = out };
-	uint32_t n, y;
-	Line *scr = IS_SET(MODE_ALTSCREEN) ? term.alt : term.line, l;
-	Glyph g;
-	int x, end, slot;
+	Row *w = &work.spare[0];
+	const Glyph *l;
+	uint32_t n;
+	int x, end;
 
 	if (epoch != term.epoch)
 		return -1;
+	workspace();
 	for (n = 0; n < count; n++) {
-		y = first + n;
-		if (y < term.gone - term.histn || y >= term.gone + term.row)
+		Pen p = { .b = out, .fg = defaultfg, .bg = defaultbg, .decor = DECOR_DEFAULT_COLOR, .cols = term.col };
+
+		if (!(l = numbered(first + n)))
 			continue;
-		if (y < term.gone) {
-			slot = (int)(((int64_t)term.histi + 1 - (term.gone - y) + 2 * (int64_t)HISTSIZE) % HISTSIZE);
-			l = hline(slot);
-		} else {
-			l = scr[y - term.gone];
-		}
-		pen.look = (Glyph){ .fg = defaultfg, .bg = defaultbg, .decor = DECOR_DEFAULT_COLOR };
-		end = l[term.col-1].mode & ATTR_WRAP ?
-			term.col - ((l[term.col-1].mode & ATTR_WPAD) != 0) : rowends(l, term.col);
+		makerow(w, l, term.col);
+		end = term.col - (w->on == 2);
+		while (!w->on && end > 0 && empty(&w->c[end-1]) && w->c[end-1].bg == defaultbg)
+			end--;
 		for (x = 0; x < end; x++) {
-			g = plaincell(l, x, term.col);
-			putcell(&pen, &g);
+			if (!(w->c[x].look & ATTR_WDUMMY))
+				putcell(&p, &w->c[x]);
 		}
-		penoff(&pen);
-		buf_add(out, l[term.col-1].mode & ATTR_WRAP ? "\v" : "\n", 1);
+		plain(&p);
+		putstr(out, w->on ? "\v" : "\n");
 	}
 	return 0;
 }

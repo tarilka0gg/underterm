@@ -51,6 +51,7 @@ cl_row(int y)
 }
 
 int cl_histn(void) { return term.histn; }
+int cl_text(Rune u, char *s) { return celltext(u, s); }
 int cl_alt(void) { return IS_SET(MODE_ALTSCREEN) != 0; }
 int cl_kbd(void) { return tkbdflags(); }
 const char *cl_link(int id) { return id ? linkurl[id] : NULL; }

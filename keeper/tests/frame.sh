@@ -1,16 +1,22 @@
 #!/bin/sh
-# Tests of the frame maker. From anywhere: sh keeper/tests/frame.sh [streams]
+# Tests of the frame maker and of what it needs in term.c.
+# From anywhere: sh keeper/tests/frame.sh [streams] [first seed]
 set -e
 cd "$(dirname "$0")/../.."
 [ -f config.h ] || cp config.def.h config.h
 out=keeper/tests/bin
 mkdir -p "$out"
 cc=${CC:-cc}
-san='-g -fsanitize=address,undefined -fno-sanitize-recover=undefined'
+flags='-O1 -g -w -I. -DVERSION="0" -DCLUSTERS=1 -D_XOPEN_SOURCE=600 -fsanitize=address,undefined -fno-sanitize-recover=undefined'
+# (tnew, called again, leaves the terminal before to nobody)
+ASAN_OPTIONS=detect_leaks=0
+export ASAN_OPTIONS
+
+$cc $flags -o "$out/clusters" keeper/tests/clusters.c -lm -lutil
+"$out/clusters"
 
 # the second terminal: every name in it but cl_* is its own
-$cc -O1 -w -I. '-DVERSION="0"' -D_XOPEN_SOURCE=600 $san -c -o "$out/client.o" keeper/tests/frame-client.c
+$cc $flags -c -o "$out/client.o" keeper/tests/frame-client.c
 objcopy --wildcard --keep-global-symbol='cl_*' "$out/client.o" "$out/client-only.o"
-$cc -O1 -w -I. '-DVERSION="0"' -D_XOPEN_SOURCE=600 $san -o "$out/frame-oracle" \
-	keeper/tests/frame-oracle.c "$out/client-only.o" -lm -lutil
-ASAN_OPTIONS=detect_leaks=0 "$out/frame-oracle" "${1:-1000}"
+$cc $flags -o "$out/frame-oracle" keeper/tests/frame-oracle.c "$out/client-only.o" -lm -lutil
+"$out/frame-oracle" "${1:-1000}" ${2:+"$2"}

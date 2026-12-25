@@ -101,3 +101,4 @@ int xlayer(uint32_t a, uint32_t b, int c, int d, int e, int f, int g) { return 0
 int gr_image_count(void) { return 0; }
 int gr_parse_command(char *a, size_t b) { return 0; }
 Glyph *gr_get_glyph_underneath_image(uint32_t a, uint32_t b, int c, int d) { return NULL; }
+void gr_clientcell(const Glyph *l, int x, Glyph *g) { (void)l, (void)x, (void)g; }
