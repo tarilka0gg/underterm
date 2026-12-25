@@ -489,6 +489,143 @@ utf8validate(Rune *u, size_t i)
 	return i;
 }
 
+#if CLUSTERS
+/* The strings of cells that hold several characters. */
+static struct {
+	char *text;             /* one after the other */
+	uint32_t *at;           /* where each begins, and where the last ends */
+	uint32_t *slot;         /* by hash: a string's number + 1; 0 none */
+	uint32_t len, cap;      /* of text */
+	uint32_t n, nslot;      /* strings; slots, a power of two */
+} clusters;
+
+static uint32_t
+clusterhash(const char *s, int n)
+{
+	uint32_t h = 2166136261u;
+
+	while (n-- > 0)
+		h = (h ^ (uchar)*s++) * 16777619u;
+	return h ^ h >> 15;
+}
+
+/* Room for one string of n bytes more, within CLUSTERBYTES; 0: no. */
+static int
+clusterroom(int n)
+{
+	uint32_t i, k, slots = clusters.nslot;
+
+	if (!slots || 2 * (clusters.n + 1) > slots)
+		slots = MAX(256, 2 * slots);
+	if (clusters.len + n + (slots / 2 + 1 + slots) * sizeof(uint32_t) > CLUSTERBYTES)
+		return 0;
+	if (clusters.len + n > clusters.cap) {
+		clusters.cap = MAX(2 * clusters.cap, 1024);
+		clusters.text = xrealloc(clusters.text, clusters.cap);
+	}
+	if (slots != clusters.nslot) {
+		clusters.at = xrealloc(clusters.at, (slots / 2 + 1) * sizeof(uint32_t));
+		clusters.at[clusters.n] = clusters.len;
+		free(clusters.slot);
+		clusters.slot = xmalloc(slots * sizeof(uint32_t));
+		memset(clusters.slot, 0, slots * sizeof(uint32_t));
+		clusters.nslot = slots;
+		for (k = 0; k < clusters.n; k++) {
+			i = clusterhash(clusters.text + clusters.at[k], clusters.at[k+1] - clusters.at[k]);
+			while (clusters.slot[i &= slots - 1])
+				i++;
+			clusters.slot[i] = k + 1;
+		}
+	}
+	return 1;
+}
+
+/* What a cell that holds u holds with a mark after it: u still, if there is
+ * no room for that. */
+static Rune
+clusterwith(Rune u, Rune mark)
+{
+	char s[CELLTEXT + UTF_SIZ];
+	int n = celltext(u, s), i, runes, tries;
+	uint32_t h, k;
+
+	for (i = runes = 0; i < n; i++)
+		runes += (s[i] & 0xc0) != 0x80;
+	if (runes >= CLUSTERRUNES)
+		return u;
+	n += utf8encode(mark, s + n);
+	h = clusterhash(s, n);
+	/* (strings made to meet in one place do not make this slow) */
+	for (tries = 0; clusters.nslot && tries < 64; tries++) {
+		if (!(k = clusters.slot[(h + tries) & (clusters.nslot - 1)]))
+			break;
+		if (clusters.at[k] - clusters.at[k-1] == n && !memcmp(clusters.text + clusters.at[k-1], s, n))
+			return CLUSTER + k - 1;
+	}
+	if (tries == 64 || !clusterroom(n))
+		return u;
+	memcpy(clusters.text + clusters.len, s, n);
+	clusters.len += n;
+	clusters.at[++clusters.n] = clusters.len;
+	while (clusters.slot[h &= clusters.nslot - 1])
+		h++;
+	clusters.slot[h] = clusters.n;
+	return CLUSTER + clusters.n - 1;
+}
+
+/* A mark joins the character the cursor is behind. */
+static void
+tjoin(Rune u)
+{
+	int x = term.c.x, y = term.c.y;
+	Glyph *g;
+	Rune with;
+
+	if (!(widthbits(u) & 8) || (!(term.c.state & CURSOR_WRAPNEXT) && --x < 0))
+		return;
+	if (term.line[y][x].mode & ATTR_WDUMMY && x > 0)
+		x--;
+	g = &term.line[y][x];
+	/* U+FE0F stays only where it made an emoji of two cells: so one can
+	 * tell from the text alone how wide it is */
+	if (g->mode & (ATTR_WDUMMY | ATTR_IMAGE) || g->u < ' ' ||
+	    (u == 0xfe0f && !(g->mode & ATTR_WIDE)))
+		return;
+	if ((with = clusterwith(g->u, u)) != g->u) {
+		g->u = with;
+		term.dirty[y] |= 1;
+		USED(y, x + 1);
+	}
+}
+#endif
+
+/* The text of a cell that holds u, at most CELLTEXT bytes, as UTF-8 without a
+ * 0 at the end. Returns its length. */
+int
+celltext(Rune u, char *s)
+{
+#if CLUSTERS
+	if (u >= CLUSTER && u - CLUSTER < clusters.n) {
+		const uint32_t *at = &clusters.at[u - CLUSTER];
+
+		memcpy(s, clusters.text + at[0], at[1] - at[0]);
+		return at[1] - at[0];
+	}
+#endif
+	return utf8encode(u, s);
+}
+
+/* The first character of a cell that holds u: the one with a width. */
+Rune
+cellbase(Rune u)
+{
+#if CLUSTERS
+	if (u >= CLUSTER && u - CLUSTER < clusters.n)
+		utf8decode(clusters.text + clusters.at[u - CLUSTER], &u, UTF_SIZ);
+#endif
+	return u;
+}
+
 char
 base64dec_getc(const char **src)
 {
@@ -733,17 +870,27 @@ char *
 getsel(void)
 {
 	char *str, *ptr;
-	int y, bufsize, lastx, linelen, wrapped;
+	size_t bufsize, n;
+	int y, lastx, linelen, wrapped;
 	const Glyph *gp, *last;
 
 	if (sel.ob.x == -1)
 		return NULL;
 
-	bufsize = (term.col+1) * (sel.ne.y-sel.nb.y+1) * UTF_SIZ;
+	bufsize = (size_t)(term.col+1) * (sel.ne.y-sel.nb.y+1) * UTF_SIZ;
 	ptr = str = xmalloc(bufsize);
 
 	/* append every set & selected glyph to the selection */
 	for (y = sel.nb.y; y <= sel.ne.y; y++) {
+#if CLUSTERS
+		/* a cell can have more bytes: room for this row, at worst */
+		if (bufsize - (ptr - str) <= (size_t)(term.col+1) * CELLTEXT) {
+			bufsize += bufsize / 2 + (size_t)(term.col+1) * CELLTEXT;
+			n = ptr - str;
+			str = xrealloc(str, bufsize);
+			ptr = str + n;
+		}
+#endif
 		if ((linelen = tlinelen(y)) == 0) {
 			*ptr++ = '\n';
 			continue;
@@ -774,7 +921,7 @@ getsel(void)
 				continue;
 			}
 
-			ptr += utf8encode(gp->u, ptr);
+			ptr += celltext(gp->u, ptr);
 		}
 
 		/*
@@ -2515,7 +2662,7 @@ findat(int x, int y, int *ex, int *ey)
 		}
 		if (i && l[x].mode & (ATTR_WDUMMY | ATTR_WPAD))
 			continue;
-		if (l[x].mode & (ATTR_WDUMMY | ATTR_IMAGE) || !findeq(l[x].u, find.r[i]))
+		if (l[x].mode & (ATTR_WDUMMY | ATTR_IMAGE) || !findeq(cellbase(l[x].u), find.r[i]))
 			return 0;
 		*ex = x + (l[x].mode & ATTR_WIDE && x + 1 < term.col);
 		*ey = y;
@@ -2550,7 +2697,7 @@ again:
 		Line l = HLINE(y);
 
 		for (; BETWEEN(x, 0, term.col - 1); x += step) {
-			if (!findeq(l[x].u, find.r[0]) || !findat(x, y, &ex, &ey))
+			if (!findeq(cellbase(l[x].u), find.r[0]) || !findat(x, y, &ex, &ey))
 				continue;
 			selclear();
 			/* not in the view: to the middle of it */
@@ -2608,7 +2755,9 @@ tfindtext(const char *s, size_t n)
 	for (; s && n > 0 && (uchar)*s >= ' ' && find.n < LEN(find.r); s += l, n -= l) {
 		if (!(l = utf8decode(s, &r, n)))
 			break;
-		find.r[find.n++] = r;
+		/* (a letter is found with any marks, and these are not looked for) */
+		if (!CLUSTERS || !(widthbits(r) & 8))
+			find.r[find.n++] = r;
 	}
 	/* all of it in lower case is compared so (findeq) */
 	for (find.cased = i = 0; i < find.n; i++)
@@ -4203,14 +4352,14 @@ tdumpsel(void)
 void
 tdumpline(int n)
 {
-	char buf[UTF_SIZ];
+	char buf[CELLTEXT];
 	const Glyph *bp, *end;
 
 	bp = &term.line[n][0];
 	end = &bp[MIN(tlinelen(n), term.col) - 1];
 	if (bp != end || bp->u != ' ') {
 		for ( ; bp <= end; ++bp)
-			tprinter(buf, utf8encode(bp->u, buf));
+			tprinter(buf, celltext(bp->u, buf));
 	}
 	tprinter("\n", 1);
 }
@@ -4615,9 +4764,8 @@ check_control_code:
 	if (width == 0) {
 		uint16_t num = diacritic_to_num(u);
 
-		// It's probably a combining char. Combining characters are not
-		// supported, so we just ignore them, unless it denotes the row and
-		// column of an image character.
+		// It's probably a combining char. It joins the cell before
+		// (tjoin), or denotes the row and column of an image character.
 		if (term.c.y <= 0 && term.c.x <= 0)
 			return;
 		else if (term.c.x == 0)
@@ -4656,6 +4804,9 @@ check_control_code:
 					term.c.state |= CURSOR_WRAPNEXT;
 			}
 		}
+#if CLUSTERS
+		tjoin(u);
+#endif
 		term.lastc = u;
 		return;
 	}
@@ -5883,7 +6034,7 @@ tlinkat(int col, int row, int *x1, int *y1, int *x2, int *y2)
 	for (i = 0; i < n; i++) {
 		g[i] = TLINE(r0 + i / term.col)[i % term.col];
 		/* the second half of a wide letter goes with it */
-		r[i] = g[i].mode & ATTR_WDUMMY ? 'x' : g[i].mode & ATTR_IMAGE ? ' ' : g[i].u;
+		r[i] = g[i].mode & ATTR_WDUMMY ? 'x' : g[i].mode & ATTR_IMAGE ? ' ' : cellbase(g[i].u);
 	}
 	if ((id = g[k].link) && linkurl[id]) {
 		for (a = k; a > 0 && g[a-1].link == id; a--)
@@ -5921,12 +6072,12 @@ tlinkat(int col, int row, int *x1, int *y1, int *x2, int *y2)
 		if (k >= e || e - p < 8)
 			goto none;
 		a = p, b = e;
-		url = o = xmalloc(8 + 4 * (b - a) + 1);
+		url = o = xmalloc(8 + CELLTEXT * (b - a) + 1);
 		if (hasprefix(r + a, b - a, "www."))
 			o += sprintf(o, "https://");
 		for (i = a; i < b; i++)
 			if (!(g[i].mode & ATTR_WDUMMY))
-				o += utf8encode(r[i], o);
+				o += celltext(g[i].u, o);
 		*o = '\0';
 	} else {
 		goto none;

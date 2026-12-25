@@ -75,6 +75,23 @@ typedef unsigned short ushort;
 
 typedef uint_least32_t Rune;
 
+/*
+ * Several characters in one cell: with CLUSTERS 1 a mark (an accent, a joiner,
+ * a variation selector) stays with the character before it, and the cell's u
+ * is CLUSTER + a number instead of a character. The same characters always
+ * have the same number, and a number means the same for as long as the program
+ * runs. celltext gives the characters. With 0 marks are left out: the windows
+ * draw one character a cell.
+ */
+#ifndef CLUSTERS
+#define CLUSTERS 0
+#endif
+#define CLUSTER       0x110000
+#define CLUSTERRUNES  32           /* characters in one cell */
+#define CLUSTERBYTES  (1 << 20)    /* all of the table */
+/* the most bytes the text of a cell has */
+#define CELLTEXT      (CLUSTERS ? 4 * CLUSTERRUNES : 4)
+
 #define Glyph Glyph_
 typedef struct {
 	Rune u;           /* character code */
@@ -142,6 +159,8 @@ int selected(int, int);
 char *getsel(void);
 
 Glyph getglyphat(int, int);
+int celltext(Rune, char *);
+Rune cellbase(Rune);
 char *tlinkat(int, int, int *, int *, int *, int *);
 void tdirtrows(int, int);
 int tkbdflags(void);
