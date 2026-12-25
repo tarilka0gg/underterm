@@ -31,6 +31,7 @@
 #include "term.h"
 #include "win.h"
 #include "graphics.h"
+#include "keeper/gen/width.h"
 
 #if   defined(__linux)
  #include <pty.h>
@@ -4509,8 +4510,10 @@ tputc(Rune u)
 		width = len = 1;
 	} else {
 		len = utf8encode(u, c);
-		if (!control && (width = wcwidth(u)) == -1)
-			width = 1;
+		/* the table is our own: the C library's differs from one
+		 * system to the next (what it is made of: keeper/mkwidth.py) */
+		if (!control)
+			width = widthbits(u) & 3;
 	}
 
 	if (IS_SET(MODE_PRINT))
@@ -4609,16 +4612,9 @@ check_control_code:
 	if (tselected(term.c.x, term.c.y))
 		selclear();
 
-	// wcwidth is broken on some systems, set the width to 0 if it's a known
-	// diacritic used for images.
-	uint16_t num = diacritic_to_num(u);
-	if (num != 0)
-		width = 0;
-	// Set the width to 1 if it's an image placeholder character.
-	if (u == IMAGE_PLACEHOLDER_CHAR || u == IMAGE_PLACEHOLDER_CHAR_OLD)
-		width = 1;
-
 	if (width == 0) {
+		uint16_t num = diacritic_to_num(u);
+
 		// It's probably a combining char. Combining characters are not
 		// supported, so we just ignore them, unless it denotes the row and
 		// column of an image character.
@@ -4822,24 +4818,14 @@ tputcsi(const char *s, int len)
 /*
  * What tputc would make of a character past ASCII: 1 or 2 for one that is
  * just written into that many cells, 3 for anything else (combining, an
- * image's placeholder or its diacritics). Worked out once per character.
+ * image's placeholder or its diacritics, a control character).
  */
-static int
+static inline int
 runewidth(Rune u)
 {
-	static uchar seen[0x10000];
-	int w;
+	int w = widthbits(u) & 3;
 
-	if (u >= LEN(seen))
-		return 3;
-	if (!seen[u]) {
-		w = wcwidth(u);
-		if (w == -1)
-			w = 1;
-		seen[u] = ISCONTROL(u) || !BETWEEN(w, 1, 2) || diacritic_to_num(u) ||
-			u == IMAGE_PLACEHOLDER_CHAR || u == IMAGE_PLACEHOLDER_CHAR_OLD ? 3 : w;
-	}
-	return seen[u];
+	return w && u != IMAGE_PLACEHOLDER_CHAR && u != IMAGE_PLACEHOLDER_CHAR_OLD ? w : 3;
 }
 
 /* How many of the bytes, up to n, are printable ASCII. */
