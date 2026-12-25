@@ -1,13 +1,15 @@
 /* a buffer the compositor shows the window from */
 typedef struct {
-	struct wl_buffer *buf;
-	uint32_t *data;
+	struct wl_buffer *buf; /* its first bufh pixel rows */
+	int bufh;
+	uint32_t *data; /* NULL: there is no such buffer */
+	int have;      /* pixel rows it has been given memory for */
 	size_t size;
 	int fd;        /* that memory */
 	/* the same memory for the compositor's GPU to read (see wdirect) */
 	struct zwp_linux_buffer_params_v1 *dmareq;
 	struct wl_buffer *dma;
-	int dmafd;
+	int dmafd, dmah; /* ... and its pixel rows */
 	int busy;      /* the compositor has it */
 	pixman_image_t *img; /* the same memory, to draw in */
 	uchar *stale;  /* its pixel rows that are not the latest picture */
@@ -128,12 +130,24 @@ typedef struct {
 	WBuf *front;            /* the buffer the compositor has: the latest picture */
 	WBuf *back;             /* the buffer drawn in */
 	int resting;            /* the picture was let go (wlrest, wlgive) */
-	/* the layer that shows it meanwhile, when the compositor has no copy */
-	struct wl_surface *givesurface;
-	struct wl_subsurface *givesub;
-	struct wp_viewport *giveport;
-	struct wl_buffer *gave; /* the picture; NULL: the layer is not there */
-	struct wl_buffer *dot;  /* what the window itself has under it */
+	/*
+	 * Of the window's pixel rows only the first band have a picture: those
+	 * under them are of the colour blank and nothing else, as most of a
+	 * window is until it fills up. The picture is then in a layer (top) and
+	 * the window under it a single pixel of that colour (dot).
+	 */
+	int band;
+	uint32_t blank;
+	int sent;               /* the band the compositor has: 0 none of use */
+	struct wl_surface *topsurface;
+	struct wl_subsurface *topsub;
+	struct wp_viewport *topport;
+	int topon;              /* the layer shows something */
+	struct wl_buffer *dot;
+	uint32_t dotcolor;
+	int doton;              /* the window itself shows the dot */
+	struct wl_buffer *gave; /* the picture in the layer that is the
+	                         * compositor's alone (wlgive) */
 	int giving;             /* wlgive waits for the compositor's answer */
 	uchar *dmg;             /* pixel rows changed since the last frame */
 	uchar *same;            /* rows drawn, but as they were (wlwake) */

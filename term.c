@@ -1802,6 +1802,17 @@ tfulldirt(void)
 	tsetdirt(0, term.row-1);
 }
 
+/* Whether every row is drawn next, whatever it holds. */
+int
+talldirty(void)
+{
+	int i;
+
+	for (i = 0; i < term.row && term.dirty[i] & 2; i++)
+		;
+	return i == term.row;
+}
+
 /* the cursor saved for the main screen [0] and the alternate one [1] */
 static TCursor savedcur[2];
 

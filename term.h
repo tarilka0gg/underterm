@@ -100,6 +100,7 @@ void complain(const char *, ...);
 void redraw(void);
 void tfulldirt(void);
 int tchangedrows(uchar *);
+int talldirty(void);
 void draw(void);
 
 void printscreen(const Arg *);

@@ -427,6 +427,92 @@ wcopyrow(WBuf *b, int yd, const WBuf *f, int ys, int x0, int x1)
 		memcpy(d, s, (size_t)n * 4);
 }
 
+/* The buffer's first h pixel rows are about to be drawn in: memory for them
+ * at once, not page by page. */
+static void
+wmemory(WBuf *b, int h)
+{
+#ifdef MADV_POPULATE_WRITE
+	size_t page = sysconf(_SC_PAGESIZE);
+	size_t from = (size_t)b->have * win.w * 4 & ~(page - 1);
+	size_t to = MIN(((size_t)h * win.w * 4 + page - 1) & ~(page - 1), b->size);
+
+	if (h > b->have && to > from)
+		madvise((char *)b->data + from, to - from, MADV_POPULATE_WRITE);
+#endif
+	b->have = MAX(b->have, h);
+}
+
+/* What pixels make a whole number of the compositor's units: that many. */
+static int
+wunit(void)
+{
+	int a = xw.scale, b = 120, t;
+
+	while (b)
+		t = a % b, a = b, b = t;
+	return xw.scale / a;
+}
+
+/* Something goes in the pixel rows before y1: the band gets that high, first
+ * a sixteenth of the window, then so many eighths, and all of it for the last
+ * two. */
+static void
+wneed(int y1)
+{
+	WBuf *b = xw.back, *o;
+	int h, y, t = wunit(), step = (win.h / 8 / t + 1) * t;
+
+	if (y1 <= xw.band || !b || !b->data)
+		return;
+	h = (win.h / 16 / t + 1) * t;
+	if (h < y1)
+		h = (y1 + step - 1) / step * step;
+	if (h > win.h - step || !xw.subcompositor || !xw.viewport)
+		h = win.h;
+	wmemory(b, h);
+	pixman_fill(b->data, win.w, 32, 0, xw.band, win.w, h - xw.band, xw.blank);
+	for (y = xw.band; y < h; y++) {
+		b->plainx[y] = 0;
+		b->plainc[y] = xw.blank;
+	}
+	for (o = xw.bufs; o < xw.bufs + LEN(xw.bufs); o++) {
+		for (y = xw.band; o->data && o != b && y < h; y++) {
+			o->nstale += !o->stale[y];
+			o->stale[y] = 1;
+		}
+	}
+	y = xw.band;
+	xw.band = h;
+	wdamage(y, h);
+}
+
+/* Nothing of the picture is kept: all of the window is blank, and drawn
+ * after this. */
+static void
+wblank(uint32_t color)
+{
+	WBuf *b;
+
+	for (b = xw.bufs; b < xw.bufs + LEN(xw.bufs); b++) {
+		if (!b->data)
+			continue;
+		memset(b->stale, 0, win.h);
+		b->nstale = 0;
+	}
+	xw.band = 0;
+	xw.blank = color;
+	wneed(1);
+	wdamage(0, win.h);
+}
+
+static uint32_t
+wbackground(void)
+{
+	return dc.col[IS_SET(MODE_REVERSE) ? defaultfg : defaultbg].pixel
+			| 0xff000000;
+}
+
 /* Pixel rows y0 to y1 of back show the latest picture. */
 static void
 wupdate(int y0, int y1)
@@ -452,6 +538,7 @@ wsync(int y0, int y1)
 {
 	int y;
 
+	wneed(MIN(y1, win.h));
 	if (pendany && !pendkeep)
 		wmaterial(y0, y1);
 	y0 = MAX(y0, 0);
@@ -516,23 +603,31 @@ xdrawline_back(Line line, int x1, int y1, int x2)
 	int y = win.vborderpx + y1 * win.ch, end = y + win.ch, x, px, plain;
 	int px1 = x1 == 0 ? 0 : MIN(win.hborderpx + x1 * win.cw, win.w);
 	int px2 = x2 == xw.cols ? win.w : MIN(win.hborderpx + x2 * win.cw, win.w);
-	uint32_t bg = dc.col[IS_SET(MODE_REVERSE) ? defaultfg : defaultbg].pixel
-			| 0xff000000;
+	uint32_t bg = wbackground();
 
 	end = end >= win.vborderpx + win.th ? win.h : end;
 	y = y1 == 0 ? 0 : MIN(y, end);
-	wfresh(px1, y, px2, end);
 
 	plain = !selectedrow(y1) && !hasunder(tunderline(y1), 0, xw.cols);
+	/* the last cell that is not blank, and the one a glyph may reach in */
+	for (x = x2; plain && x > x1 && line[x-1].u == ' ' && !line[x-1].mode &&
+	     line[x-1].bg == defaultbg; x--)
+		;
 	plainkeep = plain;
-	xdrawline_back_(line, x1, y1, x2);
+	if (plain && x == x1 && end > xw.band) {
+		/* a blank row under the band is there already */
+		end = MAX(y, xw.band);
+		wfresh(px1, y, px2, end);
+		XftDrawRect(xw.draw, &dc.col[IS_SET(MODE_REVERSE) ?
+				defaultfg : defaultbg], px1, y, px2 - px1, end - y);
+	} else {
+		wneed(end);
+		wfresh(px1, y, px2, end);
+		xdrawline_back_(line, x1, y1, x2);
+	}
 	plainkeep = 0;
 	if (!plain)
 		return;
-	/* the last cell that is not blank, and the one a glyph may reach in */
-	for (x = x2; x > x1 && line[x-1].u == ' ' && !line[x-1].mode &&
-	     line[x-1].bg == defaultbg; x--)
-		;
 	px = MIN(win.hborderpx + (x + 1) * win.cw, win.w);
 	for (; y < end; y++) {
 		if (x2 == xw.cols) {
@@ -712,12 +807,24 @@ wudmabuf(int memfd, size_t size)
 /* Ask for a buffer of the same memory that the compositor reads in place:
  * dmacreated has it. */
 static int
-wdmaask(WBuf *b)
+wdmaask(WBuf *b, int h)
 {
 	struct zwp_linux_buffer_params_v1 *p;
 
+	if (b->dmafd >= 0 && b->dmah != h) {
+		/* asked for when the picture was of another height */
+		if (b->dmareq)
+			zwp_linux_buffer_params_v1_destroy(b->dmareq);
+		if (b->dma)
+			wl_buffer_destroy(b->dma);
+		close(b->dmafd);
+		b->dmareq = NULL;
+		b->dma = NULL;
+		b->dmafd = -1;
+	}
 	if (b->dmareq || b->dmafd >= 0)
 		return 0;
+	b->dmah = h;
 	if ((b->dmafd = wudmabuf(b->fd, b->size)) < 0) {
 		xw.direct = 0;
 		return 0;
@@ -726,7 +833,7 @@ wdmaask(WBuf *b)
 	zwp_linux_buffer_params_v1_add_listener(p, &dmalistener, b);
 	zwp_linux_buffer_params_v1_add(p, b->dmafd, 0, 0, win.w * 4, 0, 0);
 	/* DRM_FORMAT_XRGB8888 */
-	zwp_linux_buffer_params_v1_create(p, win.w, win.h, 0x34325258, 0);
+	zwp_linux_buffer_params_v1_create(p, win.w, h, 0x34325258, 0);
 	return 1;
 }
 
@@ -745,9 +852,9 @@ wdirect(WBuf *b, int rows)
 	xw.streamt = t;
 	if (xw.stream < 8 || xw.covers || !wdirectok())
 		return 0;
-	if (b->dma)
+	if (b->dma && b->dmah == win.h)
 		return 1;
-	wdmaask(b);
+	wdmaask(b, win.h);
 	return 0;
 }
 
@@ -863,12 +970,9 @@ lbufget(const GrApart *a, int rows, double now)
 static void
 wunits(int *from, int *to, int *at, int *len)
 {
-	int a = xw.scale, b = 120, t;
+	int t = wunit(), a = xw.scale / t;
 
-	while (b)
-		t = a % b, a = b, b = t;
-	/* xw.scale / a pixels are 120 / a units */
-	t = xw.scale / a;
+	/* t pixels are 120 / a units */
 	*from = *from / t * t;
 	*to = (*to + t - 1) / t * t;
 	*at = *from / t * (120 / a);
@@ -972,6 +1076,69 @@ wlaycommit(void)
 		lbufexpire(1e300);
 }
 
+/* What the compositor is to be given of it: its first h pixel rows. */
+static void
+wbufrows(WBuf *b, int h)
+{
+	struct wl_shm_pool *pool;
+
+	if (b->buf && b->bufh == h)
+		return;
+	if (b->buf)
+		wl_buffer_destroy(b->buf);
+	pool = wl_shm_create_pool(xw.shm, b->fd, b->size);
+	b->buf = wl_shm_pool_create_buffer(pool, 0, win.w, h, win.w * 4,
+			WL_SHM_FORMAT_XRGB8888);
+	b->bufh = h;
+	wl_shm_pool_destroy(pool);
+	wl_buffer_add_listener(b->buf, &wbuflistener, NULL);
+}
+
+/* The window itself is a dot of the blank colour, from its next frame on. */
+static int
+wdot(void)
+{
+	struct wl_shm_pool *pool;
+	int fd;
+
+	if (xw.doton && xw.dotcolor == xw.blank)
+		return 1;
+	if (!xw.dot || xw.dotcolor != xw.blank) {
+		if ((fd = memfd_create("underterm-dot", MFD_CLOEXEC)) < 0)
+			return 0;
+		if (write(fd, &xw.blank, 4) != 4) {
+			close(fd);
+			return 0;
+		}
+		if (xw.dot)
+			wl_buffer_destroy(xw.dot);
+		pool = wl_shm_create_pool(xw.shm, fd, 4);
+		xw.dot = wl_shm_pool_create_buffer(pool, 0, 1, 1, 4,
+				WL_SHM_FORMAT_XRGB8888);
+		wl_shm_pool_destroy(pool);
+		close(fd);
+		xw.dotcolor = xw.blank;
+	}
+	wl_surface_attach(xw.surface, xw.dot, 0, 0);
+	wl_surface_damage_buffer(xw.surface, 0, 0, 1, 1);
+	xw.doton = 1;
+	return 1;
+}
+
+/* The layer shows the first h pixel rows of the window from this buffer. */
+static void
+wtop(struct wl_buffer *buf, int h)
+{
+	int from = 0, to = h, at, len;
+
+	if (!xw.topsurface)
+		wlayer(&xw.topsurface, &xw.topsub, &xw.topport);
+	wunits(&from, &to, &at, &len);
+	wp_viewport_set_destination(xw.topport, xw.lw, h >= win.h ? xw.lh : len);
+	wl_surface_attach(xw.topsurface, buf, 0, 0);
+	xw.topon = 1;
+}
+
 /* The GPU is still reading it, though the compositor gave it back. */
 static int
 wreading(WBuf *b)
@@ -984,7 +1151,6 @@ wreading(WBuf *b)
 static int
 wbufnew(WBuf *b)
 {
-	struct wl_shm_pool *pool;
 	int fd, y;
 
 	/* (whole pages, and never made shorter: asked of a dma-buf) */
@@ -999,22 +1165,14 @@ wbufnew(WBuf *b)
 		b->data = NULL;
 		return 0;
 	}
-#ifdef MADV_POPULATE_WRITE
-	/* all of it is about to be drawn in: at once, not page by page */
-	madvise(b->data, b->size, MADV_POPULATE_WRITE);
-#endif
-	pool = wl_shm_create_pool(xw.shm, fd, b->size);
-	b->buf = wl_shm_pool_create_buffer(pool, 0, win.w, win.h, win.w * 4,
-			WL_SHM_FORMAT_XRGB8888);
-	wl_shm_pool_destroy(pool);
 	fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK);
 	b->fd = fd;
-	wl_buffer_add_listener(b->buf, &wbuflistener, NULL);
 	b->img = pixman_image_create_bits_no_clear(PIXMAN_x8r8g8b8, win.w, win.h,
 			b->data, win.w * 4);
 	b->stale = xmalloc(win.h);
-	memset(b->stale, 1, win.h);
-	b->nstale = win.h;
+	memset(b->stale, 0, win.h);
+	memset(b->stale, 1, xw.band);
+	b->nstale = xw.band;
 	b->plainx = xmalloc(win.h * sizeof(*b->plainx));
 	b->plainc = xmalloc(win.h * sizeof(*b->plainc));
 	for (y = 0; y < win.h; y++) {
@@ -1038,7 +1196,7 @@ wlspare(int free_them)
 	int n = 0;
 
 	for (b = xw.bufs; b < xw.bufs + LEN(xw.bufs); b++) {
-		if (!b->buf || b->busy || b == xw.back || b == xw.front)
+		if (!b->data || b->busy || b == xw.back || b == xw.front)
 			continue;
 		n++;
 		if (free_them)
@@ -1050,6 +1208,13 @@ wlspare(int free_them)
 	if (free_them)
 		lbufexpire(1e300);
 	return n;
+}
+
+/* Whether the picture is worth letting go, and drawing again later. */
+static int
+wlarge(void)
+{
+	return (size_t)xw.back->have * win.w * 4 > 1 << 20;
 }
 
 /*
@@ -1064,7 +1229,7 @@ wlrest(int free_it)
 {
 	WBuf *b = xw.back;
 
-	if (!xw.buf || b != xw.front || b->busy ||
+	if (!xw.buf || b != xw.front || b->busy || !wlarge() ||
 	    b->nstale || xw.framecb || xw.dmgany || xw.lay || wreading(b))
 		return 0;
 	if (free_it) {
@@ -1090,11 +1255,11 @@ static int
 wlgive(int do_it)
 {
 	WBuf *b = xw.back;
-	struct wl_shm_pool *pool;
-	uint32_t pixel;
-	int fd;
+	struct wl_surface *s = NULL;
+	struct wl_subsurface *sub = NULL;
+	struct wp_viewport *port = NULL;
 
-	if (!xw.buf || xw.gave || b != xw.front || !b->busy || b->nstale ||
+	if (!xw.buf || xw.gave || b != xw.front || !b->busy || b->nstale || !wlarge() ||
 	    xw.framecb || xw.dmgany || xw.lay || xw.covers || !xw.direct ||
 	    !xw.dmabuf || !xw.subcompositor || !xw.viewport)
 		return xw.giving = 0;
@@ -1103,32 +1268,29 @@ wlgive(int do_it)
 	xw.giving = 1;
 	if (!wdirectok())
 		return xw.giving = xw.direct < 0;
-	if (!b->dma)
-		return xw.giving = wdmaask(b);
+	if (!b->dma || b->dmah != xw.band)
+		return xw.giving = wdmaask(b, xw.band);
 	xw.giving = 0;
-	if (!xw.dot) {
-		if ((fd = memfd_create("underterm-dot", MFD_CLOEXEC)) < 0)
-			return 0;
-		pixel = b->data[0];
-		if (write(fd, &pixel, sizeof(pixel)) != sizeof(pixel)) {
-			close(fd);
-			return 0;
-		}
-		pool = wl_shm_create_pool(xw.shm, fd, sizeof(pixel));
-		xw.dot = wl_shm_pool_create_buffer(pool, 0, 1, 1, 4,
-				WL_SHM_FORMAT_XRGB8888);
-		wl_shm_pool_destroy(pool);
-		close(fd);
+	xw.blank = xw.band < win.h ? xw.blank : wbackground();
+	if (!wdot())
+		return 0;
+	if (xw.topon) {
+		/* that layer has its own copy: another one takes its place */
+		s = xw.topsurface;
+		sub = xw.topsub;
+		port = xw.topport;
+		xw.topsurface = NULL;
 	}
-	if (!xw.givesurface)
-		wlayer(&xw.givesurface, &xw.givesub, &xw.giveport);
-	wp_viewport_set_destination(xw.giveport, xw.lw, xw.lh);
-	wl_surface_attach(xw.givesurface, b->dma, 0, 0);
-	wl_surface_damage_buffer(xw.givesurface, 0, 0, win.w, win.h);
-	wl_surface_commit(xw.givesurface);
-	wl_surface_attach(xw.surface, xw.dot, 0, 0);
-	wl_surface_damage_buffer(xw.surface, 0, 0, 1, 1);
+	wtop(b->dma, xw.band);
+	wl_surface_damage_buffer(xw.topsurface, 0, 0, win.w, xw.band);
+	wl_surface_commit(xw.topsurface);
 	wl_surface_commit(xw.surface);
+	if (s) {
+		wp_viewport_destroy(port);
+		wl_subsurface_destroy(sub);
+		wl_surface_destroy(s);
+	}
+	xw.sent = 0;
 	xw.gave = b->dma;
 	b->dma = NULL;
 	wbuffree(b);
@@ -1136,16 +1298,6 @@ wlgive(int do_it)
 	xw.front = NULL;
 	xw.resting = 1;
 	return 1;
-}
-
-/* The window has a picture of its own again, from the next frame on. */
-static void
-wltake(void)
-{
-	if (!xw.gave)
-		return;
-	wl_surface_attach(xw.givesurface, NULL, 0, 0);
-	wl_surface_commit(xw.givesurface);
 }
 
 static int
@@ -1169,13 +1321,10 @@ wlwake(void)
 		}
 	}
 	free(rows);
-	memset(b->stale, 0, win.h);
-	b->nstale = 0;
 	xw.buf = b->img;
 	xw.resting = 0;
 	clipped = 0;
-	xclear(0, 0, win.w, win.h);
-	wdamage(0, win.h);
+	wblank(wbackground());
 	tfulldirt();
 	return 1;
 }
@@ -1195,10 +1344,9 @@ xresize(int col, int row)
 	xw.front = NULL;
 	xw.resting = 0;
 	xw.back = &xw.bufs[0];
+	xw.band = xw.sent = 0;
 	if (!wbufnew(xw.back))
 		die("can't make a buffer for the window: %s\n", strerror(errno));
-	memset(xw.back->stale, 0, win.h);
-	xw.back->nstale = 0;
 	xw.buf = xw.back->img;
 	xw.dmg = xrealloc(xw.dmg, win.h);
 	memset(xw.dmg, 0, win.h);
@@ -1211,8 +1359,7 @@ xresize(int col, int row)
 	memset(pendx1, 0, win.h * sizeof(*pendx1));
 	pendany = 0;
 	clipped = 0;
-	xclear(0, 0, win.w, win.h);
-	wdamage(0, win.h);
+	wblank(wbackground());
 
 	if (!xw.given)
 		xw.lw = (win.w * 120 + xw.scale - 1) / xw.scale,
@@ -1296,15 +1443,15 @@ xstartdraw(void)
 		WBuf *b, *pick = NULL;
 
 		for (b = xw.bufs; b < xw.bufs + LEN(xw.bufs) && !pick; b++) {
-			if (b->buf && !b->busy && !wreading(b))
+			if (b->data && !b->busy && !wreading(b))
 				pick = b;
 		}
 		for (b = xw.bufs; b < xw.bufs + LEN(xw.bufs) && !pick; b++) {
-			if (!b->buf && wbufnew(b))
+			if (!b->data && wbufnew(b))
 				pick = b;
 		}
 		for (b = xw.bufs; b < xw.bufs + LEN(xw.bufs) && !pick; b++) {
-			if (b->buf && !b->busy)
+			if (b->data && !b->busy)
 				pick = b;
 		}
 		if (!pick) {
@@ -1315,6 +1462,15 @@ xstartdraw(void)
 		xw.back = pick;
 		xw.buf = pick->img;
 		clipped = 0;
+		wmemory(pick, xw.band);
+	}
+	if (xw.blank != wbackground()) {
+		/* another background: as a rule all is drawn again */
+		if (talldirty())
+			wblank(wbackground());
+		else
+			wneed(win.h);
+		xw.blank = wbackground();
 	}
 	return 1;
 }
@@ -1334,6 +1490,7 @@ xscroll(int top, int bot, int n)
 
 	if (h <= 0)
 		return;
+	wneed(y + h + abs(d));
 	/*
 	 * Row by row, from where the latest picture of the row is: this
 	 * buffer, or the one the compositor has when this one is behind
@@ -1358,7 +1515,8 @@ void
 xfinishdraw(void)
 {
 	WBuf *b = xw.back, *o;
-	int y, y0, rows = 0, direct;
+	struct wl_surface *s;
+	int y, y0, h, rows = 0, direct;
 
 	wmaterial(0, win.h);
 	for (y = 0; xw.same && y < win.h; y++)
@@ -1367,6 +1525,9 @@ xfinishdraw(void)
 	xw.same = NULL;
 	if ((!xw.dmgany && !xw.laychange) || !xw.configured || b->busy)
 		return;
+	/* (a video's layer is over a window with a picture of its own) */
+	if (xw.lay)
+		wneed(win.h);
 	if (xw.laychange)
 		wlaycommit();
 	if (!xw.dmgany) {
@@ -1376,49 +1537,71 @@ xfinishdraw(void)
 		wl_surface_commit(xw.surface);
 		return;
 	}
+	if (xw.band < win.h && !wdot())
+		wneed(win.h);
 	/* all of it is shown: what was not drawn is brought up to date */
-	wupdate(0, win.h);
+	h = xw.band;
+	wupdate(0, h);
 	for (o = xw.bufs; o < xw.bufs + LEN(xw.bufs); o++) {
-		if (!o->buf || o == b)
+		if (!o->data || o == b)
 			continue;
-		for (y = 0; y < win.h; y++) {
+		for (y = 0; y < h; y++) {
 			if (xw.dmg[y] && !o->stale[y]) {
 				o->stale[y] = 1;
 				o->nstale++;
 			}
 		}
 	}
-	for (y = 0; y < win.h; y++)
+	for (y = 0; y < h; y++)
 		rows += xw.dmg[y];
 	/*
 	 * A frame given in place is not in the copy the compositor keeps of
 	 * those it copies: the next of these brings the rows it missed, or
-	 * what the window showed before comes back in them.
+	 * what the window showed before comes back in them. Nor is a copy of
+	 * another height of use: then it gets every row.
 	 */
-	direct = wdirect(b, rows);
-	for (y = 0; y < win.h; y++) {
+	direct = h == win.h && wdirect(b, rows);
+	for (y = 0; y < h; y++) {
+		xw.dmg[y] |= h != xw.sent;
 		if (direct)
 			xw.unseen[y] |= xw.dmg[y];
 		else
 			xw.dmg[y] |= xw.unseen[y];
 	}
-	if (!direct)
+	if (!direct) {
 		memset(xw.unseen, 0, win.h);
-	wl_surface_attach(xw.surface, direct ? b->dma : b->buf, 0, 0);
-	for (y = 0; y < win.h; y++) {
+		wbufrows(b, h);
+	}
+	s = xw.surface;
+	if (h < win.h) {
+		wtop(b->buf, h);
+		s = xw.topsurface;
+	} else {
+		wl_surface_attach(s, direct ? b->dma : b->buf, 0, 0);
+		xw.doton = 0;
+	}
+	for (y = 0; y < h; y++) {
 		if (!xw.dmg[y])
 			continue;
-		for (y0 = y; y < win.h && xw.dmg[y]; y++)
+		for (y0 = y; y < h && xw.dmg[y]; y++)
 			;
-		wl_surface_damage_buffer(xw.surface, 0, y0, win.w, y - y0);
+		wl_surface_damage_buffer(s, 0, y0, win.w, y - y0);
+	}
+	if (h == win.h && xw.topon) {
+		/* the window has its picture itself again */
+		wl_surface_attach(xw.topsurface, NULL, 0, 0);
+		wl_surface_commit(xw.topsurface);
+		xw.topon = 0;
+	} else if (h < win.h) {
+		wl_surface_commit(xw.topsurface);
 	}
 	memset(xw.dmg, 0, win.h);
 	xw.dmgany = 0;
 	b->busy = 1;
 	xw.front = b;
+	xw.sent = h;
 	xw.framecb = wl_surface_frame(xw.surface);
 	wl_callback_add_listener(xw.framecb, &framelistener, NULL);
-	wltake();
 	wl_surface_commit(xw.surface);
 	if (xw.gave)
 		wl_buffer_destroy(xw.gave);
