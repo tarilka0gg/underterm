@@ -8,7 +8,7 @@ It is built for pictures and video *under* the text: programs like [`yt`](https:
 
 ## What it is
 
-underterm is a small terminal written in C. It draws on the CPU straight into the window's buffers: no GPU needed, no toolkit. A window takes about 8 MB, and a program inside it runs after 2 ms (4 to 5 the first time, before underterm has kept which fonts it was given).
+underterm is a small terminal written in C. It draws on the CPU straight into the window's buffers: no GPU needed, no toolkit. A window takes about 9 MB in use and 5 at rest, and a program inside it runs after 2 ms (4 to 5 the first time, before underterm has kept which fonts it was given).
 
 Two programs are built from one source: `underterm`, a native Wayland client (no Xwayland), and `underterm-x11`.
 
@@ -29,7 +29,8 @@ What it does:
 - **Input methods** for other scripts: text-input-v3 on Wayland (fcitx5, IBus), XIM on X11.
 - **Settings read again when they change**: edit the settings or colour file and the open windows follow.
 - **True colour**, 256 colours, bold, faint, italic, underline styles and colours, wide and combining characters, colour emoji (a text-style character such as ❤ followed by U+FE0F is an emoji, two cells wide).
-- **Quiet when idle:** nothing is drawn and nothing wakes up while the screen does not change; a spare buffer is given back after two seconds. On Wayland a window without the keyboard gives back its own picture too after 20 quiet seconds, if the compositor keeps a copy (sway does, niri does not): 3 to 4 MB are left of it until something changes. Memory goes back to the system too: the decoded form of a picture once it is drawn, pictures out of sight (their files bring them back), a cleared scrollback.
+- **Quiet when idle:** nothing is drawn and nothing wakes up while the screen does not change; a spare buffer is given back after two seconds. On Wayland the window's own picture goes too after 20 more. Where the compositor has a copy of its own and gave the buffer back (sway), it is let go. Where the compositor keeps the buffer as well as a copy (niri, on an Intel GPU), it shows the window straight from that memory and the copy goes. The window is drawn whole at the next change, so the first key after such a rest takes 2 to 3 ms longer. Memory goes back to the system too: the decoded form of a picture once it is drawn, pictures out of sight (their files bring them back), a cleared scrollback.
+- **A small scrollback:** rows are kept packed, and compressed once the window is quiet, about 1,000 at a time. 100,000 lines of `ls -lR` take 7 MB while they come in and 1.3 MB at rest. They are unpacked as you scroll to them.
 - On Wayland: fractional scaling, Braille and block characters drawn by the terminal itself (no gaps in art), Ctrl shortcuts that work on non-Latin keyboard layouts, primary selection and clipboard.
 
 In process lists (`ps`, `btop`) both programs appear under the short name `undtrm`.
@@ -59,8 +60,10 @@ Measured on 2026-12-25, all on one machine. Lower is better; the best of each ro
 |---|---|---|---|---|---|---|---|
 | Key press to changed picture | **4.8 ms** | 5.5 ms | 5.4 ms | 8.9 ms | 16 ms | 9.6 ms | 5.2 ms |
 | Start, until a program inside has its first answer | **2 ms** | 9 ms | 41 ms | 113 ms | 166 ms | 16 ms | 22 ms |
-| Memory, window just opened | 8 MB | 10 MB | 64 MB | 146 MB | 97 MB | **6 MB** | 9 MB |
-| Memory after 5 x 6.9 MB of output | 12 MB | 16 MB | 109 MB | 145 MB | 107 MB | **6 MB** | 14 MB |
+| Memory, window just opened | 9 MB | 11 MB | 65 MB | 192 MB | 168 MB | **7 MB** | 11 MB |
+| ... 25 quiet seconds later | **5 MB** | 12 MB | 96 MB | 179 MB | 122 MB | 7 MB | 11 MB |
+| Memory after 5 x 6.9 MB of output | 10 MB | 18 MB | 138 MB | 174 MB | 179 MB | **7 MB** | 15 MB |
+| ... 25 quiet seconds later | **6 MB** | 17 MB | 72 MB | 116 MB | 179 MB | 7 MB | 15 MB |
 | 1M short lines, 6.9 MB | **0.25 s** | 0.26 s | **0.25 s** | 0.31 s | 0.71 s | 0.46 s | 0.53 s |
 | Plain text, 8 MB | **65 ms** | **65 ms** | 71 ms | 70 ms | 620 ms | 105 ms | 182 ms |
 | Coloured words, 8 MB | **34 ms** | **35 ms** | 60 ms | 79 ms | 910 ms | 91 ms | 150 ms |
@@ -72,14 +75,14 @@ Measured on 2026-12-25, all on one machine. Lower is better; the best of each ro
 Read these with their conditions in mind:
 
 - An Intel i7-14650HX laptop, an unseen sway at 1920x1080, 165 Hz and scale 1.25, one window filling it (about 172x43 cells), JetBrains Mono at 11 points, everything else as each terminal ships. All ran on the same six processor threads, taking turns, while the laptop did some other work.
-- With short lines underterm and Alacritty are level, with plain text and coloured words underterm and foot. The leads with the key delay are below a millisecond over xterm, Alacritty and foot. st needs less memory (it keeps no scrollback).
+- With short lines underterm and Alacritty are level, with plain text and coloured words underterm and foot. The leads with the key delay are below a millisecond over xterm, Alacritty and foot. st needs less memory while it is in use: it keeps no scrollback, and its window's picture is with the X server, where underterm counts its own.
 - The speeds are the time until the terminal has read everything and answered a question sent after it, not until every line was seen. They are medians of 84 runs for underterm, foot and Alacritty and of 24 for the others. Ghostty's varied up to fivefold from run to run (plain text 220 ms to 1.2 s): take them as a rough size.
 - The key's delay is from a key sent to the compositor until its picture has changed, five rounds of 50 keys.
 - The start is the median of 20 (Ghostty 12). underterm keeps which fonts it was given; without that file, as in the first window ever, it takes 4 to 5 ms.
-- Memory is each program's own share (PSS), processor time that of all its threads. The GPU's memory and work are not in them. A library that other programs use too counts only in part, and Ghostty, on the host system, shared some with the desktop: about 55 MB are its alone, and on 2026-12-23 its share came to 163 MB.
+- Memory is each program's own share (PSS), processor time that of all its threads. The GPU's memory and work are not in them. A library that other programs use too counts only in part, and Ghostty, on the host system, shared some with the desktop. underterm and st were measured twice, less than 1.2 MB apart; the others once, and those of Alacritty, kitty and Ghostty change by tens of MB from run to run.
 - st and xterm ran through Xwayland, whose own time and memory are not counted.
 - `underterm-x11`, measured the same way through Xwayland, reads text as fast as the Wayland program and takes 18 ms instead of 13 for the full-screen redraws. From key to picture it takes 5.1 ms, xterm 5.2, Alacritty on X11 7.4 and st 9.6.
-- underterm is the program from the 1.3.1 release, kitty its own release; foot, Alacritty, st and xterm are Debian sid's builds. These ran in one container, Ghostty on the host system, where underterm was as fast as in the container.
+- underterm is the program from the 1.3.1 release, in the rows on memory the one after it; kitty its own release; foot, Alacritty, st and xterm are Debian sid's builds. These ran in one container, Ghostty on the host system, where underterm was as fast as in the container.
 
 **Video:** with [`yt`](https://github.com/tarilka0gg/ytcli) and its GPU helper, a video at 60 frames a second filling a 2560x1440 window takes about 1 % of one core in underterm, because the compositor shows the frames itself; `yt` and its helper take 3 to 4 % more.
 
