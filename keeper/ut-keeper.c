@@ -160,6 +160,16 @@ startkeeper(void)
 	opt.cols = opt.rows = 0;
 }
 
+/* A signal for a child, or for its whole process group. All of them go through
+ * here: with a number that is nobody's (-1, 0) kill() would mean everybody of
+ * this user, or ourselves. */
+static void
+signalto(pid_t child, int group, int number)
+{
+	if (child > 1)
+		kill(group ? -child : child, number);
+}
+
 /* To the keeper: a letter, a JSON text, a descriptor. It is not waited for. */
 static int
 tell(int what, const char *json, int fd)
@@ -236,7 +246,7 @@ hearkeeper(void)
 		close(s.fd);
 		s.fd = -1;
 		s.heard.n = 0;
-		kill(s.keeper, SIGKILL);
+		signalto(s.keeper, 0, SIGKILL);
 	}
 }
 
@@ -359,13 +369,13 @@ endprogram(double t)
 		close(s.master);
 		s.master = -1;
 		if (!s.ended) { /* (else the number may be somebody else's by now) */
-			kill(-s.program, SIGHUP);
-			kill(-s.program, SIGCONT);
+			signalto(s.program, 1, SIGHUP);
+			signalto(s.program, 1, SIGCONT);
 		}
 	}
 	if (s.ending == 1 && !s.ended && t >= s.endby) {
 		s.ending = 2;
-		kill(-s.program, SIGKILL);
+		signalto(s.program, 1, SIGKILL);
 	}
 }
 
@@ -623,7 +633,7 @@ new(int argc, char **argv)
 	poll(&(struct pollfd){ s.fd, POLLIN, 0 }, 1, 5000);
 	hearkeeper();
 	if (s.fd < 0) {
-		kill(-s.program, SIGKILL);
+		signalto(s.program, 1, SIGKILL);
 		return 1;
 	}
 	n = snprintf(line, sizeof(line), "%s\n", s.id);
@@ -810,8 +820,8 @@ selftest(int level)
 	else
 		bad += lookin(s.keeper);
 	if (s.fd >= 0)
-		kill(s.keeper, SIGKILL);
-	kill(-s.program, SIGKILL);
+		signalto(s.keeper, 0, SIGKILL);
+	signalto(s.program, 1, SIGKILL);
 	printf("its walls: %s\n", s.walls);
 	printf(bad ? "NOT GOOD\n" : "good: nothing was possible\n");
 	return bad != 0;
