@@ -49,7 +49,8 @@ struct keeper_options {
 	int roundtrip;          /* ... or this part of the client's round trip, in percent; default 50, -1: none */
 	int settle;             /* ms a program has to answer a key before a frame says it did not; default 50 */
 	size_t cut;             /* a frame ends after the row with which it has so many bytes, and the next one goes
-	                         * on from there: for slow lines, where a picture is long on its way. Default 0: never */
+	                         * on from there: for slow lines, where a picture is long on its way. Default and most:
+	                         * 8 MiB */
 	int again;              /* 1: the keeper before this one died: the program is made to draw its screen again
 	                         * (the terminal has a row more for a moment, a second at most) */
 	const char *term;       /* TERM as the program has it, for the clients to know; default: not told */

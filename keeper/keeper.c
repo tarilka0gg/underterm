@@ -50,7 +50,8 @@ enum {
 	INPUTFULL = 1 << 20,     /* so much not read by the program: no more is taken */
 	INPUTLITTLE = 64 << 10,  /* ... but this, of those who did not fill it */
 	INFULL = 2 * CLIENTMSG,  /* ... and so much is kept here, to get at the ACKs behind it */
-	ROWSFULL = 4 << 20,      /* a ROWS message ends here */
+	ROWSFULL = 4 << 20,      /* a ROWS message ends here, */
+	MOSTFRAME = 8 << 20,     /* ... and a frame, after the row that goes beyond it. (A row can be 6 MB, see sendframe) */
 	MOSTROWS = 2000,
 	ROWSCELLS = 400000,      /* ... and as many as these fill: some ms for one answer */
 	MOSTHITS = 1000,
@@ -624,11 +625,8 @@ answerrows(Client *c, uint32_t epoch, uint32_t first, uint32_t count)
 			count -= n;
 		}
 		count = MIN(count, end - first);
-		for (; done < count && c->out.n - head < ROWSFULL; done += n) {
-			n = MIN(count - done, 64);
-			if (frame_rows(epoch, first + done, n, &c->out) < 0)
-				break;
-		}
+		while (done < count && c->out.n - head < ROWSFULL && !frame_rows(epoch, first + done, 1, &c->out))
+			done++;
 	}
 	put32(c->out.p + head, now);
 	put32(c->out.p + head + 4, first);
@@ -1041,6 +1039,15 @@ mayframe(Client *c, double t, int more, double *wait)
 	return 0;
 }
 
+/*
+ * cut: after the row with which it has so many bytes the frame ends, and the
+ * next one goes on there. 0: all of it in one.
+ *
+ * No program does it for people, but a screen can take hundreds of megabytes:
+ * a link has an address of 2 KB, which is 6 KB when all of it has to be
+ * escaped, and it is said again wherever the link goes on behind something
+ * else. When a frame gets so large the links go; the text stays.
+ */
 static void
 sendframe(Client *c, double t, int more, size_t cut)
 {
@@ -1048,27 +1055,25 @@ sendframe(Client *c, double t, int more, size_t cut)
 	size_t at = msg_begin(&c->out, K_FRAME), head = c->out.n;
 	unsigned char *p;
 	FrameInfo fi;
-	int differs, tries;
+	int differs;
 
 	if (!c->sent && c->push && c->has)
 		core_resume(c->shadow, c->epoch, c->top);
 	framemost = cut;
-	for (tries = 0;; tries++) {
+	for (;;) {
 		c->out.n = head;
 		buf_more(&c->out, FRAMEHEAD);
 		differs = frame_make(c->shadow, c->push, &c->out, &fi);
-		if (c->out.n - at - 4 <= KEEPERMSG)
+		if (c->out.n - head < MOSTFRAME || !core_droplinks())
 			break;
-		/* no program does this for people: a long address in every cell */
 		shadow_forget(c->shadow);
-		if (tries) {
-			c->out.n = at;
-			complain(c, "the screen is too large to be sent", NULL, t);
-			return;
-		}
-		core_droplinks();
 		everybody(0);
 		anew = 1;
+	}
+	if (c->out.n - at - 4 > KEEPERMSG) { /* (only without cut) */
+		c->out.n = at;
+		complain(c, "the screen is too large to be sent", NULL, t);
+		return;
 	}
 	if ((c->dirty = fi.more)) {
 		/* a key's echo may be in the rows that are not told yet */
@@ -1108,7 +1113,14 @@ tellend(Client *c, double t)
 {
 	size_t at;
 
-	sendframe(c, t, 0, 0);
+	/* the last frame has all that is left; but not at once, see sendframe.
+	 * (What a client wants for its own scrollback comes 1000 rows at a
+	 * time, and some of that may be left out in the end.) */
+	do
+		sendframe(c, t, 0, MOSTFRAME);
+	while (c->dirty && !c->leaving && pending(c) < ROWSFULL);
+	if (c->dirty && !c->leaving)
+		sendframe(c, t, 0, 0);
 	if (c->leaving)
 		return;
 	at = msg_begin(&c->out, K_END);
@@ -1580,6 +1592,8 @@ defaults(const struct keeper_options *o)
 	if (opt.ahead <= 0)
 		opt.ahead = 2;
 	opt.ahead = MIN(opt.ahead, MOSTAHEAD);
+	if (!opt.cut || opt.cut > MOSTFRAME)
+		opt.cut = MOSTFRAME;
 	if (!opt.interval)
 		opt.interval = 8;
 	if (!opt.roundtrip)

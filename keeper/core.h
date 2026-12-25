@@ -54,7 +54,7 @@ void core_look(void);                /* before frames are made: what a killed pr
 int core_sync(double *wait);         /* the program is in the middle of an update: so many ms at most */
 void core_rows(uint32_t *epoch, uint32_t *oldest, uint32_t *end); /* the rows there are, end not among them */
 char *core_clip(void);               /* text for the clipboard since the last call, to be freed; NULL: none */
-void core_droplinks(void);           /* the links go, their text stays */
+int core_droplinks(void);            /* the links go, their text stays. Whether there were any */
 
 /* pictures (gstore.c), and what they need of the core */
 void gr_limit(size_t bytes);

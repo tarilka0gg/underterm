@@ -289,15 +289,18 @@ boundlinks(void)
 	}
 }
 
-void
+int
 core_droplinks(void)
 {
-	int i;
+	int i, any = 0;
 
 	for (i = 1; i < (int)LEN(linkurl); i++) {
-		if (linkurl[i])
+		if (linkurl[i] && linkurl[i][0]) {
 			linkurl[i][0] = '\0';
+			any = 1;
+		}
 	}
+	return any;
 }
 
 /* Where the first update (mode 2026) in what was read ends; 0: none does. */

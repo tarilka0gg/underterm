@@ -2,6 +2,7 @@
 in it. (Every client is somebody who was let in; but one of them can be a program gone wrong, or a guest.)"""
 
 import os
+import re
 import struct
 import threading
 import time
@@ -111,6 +112,43 @@ class Hostile(unittest.TestCase):
                 self.assertEqual((epoch, first), (c.epoch, 1000 + len(got)))
                 got += rows
             self.assertEqual({row.rstrip("\n") for row in got}, {"x" * 1000})
+
+    def pieces(self, cols, rows):
+        """Rows in which every second cell is a link, with an address of 2 KB that is 6 KB in a frame: each brings all of it."""
+        link = "\033]8;;" + "é" * 1041 + "\033\\"
+        return "\r\n".join([link + "A" * cols + "\033]8;;\033\\\r" + "B\033[C" * (cols // 2)] * rows)
+
+    def test_rows_of_links_in_many_pieces(self):
+        """64 of them are 34 MB, and no client takes a message of more than 16. It gets fewer rows and asks for the others."""
+        with Session(None, size="172x43") as s:
+            c = s.client(172, 43)
+            s.program.said(self.pieces(172, 64) + "\r\n" * 43, 20)
+            c.quiet()
+            first, got = c.rows(0, 1)[1], []
+            while len(got) < 64:
+                rows = c.rows(first + len(got), 64 - len(got))[2]
+                self.assertTrue(rows)
+                self.assertLess(sum(map(len, rows[:-1])), 4 << 20)
+                got += rows
+            self.assertEqual({re.sub("\033][^\033]*\033.|\033[^m]*m", "", row) for row in got}, {"BA" * 86 + "\n"})
+
+    def test_a_screen_of_links_in_many_pieces(self):
+        """The largest window full of them is 780 MB. No more is made of a frame than can be sent; then the links go."""
+        for ends in False, True:
+            with Session(None, size="1000x250") as s:
+                keeper = s.keeper()
+                if not ends:
+                    c = s.client(1000, 250)
+                    s.program.said(self.pieces(1000, 250), 30)
+                else:  # the client comes when all is there, and the end with it
+                    s.program.said(self.pieces(1000, 250), 30)
+                    c = s.client(1000, 250)
+                    s.program.sock.close()
+                c.until(lambda c: c.screen.text() == ["BA" * 500] * 250, 30, "the screen does not come")
+                self.assertEqual({link for row in c.screen.cells for _, _, link in row}, {""})
+                self.assertLess(status(keeper, "VmHWM"), 100 << 20 if not SANITIZED else 600 << 20)
+                if ends:
+                    self.assertEqual(c.ends(), {"status": 0})
 
     def test_all_at_once(self):
         self.held_up(8, lambda c: find(1, b"quick brown cat") + message(ROWS, struct.pack("<3I", c.epoch, 0, 2000)) +
