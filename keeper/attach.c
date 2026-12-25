@@ -706,8 +706,10 @@ answer(const unsigned char *p, size_t n)
 		return 1;
 	}
 	if (p[1] == '_') {
-		probe.graphics |= memmem(p, n, ";OK", 3) != NULL;
-		probe.cells |= memmem(p, n, ",U=1", 4) != NULL;
+		if (memmem(p, n, ";OK", 3)) {
+			probe.graphics = 1;
+			probe.cells |= memmem(p, n, ",U=1", 4) != NULL;
+		}
 		return 1;
 	}
 	if (p[1] == 'P') {
@@ -834,8 +836,10 @@ ask(void)
 	double end = now() + PROBETIME;
 
 	buf_printf(&ttyout, "\033[6n");
+	/* twice about pictures: kitty repeats what it knows if asked for that (e=T), others take the question for an error then */
 	if (!simple)
 		buf_printf(&ttyout, "\033]10;?\033\\\033]11;?\033\\\033]12;?\033\\\033[>q\033[16t"
+		           "\033_Gi=1953,a=q,s=1,v=1,t=d,f=24;AAAA\033\\"
 		           "\033_Gi=1953,a=q,e=T,U=1,s=1,v=1,t=d,f=24;AAAA\033\\");
 	buf_printf(&ttyout, "\033[c");
 	flushtty(PROBETIME);

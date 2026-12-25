@@ -557,7 +557,8 @@ class Attached(unittest.TestCase):
 
 
 class Tty:
-    """A bare terminal: ut-attach in a pty whose other side is the test. Answers the questions at the start."""
+    """A bare terminal: ut-attach in a pty whose other side is the test. Answers the questions at the start: always
+    the same, or what a function makes of the questions."""
 
     ANSWERS = b"\033[7;1R\033]10;rgb:1111/2222/3333\033\\\033]11;rgb:44/55/66\a\033P>|kitty(0.40)\033\\\033[6;20;10t\033_Gi=1953;OK\033\\\033[?62;c"
 
@@ -571,12 +572,12 @@ class Tty:
             fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
 
         self.process = subprocess.Popen([ATTACH, *map(str, args)], stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
-                                        preexec_fn=begin, pass_fds=fds)
+                                        preexec_fn=begin, pass_fds=fds, env=dict(os.environ, TERM="xterm-256color"))
         self.slave = slave
         self.got = b""
         if answers is not None:
             self.reads(b"\033[c")
-            os.write(self.master, answers)
+            os.write(self.master, answers(self.got) if callable(answers) else answers)
 
     def reads(self, want=None, timeout=5):
         """Everything it wrote, up to where this is in it, or to its end."""
@@ -602,9 +603,9 @@ class Tty:
 class Keeper:
     """A keeper that says what the test wants it to."""
 
-    def __init__(self):
+    def __init__(self, **more):
         self.mine, its = socket.socketpair()
-        self.tty = Tty("--fd", its.fileno())
+        self.tty = Tty("--fd", its.fileno(), **more)
         its.close()
         self.number = 0
         self.mine.settimeout(5)
@@ -766,6 +767,23 @@ class Start(unittest.TestCase):
                     self.assertEqual(termios.tcgetattr(t.slave), t.before)
                 finally:
                     t.close()
+
+    def test_which_terminals_show_pictures(self):
+        """The first three said this on 2026-12-25; in kitty the key e asks for all that was understood."""
+        good, bad = "\033_Gi=1953;OK\033\\", "\033_Gi=1953;EINVAL: could not parse number value: e=T,U=1,s=1,v=1,t=d,f=24\033\\"
+        for name, shows, plain, with_e in (
+            ("kitty(0.51.1)", True, good, "\033_Gi=1953,e=T,t=d,f=24,s=1,v=1,U=1;OK\033\\"), ("underterm(1.2.2)", True, good, bad),
+            ("foot(1.28.0)", False, "", ""), ("knows no cells", False, good, good), ("nor the key e", False, good, bad),
+        ):
+            def answers(asked):
+                about = [with_e if b"e=T" in q else plain for q in re.findall(rb"\033_G(.*?)\033\\", asked)]
+                return "".join(["\033P>|%s\033\\" % name, *about, "\033[?62c"]).encode()
+
+            k = Keeper(answers=answers)
+            try:
+                self.assertIs(json.loads(k.hello[1])["pictures"], shows, name)
+            finally:
+                k.close()
 
     def test_no_terminal(self):
         with Session(size="80x24") as s:
