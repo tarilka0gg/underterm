@@ -1257,7 +1257,7 @@ tellparent(double t, double *wait)
 	core_size(&cols, &rows);
 	buf_printf(&b, "{\"clients\":%d,\"cols\":%d,\"rows\":%d,\"title\":", n, cols, rows);
 	json_text(&b, title, strlen(title));
-	buf_printf(&b, "}");
+	buf_printf(&b, ",\"walls\":\"%s\"}", sandbox_walls());
 	*buf_more(&b, 1) = '\0';
 	if (!strcmp((char *)b.p, parent.told)) {
 		free(b.p);

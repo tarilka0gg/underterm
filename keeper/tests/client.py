@@ -487,9 +487,9 @@ class Program:
 
 class Session:
     """A session of ut-keeper, ended with the block it is made in. Without a command the test plays the program
-    (self.program)."""
+    (self.program). through: a command that starts the keeper."""
 
-    def __init__(self, command=None, *options, size="120x40"):
+    def __init__(self, command=None, *options, size="120x40", through=()):
         self.folder = tempfile.mkdtemp(prefix="utk-")
         self.program = None
         if command is None:
@@ -500,7 +500,7 @@ class Session:
         env = dict(os.environ, XDG_RUNTIME_DIR=self.folder)
         if isinstance(command, str):
             command = ["sh", "-c", command]
-        line = [KEEPER, "new", "--foreground", "--size", size, "--listen", self.path, "--view", self.view]
+        line = [*through, KEEPER, "new", "--foreground", "--size", size, "--listen", self.path, "--view", self.view]
         line += os.environ.get("UT_KEEPER_OPTIONS", "").split() + list(options) + ["--"] + command
         self.process = subprocess.Popen(line, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, env=env, text=True)
         said = self.process.stdout.readline().split()

@@ -1,5 +1,6 @@
 """The keeper's promises, one by one: what a session does with clients that come, go, stop and lie."""
 
+import errno
 import json
 import os
 import random
@@ -1050,38 +1051,40 @@ class Sandbox(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("good: nothing was possible", r.stdout)
 
-    # Runs what follows on a kernel that has Landlock built in, but not switched on: its three calls answer EOPNOTSUPP.
-    WITHOUT_LANDLOCK = """
+    # Runs what follows on a kernel whose three calls for Landlock answer with this error.
+    LANDLOCK_SAYS = """
 import ctypes, os, struct, sys
-rules = ((0x20, 0, 0, 0), (0x35, 0, 2, 444), (0x25, 1, 0, 446), (0x06, 0, 0, 0x00050000 | 95), (0x06, 0, 0, 0x7fff0000))
+rules = ((0x20, 0, 0, 0), (0x35, 0, 2, 444), (0x25, 1, 0, 446), (0x06, 0, 0, 0x00050000 | int(sys.argv[1])), (0x06, 0, 0, 0x7fff0000))
 code = ctypes.create_string_buffer(b"".join(struct.pack("<HBBI", *rule) for rule in rules))
 prog = ctypes.create_string_buffer(struct.pack("@HxxxxxxP", len(rules), ctypes.addressof(code)))
 libc = ctypes.CDLL(None, use_errno=True)
 assert libc.prctl(38, 1, 0, 0, 0) == 0 and libc.prctl(22, 2, prog, 0, 0) == 0, ctypes.get_errno()
-os.execvp(sys.argv[1], sys.argv[1:])
+os.execvp(sys.argv[2], sys.argv[2:])
 """
 
     @unittest.skipIf(SANITIZED, "not with the sanitizers")
     def test_kernel_without_landlock(self):
-        """As Proxmox' is. All of the sandbox cannot be had there; a session has to be allowed to be without it, then all
-        the rest has to be there, and that lets nothing through either."""
+        """Proxmox' has it built in and not switched on (EOPNOTSUPP), others do not have it at all (ENOSYS). The rest of the
+        sandbox lets nothing through either; a session says which walls it has. Any other error is no excuse."""
 
-        def run(*args):
-            return subprocess.run([sys.executable, "-c", self.WITHOUT_LANDLOCK, KEEPER, *args], capture_output=True, text=True, timeout=60)
+        def test(*through):
+            return subprocess.run([*through, KEEPER, "selftest"], capture_output=True, text=True, timeout=60)
 
-        r = run("selftest")
+        with Session("exec cat", size="80x24") as s:
+            self.assertEqual(s.state()["walls"], "namespaces landlock syscalls")
+        for error in errno.EOPNOTSUPP, errno.ENOSYS:
+            through = sys.executable, "-c", self.LANDLOCK_SAYS, str(error)
+            r = test(*through)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("good: nothing was possible", r.stdout)
+            self.assertIn("this kernel has no Landlock", r.stderr)
+            with Session("exec cat", size="80x24", through=through) as s:
+                self.assertEqual(s.state()["walls"], "namespaces syscalls")
+        r = test(sys.executable, "-c", self.LANDLOCK_SAYS, str(errno.EPERM))
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("sandbox: Landlock: Operation not supported", r.stderr)
-        r = run("selftest", "nolandlock")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("good: nothing was possible", r.stdout)
-        with tempfile.TemporaryDirectory(prefix="utk-") as folder:
-            for level, status in ("full", 1), ("nolandlock", 7):
-                r = run("new", "--foreground", "--sandbox", level, "--linger", "0", "--listen", folder + "/s", "--", "sh", "-c", "sleep 0.3; exit 7")
-                self.assertEqual(r.returncode, status, level + ": " + r.stderr)
-        # and nothing else is forgiven: no other user namespace may be made here
-        r = subprocess.run(["unshare", "-Ur", "sh", "-c", 'echo 0 > /proc/sys/user/max_user_namespaces && exec "$0" "$@"', KEEPER, "selftest", "nolandlock"],
-                           capture_output=True, text=True, timeout=60)
+        self.assertIn("sandbox: Landlock: Operation not permitted", r.stderr)
+        # a user namespace that allows no other in it
+        r = test("unshare", "-Ur", "sh", "-c", 'echo 0 > /proc/sys/user/max_user_namespaces && exec "$0" "$@"')
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("sandbox: namespaces:", r.stderr)
 

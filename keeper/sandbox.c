@@ -10,7 +10,8 @@
  *   2. user, mount, network, IPC and host name namespaces of its own (with no
  *      user mapped into them), and an empty root nothing can be written to;
  *   3. no new privileges; Landlock with every right on files refused, and no
- *      signal or abstract socket outside of it;
+ *      signal or abstract socket outside of it. A kernel may not have it: what
+ *      it refuses the list of system calls refuses too;
  *   4. no capabilities, not even to be had again; small limits;
  *   5. a list of system calls that may be made, and with what: the rest fails
  *      with EPERM. (Not with the end of the process: a call nobody thought of
@@ -63,6 +64,22 @@ fail(const char *what)
 {
 	fprintf(stderr, "keeper: sandbox: %s: %s\n", what, strerror(errno));
 	return -1;
+}
+
+static char walls[64];
+
+static void
+stands(const char *wall)
+{
+	size_t n = strlen(walls);
+
+	snprintf(walls + n, sizeof(walls) - n, "%s%s", n ? " " : "", wall);
+}
+
+const char *
+sandbox_walls(void)
+{
+	return walls;
 }
 
 /* ---- 1. descriptors ---- */
@@ -167,8 +184,12 @@ landlock(void)
 
 	abi = syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
 	if (abi < 1) {
-		none = errno == ENOSYS || errno == EOPNOTSUPP;
-		return fail("Landlock");
+		/* (nothing that is printed into a terminal can bring this about) */
+		if (errno != ENOSYS && errno != EOPNOTSUPP)
+			return fail("Landlock");
+		none = 1;
+		fprintf(stderr, "keeper: sandbox: this kernel has no Landlock; the filter of system calls stands alone\n");
+		return -1;
 	}
 	/* files: execute ... make_sym, then refer, truncate, ioctl_dev */
 	a.fs = (1 << 13) - 1;
@@ -414,19 +435,24 @@ sandbox_enter(int master, int parent, int level, int selftest)
 		root = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 		breakoutchild("before (what an ordinary process of this user can do):", master, root, up);
 	}
-	if (emptyroot() && !weak)
+	if (!emptyroot())
+		stands("namespaces");
+	else if (!weak)
 		return -1;
 	if (selftest)
 		breakoutchild("after namespaces and an empty root (it is the master of what is in them):", master, root, up);
 	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
 		return fail("no_new_privs");
-	if (landlock() && !weak && !(none && level == KEEPER_SANDBOX_NO_LANDLOCK))
+	if (!landlock())
+		stands("landlock");
+	else if (!weak && !none)
 		return -1;
 	if (selftest)
 		breakoutchild(none ? "after Landlock, which this kernel does not have:" : "after Landlock:", master, root, up);
 	limits();
 	if (nopowers() || systemcalls())
 		return -1;
+	stands("syscalls");
 	if (selftest) {
 		breakout("after the filter of system calls (all of the sandbox):", master, root, up);
 		return allowed;

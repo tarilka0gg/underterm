@@ -53,6 +53,7 @@ static struct {
 	/* what the keeper said last */
 	int clients, cols, rows;
 	char title[512];
+	char walls[64];         /* of its sandbox */
 	Buf heard;
 	/* a keeper that dies is started again, not too often */
 	double startedat, again, wait;
@@ -198,6 +199,8 @@ usmember(void *arg, const char *name, int kind, const char *text, double num)
 			s.rows = num;
 	} else if (kind == 's' && !strcmp(name, "title")) {
 		snprintf(s.title, sizeof(s.title), "%s", text);
+	} else if (kind == 's' && !strcmp(name, "walls")) {
+		snprintf(s.walls, sizeof(s.walls), "%s", text);
 	}
 }
 
@@ -299,6 +302,8 @@ arrive(int listener)
 	commandline(&b);
 	buf_printf(&b, ",\"title\":");
 	json_text(&b, s.title, strlen(s.title));
+	buf_printf(&b, ",\"walls\":");
+	json_text(&b, s.walls, strlen(s.walls));
 	buf_printf(&b, ",\"pid\":%d,\"keeper\":%d,\"created\":%lld,\"clients\":%d,\"columns\":%d,\"rows\":%d%s%s}",
 	           (int)s.program, (int)s.keeper, (long long)s.created, s.clients, s.cols, s.rows,
 	           s.ended ? ",\"ended\":" : "", s.ended ? s.status : "");
@@ -428,12 +433,11 @@ usage(void)
 	        "         --pace N,MS,P      frames on the way at most, ms between them, or P %% of the round trip (2,8,50)\n"
 	        "         --cut BYTES        a frame ends after so many, the next one goes on (0: never)\n"
 	        "         --term NAME        TERM for the program (xterm-256color)\n"
-	        "         --sandbox full|nolandlock|weak|off\n"
-	        "                            nolandlock: full, but a kernel may be without Landlock\n"
+	        "         --sandbox full|weak|off\n"
 	        "         --foreground       stay, and end as the program did\n"
 	        "       ut-keeper list [--json]\n"
 	        "       ut-keeper end ID\n"
-	        "       ut-keeper selftest [full|nolandlock|weak]   try to break out of the sandbox\n");
+	        "       ut-keeper selftest [full|weak]              try to break out of the sandbox\n");
 	exit(2);
 }
 
@@ -452,8 +456,7 @@ static int
 sandboxlevel(const char *t)
 {
 	static const struct { const char *name; int level; } l[] = {
-		{ "full", KEEPER_SANDBOX }, { "nolandlock", KEEPER_SANDBOX_NO_LANDLOCK },
-		{ "weak", KEEPER_SANDBOX_WEAK }, { "off", KEEPER_SANDBOX_OFF },
+		{ "full", KEEPER_SANDBOX }, { "weak", KEEPER_SANDBOX_WEAK }, { "off", KEEPER_SANDBOX_OFF },
 	};
 	size_t i;
 
@@ -804,6 +807,7 @@ selftest(int level)
 	if (s.fd >= 0)
 		kill(s.keeper, SIGKILL);
 	kill(-s.program, SIGKILL);
+	printf("its walls: %s\n", s.walls);
 	printf(bad ? "NOT GOOD\n" : "good: nothing was possible\n");
 	return bad != 0;
 }

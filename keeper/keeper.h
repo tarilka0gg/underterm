@@ -19,12 +19,12 @@ extern "C" {
 
 /* how much of the sandbox there has to be (sandbox.c) */
 enum {
-	KEEPER_SANDBOX,         /* all of it, or keeper_run fails before it reads a byte */
+	/* All of it, or keeper_run fails before it reads a byte. But a kernel may have no Landlock, or have it built in
+	 * and not switched on, as Proxmox' has: then the others stand without it. That is said once on stderr, and
+	 * in "walls" below */
+	KEEPER_SANDBOX,
 	KEEPER_SANDBOX_WEAK,    /* what this kernel lets it have, but the filter of system calls */
-	KEEPER_SANDBOX_OFF,     /* none: for a debugger or a sanitizer */
-	/* All of it, but a kernel that has no Landlock may be without. (Proxmox' has it built in and not switched on.)
-	 * The other walls let nothing through either, as far as the self-test can say; it is one wall less */
-	KEEPER_SANDBOX_NO_LANDLOCK
+	KEEPER_SANDBOX_OFF      /* none: for a debugger or a sanitizer */
 };
 
 /* A field that is 0 (or NULL) means its default. */
@@ -66,8 +66,9 @@ struct keeper_options {
  *   'X' u32 length, JSON {"status":0} or {"signal":9}: the program ended.
  *   'Q' (nothing else): hang up now.
  * What it reads, whenever any of it changes:
- *   'U' u32 length, JSON {"clients":2,"cols":120,"rows":40,"title":"..."}
+ *   'U' u32 length, JSON {"clients":2,"cols":120,"rows":40,"title":"...","walls":"namespaces landlock syscalls"}
  *       The title comes from the program: nobody may take it for more than text.
+ *       walls: what the sandbox is made of here; one that is missing is not named.
  */
 int keeper_run(const struct keeper_options *);
 

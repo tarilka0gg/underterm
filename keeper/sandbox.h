@@ -11,6 +11,9 @@
  */
 int sandbox_enter(int master, int parent, int level, int selftest);
 
+/* What it is made of here: "namespaces landlock syscalls" when it is all there. */
+const char *sandbox_walls(void);
+
 /* The name of the abstract socket the self-test tries to reach, made by the process that starts it. */
 #define SELFTEST_SOCKET "ut-keeper-selftest-%d"
 
