@@ -11,7 +11,9 @@
  *                            client until the program reads; and 1 MiB of answers
  *
  * So a client that does not read, or never stops sending, costs that and
- * holds up nobody else.
+ * holds up nobody else. Nor does one that asks for a lot of work: answers from
+ * the scrollback have COSTTIME in each turn of the loop, for all together, and
+ * a search looks at FINDCELLS cells, then the others have their turn.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -47,6 +49,8 @@ enum {
 	ROWSFULL = 4 << 20,      /* a ROWS message ends here */
 	MOSTROWS = 2000,
 	MOSTHITS = 1000,
+	MOSTFIND = 1000,         /* bytes of a text that is looked for */
+	FINDCELLS = 200000,      /* looked at in one turn: about 1 ms */
 	/* a session's size. (A page that is folded to nothing must not break
 	 * the whole scrollback into rows of one cell) */
 	LEASTCOLS = 20,
@@ -61,6 +65,7 @@ enum {
 #define LEAVETIME 5000          /* for one that is sent away to read why */
 #define READTIME 4              /* for the program's output, before the clients' turn */
 #define DRAINTIME 500           /* for what an ended program left in the terminal */
+#define COSTTIME 4              /* for ROWS and PICTURE in one turn, the clients of a turn together */
 #define EVENTTIME 50            /* between two events for a client */
 #define SIZETIME 5000           /* the size of one that left stays: it may be back at once */
 #define AFTERTIME 5000          /* after the end, for a client that asks for rows still */
@@ -88,6 +93,8 @@ typedef struct {
 	int ready;               /* it said HELLO */
 	int leaving;             /* nothing more is read from it, it goes when all is sent */
 	int toldend;             /* it had END: it may still ask, but that is all */
+	Find *find;              /* a search that is going on, */
+	uint32_t findnumber;     /* ... as the client calls it */
 	int held;                /* its next message has to wait: the kind, */
 	size_t heldsize;         /* ... and how long it is */
 	int eof;
@@ -152,6 +159,8 @@ static int over;                 /* the program ended (or the session is ended) 
 static char status[64];          /* ... END's JSON */
 static double overuntil;
 static int hurry;                /* ... and nobody is waited for */
+static double cost;              /* ms that answers took in this turn */
+static int turn;                 /* the client whose turn is first: the one after the last that had a costly answer */
 static int seen;                 /* a client was there to see the end */
 
 static int secret;               /* the terminal takes a line and does not show it: a password */
@@ -348,6 +357,7 @@ dropclient(Client *c, double t)
 		setfocus(c, 0);
 	close(c->fd);
 	shadow_free(c->shadow);
+	find_free(c->find);
 	free(c->in.p);
 	free(c->out.p);
 	memset(c, 0, sizeof(*c));
@@ -608,17 +618,17 @@ answerrows(Client *c, uint32_t epoch, uint32_t first, uint32_t count)
 	msg_end(&c->out, at);
 }
 
+/* What the search has found: all, or so far when the client looks for something else now. */
 static void
-answerfind(Client *c, uint32_t number, int flags, const char *text, size_t n)
+answerfind(Client *c)
 {
-	static Hit hits[MOSTHITS];
-	uint32_t total = 0;
+	const Hit *hits;
+	uint32_t total;
+	int i, found = find_hits(c->find, &hits, &total);
 	size_t at = msg_begin(&c->out, K_FOUND);
-	unsigned char *p;
-	int i, found = n ? frame_find(text, n, flags & 1, hits, MOSTHITS, &total) : 0;
+	unsigned char *p = buf_more(&c->out, 8 + 8 * (size_t)found);
 
-	p = buf_more(&c->out, 8 + 8 * (size_t)found);
-	put32(p, number);
+	put32(p, c->findnumber);
 	put32(p + 4, total);
 	for (i = 0, p += 8; i < found; i++, p += 8) {
 		put32(p, hits[i].row);
@@ -626,6 +636,30 @@ answerfind(Client *c, uint32_t number, int flags, const char *text, size_t n)
 		put16(p + 6, hits[i].cells);
 	}
 	msg_end(&c->out, at);
+	find_free(c->find);
+	c->find = NULL;
+}
+
+/* One of the searches goes on a little, the clients take turns. Whether there is still one. */
+static int
+search(void)
+{
+	static int next;
+	int i, k, it = 0, going = 0;
+
+	for (i = LEN(clients) - 1; i >= 0; i--) {
+		k = (next + i) % LEN(clients);
+		if (clients[k].fd >= 0 && clients[k].find)
+			it = k, going++;
+	}
+	if (!going)
+		return 0;
+	next = it + 1;
+	if (find_go(clients[it].find, FINDCELLS)) {
+		answerfind(&clients[it]);
+		going--;
+	}
+	return going > 0;
 }
 
 static const char *
@@ -644,6 +678,14 @@ ack(Client *c, uint32_t number, double t)
 	c->acked = number;
 	seen |= c->toldend && c->acked == c->sent;
 	return NULL;
+}
+
+/* This client had an answer that takes its time (t: when the turn began). */
+static void
+costly(const Client *c, double t)
+{
+	cost = ms() - t;
+	turn = (c - clients + 1) % LEN(clients);
 }
 
 /* One message. What is wrong with it, or NULL. */
@@ -676,6 +718,7 @@ message(Client *c, int kind, unsigned char *p, size_t n, double t)
 		if (n != 12)
 			break;
 		answerrows(c, get32(p), get32(p + 4), get32(p + 8));
+		costly(c, t);
 		return NULL;
 	case M_PING:
 		if (n != 4)
@@ -700,11 +743,15 @@ message(Client *c, int kind, unsigned char *p, size_t n, double t)
 		memcpy(buf_more(&c->out, 4), p, 4);
 		gr_picture(get32(p), &c->out);
 		msg_end(&c->out, at);
+		costly(c, t);
 		return NULL;
 	case M_FIND:
-		if (n < 5)
+		if (n < 5 || n > 5 + MOSTFIND)
 			break;
-		answerfind(c, get32(p), p[4], (char *)p + 5, n - 5);
+		if (c->find)
+			answerfind(c);
+		c->findnumber = get32(p);
+		c->find = find_new((char *)p + 5, n - 5, p[4] & 1, MOSTHITS);
 		return NULL;
 	default:
 		return "a message of no known kind";
@@ -722,6 +769,8 @@ mustwait(const Client *c, int kind, size_t n)
 	if (kind == M_INPUT || kind == M_PASTE)
 		return of && core_waiting() > INPUTFULL &&
 			n + (core_given() < of->end ? of->waiting : 0) > INPUTLITTLE;
+	if ((kind == M_ROWS || kind == M_PICTURE) && cost > COSTTIME)
+		return 1;
 	return kind != M_ACK && pending(c) > OUTFULL;
 }
 
@@ -1284,7 +1333,7 @@ loop(void)
 	struct pollfd p[2 + MOSTCLIENTS];
 	struct timespec ts;
 	double t, wait = 0, nobody = 0, nobodyat = 0;
-	int i, more = 0;
+	int i, k, first, more = 0;
 	Client *c;
 
 	for (;;) {
@@ -1328,14 +1377,18 @@ loop(void)
 			peers[i].read = peers[i].given;
 		if (core_waiting())
 			core_flush();
-		for (i = 0; i < LEN(clients); i++) {
-			c = &clients[i];
+		for (i = 0, first = turn; i < LEN(clients); i++) {
+			k = (first + i) % LEN(clients);
+			c = &clients[k];
 			/* (POLLHUP and POLLERR come unasked) */
-			if (c->fd >= 0 && !c->leaving && !c->held && !c->eof && p[2+i].revents & ~POLLOUT)
+			if (c->fd >= 0 && !c->leaving && !c->held && !c->eof && p[2+k].revents & ~POLLOUT)
 				listen_(c, t);
 			if (c->fd >= 0)
 				goon(c, t);
 		}
+		cost = 0; /* what waited for it can go on in the next turn */
+		if (search())
+			wait = 0;
 		if (!over && (more || p[0].revents & ~POLLOUT || (nobody && t >= nobodyat))) {
 			ssize_t r = core_read(READTIME, wanted(t), &more);
 
