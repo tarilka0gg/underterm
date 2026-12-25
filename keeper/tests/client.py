@@ -11,7 +11,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import unicodedata
 
 HELLO, INPUT, PASTE, RESIZE, ACK, ROWS, PING, FOCUS, PICTURE, FIND = range(1, 11)
 WELCOME, FRAME, KROWS, PONG, EVENT, KPICTURE, END, FOUND = range(0x81, 0x89)
@@ -37,10 +36,20 @@ def status(process, field):
     raise KeyError(field)
 
 
+def widths():
+    """The keeper's own table: which block of 128 characters a character is in, and what these blocks say."""
+    with open(os.path.join(HERE, "..", "gen", "width.h")) as f:
+        lists = [[int(n) for n in re.findall(r"\d+", part)] for part in re.findall(r"\{([\d,\s]+)\}", f.read())]
+    return lists[0], lists[1:]
+
+
+WIDTHBLOCK, WIDTHOF = widths()
+
+
 def width(char):
-    if unicodedata.combining(char) or unicodedata.category(char) in ("Mn", "Me", "Cf"):
-        return 0
-    return 2 if unicodedata.east_asian_width(char) in "WF" else 1
+    """The cells it takes; 0: it joins the one before."""
+    bits = WIDTHOF[WIDTHBLOCK[ord(char) >> 7]][ord(char) & 127]
+    return 0 if bits & 8 else bits & 3
 
 
 TOKEN = re.compile(
@@ -65,6 +74,7 @@ class Screen:
 
     def __init__(self):
         self.cols = self.rows = 0
+        self.pushes = False  # it has a scrollback of its own
         self.scrollback = []
         self.reset(0, 0)
 
@@ -116,10 +126,17 @@ class Screen:
                 raise Bad("a mark with nothing before it")
             old = self.cells[self.y][x]
             self.cells[self.y][x] = (old[0] + char, old[1], old[2])
+            if char == "\ufe0f" and x + 1 < self.cols and self.cells[self.y][x + 1][0] != "":  # an emoji of two cells
+                self.cells[self.y][x + 1] = ("", old[1], old[2])
+                self.x, self.wait = min(x + 2, self.cols - 1), x + 2 >= self.cols
             return
         if self.wait or self.x + w > self.cols:
             if self.y == self.rows - 1:
-                raise Bad("text goes on below the last row")
+                # a long line on its way into the scrollback: so it stays one line there
+                if not self.pushes or self.region:
+                    raise Bad("text goes on below the last row")
+                self.up(0, self.rows - 1, 1)
+                self.y -= 1
             self.x, self.y, self.wait = 0, self.y + 1, False
         self.cells[self.y][self.x] = (char, self.looks, self.link)
         if w == 2 and self.x + 1 < self.cols:
@@ -241,6 +258,7 @@ class Client:
         if hello:
             says = {"v": 1, "cid": self.cid, "cols": cols, "rows": rows, "cw": 9, "ch": 18, "write": True, "push": 0}
             says.update(more)
+            self.screen.pushes = says["push"] > 0
             self.send(HELLO, json.dumps(says).encode())
 
     def send(self, kind, payload=b""):
