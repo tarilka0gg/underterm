@@ -247,6 +247,7 @@ goeson(Line *l, int y, int rows, int cols)
 		return 0;
 	n = l[y+1];
 	return (e->mode & ATTR_WPAD) && e->u == ' ' && cols > 1 &&
+		!(e->mode & (ATTR_UNDERLINE | ATTR_REVERSE | ATTR_STRUCK)) &&
 		(n[0].mode & ATTR_WIDE) && (n[1].mode & ATTR_WDUMMY) &&
 		wcwidth(n[0].u) == 2 ? 2 : 1;
 }
