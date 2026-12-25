@@ -133,6 +133,26 @@ class Attached(unittest.TestCase):
                 late.same(inside)
                 n.same(inside)
 
+    def test_long_addresses(self):
+        """The longest that the core keeps for a link, of characters that need three times the room in a frame."""
+        with Session(size="80x24") as s, Nested(s) as n:
+            inside = s.client(80, 24)
+            for length, is_link in (694, 1), (1366, 1), (2083, 1), (2084, 0):
+                s.program.said("\r\n\033]8;;" + "\u0457" * (length // 2) + "a" * (length % 2) + "\033\\%d\033]8;;\033\\ bytes" % length)
+                inside.until(lambda c: any("%d bytes" % length in row for row in c.screen.text()))
+                address = inside.screen.cells[inside.screen.y][0][2]
+                self.assertEqual(len(address), is_link * (length // 2 * 6 + length % 2))
+                if length == 694:  # (the longer ones are none in this terminal, which has the same limit)
+                    n.same(inside)
+                n.outside.until(lambda c: c.screen.text() == inside.screen.text())
+
+    def test_a_thousand_marks_on_a_letter(self):
+        with Session(size="80x24") as s, Nested(s) as n:
+            inside = s.client(80, 24)
+            s.program.said("e" + "\u0301" * 1000 + " and more")
+            inside.until(lambda c: "and more" in "".join(c.screen.text()))
+            n.same(inside)
+
     def test_random_output(self):
         rand = random.Random(11)
         pieces = ("a", "漢", "\r\n", "\n", "\t", "\b", "xyz " * 9, "\033[%d;%dH", "\033[%dA", "\033[%dB", "\033[%dC", "\033[%dD", "\033[%dL", "\033[%dM",

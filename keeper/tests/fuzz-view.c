@@ -252,11 +252,18 @@ picture(Buf *b, uint32_t number)
 static void
 goodframe(Buf *b, int cols, int rows)
 {
-	int i, x;
+	int i, x, n;
 
 	for (i = pick(8); i > 0; i--) {
 		x = pick(cols);
 		buf_printf(b, "\033[%d;%dH\033[0;1;38;5;%um", 1 + pick(rows), x + 1, pick(256));
+		if (!pick(20)) { /* an address of 4096 bytes at most, each may be %XX */
+			buf_printf(b, "\033]8;;");
+			for (n = pick(4097); n > 0; n--)
+				buf_printf(b, "%%%02X", 0x80 + pick(128));
+			buf_printf(b, "\033\\a link\033]8;;\033\\");
+			x = x + 6 < cols ? x + 6 : cols - 1;
+		}
 		for (; x < cols - 1 && pick(8); x++)
 			buf_printf(b, "%c", ' ' + pick(95));
 		buf_printf(b, "\033[0m");

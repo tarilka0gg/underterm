@@ -14,7 +14,7 @@
 enum {
 	TEXTS = 0x110000,        /* a cell's text from here on is a place in texts[] */
 	MOSTTEXT = 256,          /* bytes of a cell's text: 32 characters at most */
-	MOSTLINK = 4096,         /* and of an address */
+	MOSTLINK = 3 * 4096,     /* and of an address: %XX for each byte of the longest that a frame can have */
 	MOSTPICTURES = 512,      /* at a time in the terminal, */
 	PLACEHOLDER = 0x10eeee,
 	EMOJI = 0xfe0f,          /* the mark that makes one two cells wide */
@@ -802,7 +802,7 @@ osc(const char *p, const char *e)
 	if (number(&p, e, &n))
 		return -1;
 	if (n == 8) {
-		if (e - p < 2 || p[0] != ';' || p[1] != ';' || e - p > MOSTLINK)
+		if (e - p < 2 || p[0] != ';' || p[1] != ';' || e - p > 2 + MOSTLINK)
 			return -1;
 		for (s = p += 2; s < e; s++) {
 			if (*s <= ' ' || *s > '~')
