@@ -30,7 +30,9 @@
 /* gstore.c: image cell x of a row as a client gets it, or a blank cell */
 void gr_clientcell(const Glyph *line, int x, Glyph *g);
 
-/* rows for a client's own scrollback in one frame, bytes */
+/* Rows for a client's own scrollback in one frame: so many if frames end early
+ * (it takes some ms to make them), else those that go into so many bytes. */
+#define PUSHROWS  1000
 #define PUSHBYTES (4 << 20)
 
 /* what can be seen of a cell's mode; what can be seen of a blank cell */
@@ -70,6 +72,7 @@ struct Shadow {
 	uint32_t epoch, top;      /* as the last frame said */
 	uint32_t pushed;          /* the first row that is not in the client's scrollback */
 	int first;                /* ... which is empty so far */
+	int from;                 /* the row the next frame begins with, if the last one ended early */
 	int cx, cy;               /* its cursor */
 	uint mode;
 	int kbd[2], shape;
@@ -92,6 +95,7 @@ size_t framemost;
 typedef struct {
 	uint32_t left;            /* so many are left out */
 	int history;              /* rows before the screen, with the one that says so */
+	int done;                 /* so many of them are in the client's scrollback now */
 } Way;
 
 /* Rows being made, for all shadows. want[y] is what row y becomes; NULL: it stays. */
@@ -713,6 +717,8 @@ putrow(Pen *p, Row *r, Row *w, int y, int carry, int on, int new, int lowok)
 			putcsi(p->b, "", 2 + k, -1, "X");
 			if (k)
 				setempty(&o[x+2], p->bg);
+			if (x + 2 + k == cols)
+				r->up = 0;
 		}
 		doubt = putcell(p, &n[x]);
 		waits = x == last;
@@ -874,7 +880,7 @@ newscreen(Shadow *s)
 	}
 	for (y = 0; y < s->rows; y++)
 		blankrow(&s->row[y], s->cols);
-	s->alt = s->cx = s->cy = 0;
+	s->alt = s->cx = s->cy = s->from = 0;
 	s->first = 1;
 	s->mode = 0;
 	s->kbd[0] = s->kbd[1] = 0;
@@ -1024,21 +1030,62 @@ goeson(const Row *w, const Cell *c)
 		1 : w->on;
 }
 
-/* The first rows of the way take the place of those the client shows. Then
- * its screen is full, and each row more moves it up. Returns whether it ended
- * before all was done. */
+/*
+ * Row y of the client becomes row y of the way, if it is not that yet, and the
+ * way to the next row is made if there has to be one and the client's marks do
+ * not say so already. next: what follows the last row; NULL: nobody asks.
+ * carry as in putrow.
+ */
 static int
-putrows(Pen *p, Shadow *s, const Way *q, int notop, size_t most)
+putone(Pen *p, Shadow *s, const Way *q, int y, int carry, const Row *next, int notop)
 {
-	int cols = s->cols, rows = s->rows, y, i, on, new, carry = 0, before, clear;
-	Row *r, *w, *next = NULL, **want = work.want, t;
+	Row *r = &s->row[y], **want = work.want, *w = want[y] ? want[y] : r;
+	int cols = s->cols, on, new, before, clear;
+
+	if (y + 1 < s->rows)
+		next = want[y+1] ? want[y+1] : &r[1];
+	on = next ? goeson(w, next->c) : 0;
+	/* does the row above go on in this one? (of the one above the screen nobody asks without a scrollback) */
+	if (y > 0)
+		before = goeson(want[y-1] ? want[y-1] : &r[-1], w->c);
+	else
+		before = !notop || (!q->left && q->history < term.histn && HLINE(-q->history - 1)[cols-1].mode & ATTR_WRAP);
+	/* a mark that must go */
+	clear = (r->low && !before && !carry) || (r->up && !w->on);
+	/* the way to the next row has to be made: a mark is not there, or
+	 * says the wrong thing of the last cell */
+	new = on && (y + 1 == s->rows || (r->up != on && r->up != w->on) || !r[1].low || !r[1].hash);
+	if (w == r) {
+		if (!carry && !new && !clear)
+			return 0;
+		makerow(w = &work.row[y], wayrow(q, y), cols);
+	}
+	want[y] = NULL;
+	return putrow(p, r, w, y, carry, on, new, before);
+}
+
+/*
+ * The first rows of the way take the place of those the client shows. Then
+ * its screen is full, and each row more moves it up.
+ *
+ * most: with so many bytes, or PUSHROWS rows for the client's scrollback, it
+ * is enough for one frame. Returns whether it ended so, before all was done.
+ * The next one begins with the row where this one ended, or those further
+ * down would never have their turn while everything changes all the time.
+ */
+static int
+putrows(Pen *p, Shadow *s, Way *q, int notop, size_t most)
+{
+	int cols = s->cols, rows = s->rows, y, i, carry = 0, joined = 0;
+	size_t begin;
+	Row *r, *w, *next = NULL, t;
 	const Glyph *l;
 
 	for (y = 0; y < rows; y++) {
 		r = &s->row[y];
 		w = &work.row[y];
 		l = wayrow(q, y);
-		want[y] = NULL;
+		work.want[y] = NULL;
 		if (r->hash && r->rawok && !memcmp(r->raw, l, cols * sizeof(Glyph)))
 			continue;
 		makerow(w, l, cols);
@@ -1048,37 +1095,42 @@ putrows(Pen *p, Shadow *s, const Way *q, int notop, size_t most)
 			r->rawok = w->rawok;
 			continue;
 		}
-		want[y] = w;
+		work.want[y] = w;
 	}
 	if (q->history)
 		makerow(next = &work.spare[0], wayrow(q, rows), cols);
 	else
 		moverows(p, s, notop);
-	/* does the row above the screen go on in it? (nobody asks without a scrollback) */
-	before = !notop || (!q->left && q->history < term.histn && HLINE(-q->history - 1)[cols-1].mode & ATTR_WRAP);
-	for (y = 0; y < rows; y++, before = on) {
-		if (p->b->n > most && !carry && !q->history)
+	begin = p->b->n;
+	for (i = 0, y = s->from; i < rows; i++, y = y + 1 < rows ? y + 1 : 0) {
+		/* (within a long line too, but not before two of its rows
+		 * are joined, or it would never be done) */
+		if (p->b->n > MAX(most, begin) && (!carry || joined)) {
+			if (carry) /* it went not on after all */
+				s->row[y-1].up = 0;
+			s->from = y;
 			return 1;
-		r = &s->row[y];
-		w = want[y] ? want[y] : r;
-		on = 0;
-		if (y + 1 < rows)
-			on = goeson(w, want[y+1] ? want[y+1]->c : r[1].c);
-		else if (next)
-			on = goeson(w, next->c);
-		/* a mark that must go */
-		clear = (r->low && !before && !carry) || (r->up && !w->on);
-		/* the way to the next row has to be made: a mark is not there, or
-		 * says the wrong thing of the last cell */
-		new = on && (y + 1 == rows || (r->up != on && r->up != w->on) || !r[1].low || !r[1].hash);
-		if (w == r) {
-			if (!carry && !new && !clear)
-				continue;
-			makerow(w = &work.row[y], wayrow(q, y), cols);
 		}
-		carry = putrow(p, r, w, y, carry, on, new, before);
+		joined |= carry;
+		carry = putone(p, s, q, y, carry, i + 1 < rows ? NULL : next, notop);
 	}
+	if (s->from) {
+		/* the last one can go on in the first one; and what follows the screen comes after its last row */
+		for (y = s->from; carry && y < rows; y++)
+			carry = putone(p, s, q, y, carry, next, notop);
+		if (next && !carry)
+			carry = putone(p, s, q, rows - 1, 0, next, notop);
+		s->from = 0;
+	}
+	r = &s->row[rows-1];
 	for (i = 0; i < q->history; i++) {
+		/* (the row that says how many are left out is not the last one) */
+		if (most != SIZE_MAX && i > (q->left != 0) && (i >= PUSHROWS || p->b->n > most)) {
+			if (carry)
+				r->up = 0;
+			q->done = i;
+			return 1;
+		}
 		w = next;
 		next = NULL;
 		if (i + 1 < q->history)
@@ -1091,7 +1143,6 @@ putrows(Pen *p, Shadow *s, const Way *q, int notop, size_t most)
 			if (p->x == cols)
 				p->x = -1;
 		}
-		r = &s->row[rows-1];
 		t = s->row[0];
 		memmove(&s->row[0], &s->row[1], (rows - 1) * sizeof(*r));
 		*r = t;
@@ -1101,6 +1152,7 @@ putrows(Pen *p, Shadow *s, const Way *q, int notop, size_t most)
 			r->hash = 0;
 		carry = putrow(p, r, w, rows - 1, carry, next ? goeson(w, next->c) : 0, 1, 1);
 	}
+	q->done = i;
 	return 0;
 }
 
@@ -1192,7 +1244,6 @@ frame_make(Shadow *s, int push, Buf *out, FrameInfo *fi)
 	/* (a scrollback of the client's own cannot be changed, only begun anew) */
 	fi->full = !s->known || s->cols != term.col || s->rows != term.row ||
 		(push > 0 && s->epoch != term.epoch);
-	differs = fi->full || s->epoch != term.epoch || s->top != term.gone;
 	workspace();
 	if (fi->full)
 		newscreen(s);
@@ -1215,13 +1266,21 @@ frame_make(Shadow *s, int push, Buf *out, FrameInfo *fi)
 	}
 	if (push > 0 && !alt) {
 		since = s->first ? term.gone : term.gone - s->pushed;
-		q.history = mostrows(MIN(since, (uint32_t)MIN(push, term.histn)));
+		q.history = MIN(since, (uint32_t)MIN(push, term.histn));
+		if (!framemost)
+			q.history = mostrows(q.history);
 		q.left = since - q.history;
 		q.history += q.left != 0;
-		s->pushed = term.gone;
-		s->first = 0;
 	}
 	fi->more = putrows(&p, s, &q, push > 0 && !alt, framemost ? begin + framemost : SIZE_MAX);
+	if (push > 0 && !alt && (q.done || !fi->more)) {
+		s->pushed = term.gone - (q.history - q.done);
+		s->first = 0;
+	}
+	/* the first row that is not in the client's own scrollback (yet) */
+	if (push > 0)
+		fi->top = s->first ? term.gone - MIN(push, term.histn) : s->pushed;
+	differs = fi->full || s->epoch != fi->epoch || s->top != fi->top;
 	plain(&p);
 	putmodes(s, out);
 	moveto(&p, term.c.y, term.c.x);
@@ -1230,8 +1289,8 @@ frame_make(Shadow *s, int push, Buf *out, FrameInfo *fi)
 	s->mode = front.mode;
 	s->cx = p.x;
 	s->cy = p.y;
-	s->epoch = term.epoch;
-	s->top = term.gone;
+	s->epoch = fi->epoch;
+	s->top = fi->top;
 	s->known = 1;
 	return differs || out->n != begin;
 }

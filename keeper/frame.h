@@ -12,7 +12,7 @@
 typedef struct { unsigned char *p; size_t n, cap; } Buf;            /* grows */
 typedef struct Shadow Shadow;                                        /* what one client shows */
 typedef struct {
-	uint32_t epoch, top;      /* section 5 */
+	uint32_t epoch, top;      /* section 5; with push: the first row that is not in the client's own scrollback */
 	uint16_t cols, rows;
 	uint8_t  alt;             /* the alternate screen is shown */
 	uint8_t  full;            /* made from nothing: the client resets first */
@@ -57,8 +57,10 @@ void find_free(Find *);
 /* ---- besides the contract ---- */
 
 /* A frame ends after the row with which it has this many bytes, the next one goes on from there with what is on the
- * screen by then. So on a slow line a large picture does not hold up what comes after it. 0: frames have no such end.
- * (Rows for a scrollback of the client's own are not cut; of those one frame has 4 MiB at most, the others are left out.) */
+ * screen by then. So on a slow line a large picture does not hold up what comes after it. Rows for a scrollback of the
+ * client's own come 1000 at most in a frame then.
+ * 0: frames have no such end. Of rows for a client's scrollback one frame has 4 MiB at most then, the older ones are left
+ * out. */
 extern size_t framemost;
 
 void buf_add(Buf *, const void *, size_t);

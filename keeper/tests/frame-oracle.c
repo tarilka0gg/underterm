@@ -61,7 +61,6 @@ static unsigned long long frames, bytes, fed, cut;
  * between how many were left out. */
 static struct { uint32_t row, left; } *held;
 static int nheld, capheld, nothingheld;
-static int justheld; /* ... of them in the frame just made */
 static uint32_t pushed;
 
 /* A cell as it is seen, told apart from frame.c's own idea of it. */
@@ -220,28 +219,33 @@ marksame(const char *when, const char *what, int y, const Glyph *a, const Glyph 
 	}
 }
 
-/* What the frame just made has to have added to the client's scrollback. */
+/* What the frame just made has to have added to the client's scrollback: the
+ * rows before fi->top. One that ended early has only some of them, or none. */
 static void
 hold(const FrameInfo *fi, int push)
 {
-	uint32_t since, n, r;
+	uint32_t since, n, r, was;
 
-	justheld = 0;
 	if (fi->full)
 		nheld = 0, nothingheld = 1;
-	if (!push || fi->alt)
-		return;
 	since = nothingheld ? term.gone : term.gone - pushed;
 	n = MIN(since, MIN(push, term.histn));
+	was = nothingheld ? term.gone - MIN(push, term.histn) : pushed;
+	if (!push || fi->alt || (fi->more && fi->top == was)) {
+		if (fi->top != (push ? was : term.gone))
+			fail("a frame says %u rows are above, not %u", fi->top, push ? was : term.gone);
+		return;
+	}
+	if (fi->more ? fi->top - (term.gone - n) > MIN(n, 1000) : fi->top != term.gone)
+		fail("a frame says %u rows are above: %u of %u wanted", fi->top, n, term.gone);
 	if (nheld + n + 1 > capheld)
 		held = xrealloc(held, (capheld = 2 * (nheld + n + 1)) * sizeof(*held));
 	if (since > n)
 		held[nheld].row = 0, held[nheld++].left = since - n;
-	for (r = term.gone - n; r != term.gone; r++)
+	for (r = term.gone - n; r != fi->top; r++)
 		held[nheld].row = r, held[nheld++].left = 0;
-	pushed = term.gone;
+	pushed = fi->top;
 	nothingheld = 0;
-	justheld = since > 0;
 }
 
 /*
@@ -450,8 +454,6 @@ compare(int seed, int nframe, int push, const FrameInfo *fi, int all)
 	cl_size(&cols, &rows);
 	if (cols != term.col || rows != term.row)
 		fail("%s: size %dx%d", when, cols, rows);
-	if (fi->more && justheld)
-		fail("%s: cut while rows were pushed", when);
 	if ((bad = cl_unclean()))
 		fail("%s: %s", when, bad);
 	if (cl_alt() != (IS_SET(MODE_ALTSCREEN) != 0))
@@ -478,8 +480,6 @@ compare(int seed, int nframe, int push, const FrameInfo *fi, int all)
 			fail("%s: colour %d is %06x, client %06x", when, i, front.palette[from], f->palette[i]);
 	}
 	if (!push)
-		return;
-	if (fi->more)
 		return;
 	if (cl_histn() != MIN(nheld, HISTSIZE))
 		fail("%s: %d rows in the client's scrollback, not %d", when, cl_histn(), nheld);
@@ -745,7 +745,7 @@ oneframe(Shadow *s, int seed, int *nframe, int push, int ended)
 	const char *bad;
 	FrameInfo fi;
 	size_t at;
-	int k, n;
+	int k, n, cuts = 0;
 
 again:
 	out.n = 0;
@@ -753,8 +753,8 @@ again:
 	++*nframe;
 	if (fi.cols != term.col || fi.rows != term.row || fi.alt != (IS_SET(MODE_ALTSCREEN) != 0))
 		fail("seed %d frame %d: its header", seed, *nframe);
-	if (fi.epoch != term.epoch || fi.top != term.gone)
-		fail("seed %d frame %d: numbers in its header", seed, *nframe);
+	if (fi.epoch != term.epoch)
+		fail("seed %d frame %d: the epoch in its header", seed, *nframe);
 	if (!k && out.n)
 		fail("seed %d frame %d: text, but nothing differs", seed, *nframe);
 	buf_add(&out, "", 1);
@@ -776,10 +776,13 @@ again:
 	if (getenv("SHOW"))
 		fprintf(stderr, "frame %d: %dx%d gone %u histn %d epoch %u alt %d full %d, held %d, client %d\n",
 		        *nframe, term.col, term.row, term.gone, term.histn, term.epoch, fi.alt, fi.full, nheld, cl_histn());
-	compare(seed, *nframe, push, &fi, ended);
+	compare(seed, *nframe, push, &fi, ended && !fi.more);
 	/* the rest at once, or some time later */
-	if (fi.more && (ended || pick(2)))
+	if (fi.more && (ended || pick(2))) {
+		if (++cuts > 3 * term.row + term.histn + 10)
+			fail("seed %d frame %d: it is never done", seed, *nframe);
 		goto again;
+	}
 }
 
 /* A new session. (tnew is not made to be called twice: hline would take rows
@@ -807,7 +810,7 @@ random_(int seed)
 	for (i = 0; i < 8; i++)
 		rnd();
 	begin(2 + pick(seed % 3 ? 120 : 12), 1 + pick(seed % 5 ? 40 : 6));
-	framemost = seed % 4 || dump ? 0 : 1 + pick(3000);
+	framemost = seed % 4 > 1 || dump ? 0 : 1 + pick(3000);
 	push = seed % 2 ? 0 : 1 + pick(60);
 	s = shadow_new();
 	steps = 20 + pick(60);
@@ -859,7 +862,7 @@ recording(const char *name, int seed)
 	for (i = 0; i < 8; i++)
 		rnd();
 	push = seed % 2 ? 0 : 1 + pick(200);
-	framemost = 0;
+	framemost = seed % 4 > 1 || dump ? 0 : 1 + pick(60000);
 	if (hostile)
 		hostile = 1 << (2 + pick(12));
 	begin(cols, rows);
@@ -945,6 +948,97 @@ toolarge(int kind)
 	shadow_free(sh);
 }
 
+/*
+ * A long history comes in slices, so that nobody else waits: 1000 rows at
+ * most and about so many bytes in each. One line without an end is a part of
+ * it, there is no good place to cut that.
+ */
+static void
+slices(size_t most)
+{
+	char when[40];
+	int i, y, n, frames = 0, rows = 0, was;
+	Shadow *sh = shadow_new();
+	FrameInfo fi;
+
+	begin(172, 43);
+	for (i = 0; i < 3000; i++) {
+		char s[200];
+
+		n = sprintf(s, "%d %.*s\r\n", i, i % 150, "a row of a long history, and it is not always as long as the one before it, "
+			"but sometimes it is quite long and then it takes many bytes to write it, so what");
+		feed(s, n);
+	}
+	for (i = 0; i < 3000 * 172; i++)
+		feed(&"0123456789 without an end "[i % 26], 1);
+	feed("\r\nthe last\r\n", 12);
+	framemost = most;
+	do {
+		out.n = 0;
+		frame_make(sh, INT_MAX, &out, &fi);
+		if (fi.full)
+			cl_new(fi.cols, fi.rows), cl_write("", 0);
+		if (cl_write((char *)out.p, out.n) != (int)out.n)
+			fail("slices: not taken");
+		was = rows;
+		rows = cl_histn();
+		snprintf(when, sizeof(when), "slices of %zu, frame %d", most, ++frames);
+		/* (one that has no row for the scrollback wrote one of the screen) */
+		if (rows - was > 1000 || (fi.more && rows <= was && out.n <= most) || out.n > most + 172 + 2000 ||
+		    frames > (int)term.gone + term.row + 2)
+			fail("%s: %d rows, %zu bytes", when, rows - was, out.n);
+		if (fi.top != (uint32_t)rows || (!fi.more && rows != (int)term.gone))
+			fail("%s: %u rows above the screen, %d in the scrollback, more %d", when, fi.top, rows, fi.more);
+	} while (fi.more);
+	for (y = -rows; y < term.row; y++) {
+		const Glyph *l = HLINE(y);
+
+		rowsame(when, "row", y, l, cl_row(y));
+		if (y + 1 < term.row)
+			marksame(when, "row", y, l, cl_row(y), HLINE(y + 1));
+	}
+	printf("a history of %d rows in %d slices of %zu bytes\n", rows, frames, most);
+	framemost = 0;
+	shadow_free(sh);
+}
+
+/* While everything changes all the time and frames end early, each row has its turn. */
+static void
+film(size_t most)
+{
+	Shadow *sh = shadow_new();
+	int t, x, y, n, oldest = 0;
+	FrameInfo fi;
+	char s[64];
+
+	begin(100, 40);
+	framemost = most;
+	for (t = 0; t < 1000; t++) {
+		feed("\033[H", 3);
+		for (y = 0; y < 40; y++) {
+			n = sprintf(s, "\033[%dH", y + 1);
+			feed(s, n);
+			for (x = 0; x < 50; x++)
+				feed(s, sprintf(s, "\033[38;5;%dm%02d", (x + y + t) % 256, t / (x < 5 ? 100 : 1) % 100));
+		}
+		out.n = 0;
+		frame_make(sh, 0, &out, &fi);
+		if (fi.full)
+			cl_new(fi.cols, fi.rows);
+		cl_write((char *)out.p, out.n);
+		for (y = 0; y < 40 && t >= 100; y++) {
+			const Glyph *l = cl_row(y);
+
+			oldest = MAX(oldest, t - ((l[0].u - '0') * 1000 + (l[1].u - '0') * 100 + (l[98].u - '0') * 10 + l[99].u - '0'));
+		}
+	}
+	printf("a film with frames of %zu bytes: no row is older than %d pictures\n", most, oldest);
+	if (oldest > (int)(40 * 700 / most) + 2)
+		fail("some rows of a film do not have their turn");
+	framemost = 0;
+	shadow_free(sh);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -962,6 +1056,13 @@ main(int argc, char **argv)
 	hostile = argc > 3 && !strcmp(argv[3], "hostile");
 	for (i = 0; i < 3 && argc <= 3; i++)
 		toolarge(i);
+	if (argc <= 3) {
+		slices(1);
+		slices(30000);
+		slices(10000000);
+		film(5000);
+		film(1);
+	}
 	for (i = 0; i < n; i++) {
 		if (argc > 4)
 			recording(argv[4 + i % (argc - 4)], first + i);
