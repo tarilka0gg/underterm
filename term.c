@@ -4644,6 +4644,8 @@ check_control_code:
 				Glyph keep = *b;
 				int x = term.c.x;
 				tsetchar(' ', &keep, x, term.c.y);
+				/* (a half left alone at x made it clear b) */
+				*b = keep;
 				b->mode |= ATTR_WIDE;
 				term.line[term.c.y][x].u = '\0';
 				term.line[term.c.y][x].mode = ATTR_WDUMMY;

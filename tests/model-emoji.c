@@ -62,6 +62,8 @@ int main(void) {
 	expect("❤️ at the edge", (term.line[0][8].mode & ATTR_WIDE) && term.line[0][9].mode == ATTR_WDUMMY);
 	put("\033[1;10H\xe2\x98\xba\xef\xb8\x8f");          /* in the last column: no room, as it was */
 	expect("last column unchanged", !(term.line[0][9].mode & ATTR_WIDE));
+	put("\033[2;1H\033[1K\033[2;4H\xe6\x97\xa5\033[2;4H\033[1K\033[2;4H\xe2\x9d\xa4\xef\xb8\x8f"); /* over half a wide one */
+	expect("❤️ over half a wide character", term.line[1][3].u == 0x2764 && (term.line[1][3].mode & ATTR_WIDE));
 	if (!fails) puts("model-emoji: text-style emoji with U+FE0F take two cells");
 	return fails != 0;
 }
