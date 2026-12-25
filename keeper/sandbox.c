@@ -432,7 +432,8 @@ sandbox_enter(int master, int parent, int level, int selftest)
 	if (level == KEEPER_SANDBOX_OFF)
 		return 0;
 	if (selftest) {
-		root = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		if ((root = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0)
+			return fail("/");
 		breakoutchild("before (what an ordinary process of this user can do):", master, root, up);
 	}
 	if (!emptyroot())

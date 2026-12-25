@@ -16,7 +16,7 @@ buf_more(Buf *b, size_t n)
 	unsigned char *p;
 	size_t cap;
 
-	if (b->cap - b->n < n) {
+	if (!b->p || b->cap - b->n < n) {
 		cap = b->cap * 2 > b->n + n ? b->cap * 2 : b->n + n + 256;
 		if (!(p = realloc(b->p, cap))) {
 			if (write(2, "keeper: out of memory\n", 22) < 0)
