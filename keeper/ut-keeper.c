@@ -275,7 +275,8 @@ arrive(int listener)
 		return;
 	}
 	/* one of ours, which says at once what it wants */
-	if (recv(fd, &byte, 1, 0) != 1 || (byte != 'L' && byte != 'Z')) {
+	if (poll(&(struct pollfd){ fd, POLLIN, 0 }, 1, 500) != 1 || recv(fd, &byte, 1, MSG_DONTWAIT) != 1 ||
+	    (byte != 'L' && byte != 'Z')) {
 		close(fd);
 		return;
 	}
@@ -357,8 +358,10 @@ endprogram(double t)
 		tell('Q', NULL, -1);
 		close(s.master);
 		s.master = -1;
-		kill(-s.program, SIGHUP);
-		kill(-s.program, SIGCONT);
+		if (!s.ended) { /* (else the number may be somebody else's by now) */
+			kill(-s.program, SIGHUP);
+			kill(-s.program, SIGCONT);
+		}
 	}
 	if (s.ending == 1 && !s.ended && t >= s.endby) {
 		s.ending = 2;

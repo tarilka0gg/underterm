@@ -117,8 +117,11 @@ sendall(int fd, const void *p, size_t n)
 	ssize_t r;
 
 	for (; n > 0; p = (const char *)p + r, n -= r) {
-		if ((r = send(fd, p, n, MSG_NOSIGNAL)) <= 0)
+		if ((r = send(fd, p, n, MSG_NOSIGNAL)) <= 0) {
+			if (errno == EPIPE)
+				return; /* the session ended: reading tells */
 			die("send");
+		}
 	}
 }
 

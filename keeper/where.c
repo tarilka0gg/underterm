@@ -13,6 +13,8 @@
 
 #include "where.h"
 
+#define MOSTANSWER (16 << 10) /* (the command alone may be 7 KB) */
+
 const char *
 where_dir(void)
 {
@@ -178,8 +180,8 @@ where_ask(const char *path, int what)
 	if (fd < 0)
 		return NULL;
 	if (send(fd, &byte, 1, MSG_NOSIGNAL) == 1) {
-		s = malloc(8192);
-		while (s && n < 8191 && poll(&p, 1, wait) > 0 && (r = read(fd, s + n, 8191 - n)) > 0)
+		s = malloc(MOSTANSWER);
+		while (s && n < MOSTANSWER - 1 && poll(&p, 1, wait) > 0 && (r = read(fd, s + n, MOSTANSWER - 1 - n)) > 0)
 			n += r;
 		if (s)
 			s[n] = '\0';

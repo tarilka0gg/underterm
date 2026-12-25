@@ -533,9 +533,11 @@ core_rows(uint32_t *epoch, uint32_t *oldest, uint32_t *end)
 void
 core_prepare(void)
 {
-	/* for the width of characters and their lower case */
+	/* a search needs to know lower case, and the numbers in messages have
+	 * points, whatever the parent's locale is */
 	if (!setlocale(LC_CTYPE, "C.UTF-8") && !setlocale(LC_CTYPE, "en_US.UTF-8"))
 		setlocale(LC_CTYPE, "");
+	setlocale(LC_NUMERIC, "C");
 }
 
 void

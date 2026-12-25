@@ -1075,8 +1075,9 @@ parse(Command *c, const char *s, size_t n)
 			at++;
 			continue;
 		}
-		key = s[at++];
-		if (!isalpha(key) || at >= n || s[at++] != '=')
+		key = (uchar)s[at++];
+		/* (in some locales there are letters above 127) */
+		if (key > 127 || !isalpha(key) || at >= n || s[at++] != '=')
 			return -1;
 		if (strchr("atode", key)) {
 			if (at >= n || !isalpha((uchar)s[at]))
