@@ -776,12 +776,21 @@ mustwait(const Client *c, int kind, size_t n)
 {
 	const Peer *of = c->peer;
 
-	if (isinput(kind))
+	switch (kind) {
+	case M_INPUT:
+	case M_PASTE:
 		return of && !over && core_waiting() > INPUTFULL &&
 			n + (core_given() < of->end ? of->waiting : 0) > INPUTLITTLE;
-	if ((kind == M_ROWS || kind == M_PICTURE) && cost > COSTTIME)
-		return 1;
-	return kind != M_ACK && pending(c) > OUTFULL;
+	case M_ROWS:
+	case M_PICTURE:
+		if (cost > COSTTIME)
+			return 1;
+		/* fallthrough */
+	case M_FIND:
+	case M_PING:
+		return pending(c) > OUTFULL;
+	}
+	return 0; /* it has no answer */
 }
 
 /* Whether this client has something that could go on now. */
@@ -1019,7 +1028,7 @@ mayframe(Client *c, double t, int more, double *wait)
 }
 
 static void
-sendframe(Client *c, double t, int more)
+sendframe(Client *c, double t, int more, size_t cut)
 {
 	uint32_t written = c->peer ? c->peer->read : 0, settled = c->peer ? c->peer->settled : 0;
 	size_t at = msg_begin(&c->out, K_FRAME), head = c->out.n;
@@ -1029,6 +1038,7 @@ sendframe(Client *c, double t, int more)
 
 	if (!c->sent && c->push && c->has)
 		core_resume(c->shadow, c->epoch, c->top);
+	framemost = cut;
 	for (tries = 0;; tries++) {
 		c->out.n = head;
 		buf_more(&c->out, FRAMEHEAD);
@@ -1044,7 +1054,11 @@ sendframe(Client *c, double t, int more)
 		}
 		core_droplinks();
 	}
-	c->dirty = 0;
+	if ((c->dirty = fi.more)) {
+		/* a key's echo may be in the rows that are not told yet */
+		written = c->written;
+		settled = c->settled;
+	}
 	if (!differs && settled == c->settled && secret == c->secret && c->sent) {
 		c->out.n = at;
 		return;
@@ -1058,7 +1072,7 @@ sendframe(Client *c, double t, int more)
 	put32(p + 20, fi.top);
 	put16(p + 24, fi.cols);
 	put16(p + 26, fi.rows);
-	p[28] = (fi.alt ? FRAME_ALT : 0) | (more ? FRAME_MORE : 0) | (secret ? FRAME_SECRET : 0);
+	p[28] = (fi.alt ? FRAME_ALT : 0) | (more || fi.more ? FRAME_MORE : 0) | (secret ? FRAME_SECRET : 0);
 	p[29] = p[30] = p[31] = 0;
 	msg_end(&c->out, at);
 	c->sent++;
@@ -1078,7 +1092,7 @@ tellend(Client *c, double t)
 {
 	size_t at;
 
-	sendframe(c, t, 0);
+	sendframe(c, t, 0, 0);
 	if (c->leaving)
 		return;
 	at = msg_begin(&c->out, K_END);
@@ -1318,7 +1332,7 @@ talk(Client *c, double t, int more, double *wait)
 		events(c, t, wait);
 		sendout(c->fd, &c->out, &c->off, &broken);
 		if (!broken && mayframe(c, t, more, wait))
-			sendframe(c, t, more);
+			sendframe(c, t, more, opt.cut);
 	}
 	if (!broken)
 		sendout(c->fd, &c->out, &c->off, &broken);

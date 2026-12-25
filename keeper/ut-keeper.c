@@ -426,6 +426,7 @@ usage(void)
 	        "         --history N        ... and its rows at most (500000)\n"
 	        "         --picture-bytes N  memory for pictures (67108864)\n"
 	        "         --pace N,MS,P      frames on the way at most, ms between them, or P %% of the round trip (2,8,50)\n"
+	        "         --cut BYTES        a frame ends after so many, the next one goes on (0: never)\n"
 	        "         --term NAME        TERM for the program (xterm-256color)\n"
 	        "         --sandbox full|weak|off\n"
 	        "         --foreground       stay, and end as the program did\n"
@@ -534,6 +535,8 @@ new(int argc, char **argv)
 			opt.histrows = count(v);
 		else if (!strcmp(a, "--history-bytes"))
 			opt.histbytes = count(v);
+		else if (!strcmp(a, "--cut"))
+			opt.cut = count(v);
 		else if (!strcmp(a, "--picture-bytes"))
 			opt.picturebytes = count(v);
 		else if (!strcmp(a, "--pace") && sscanf(v, "%d,%d,%d", &opt.ahead, &opt.interval, &opt.roundtrip) == 3)

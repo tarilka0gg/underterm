@@ -9,9 +9,11 @@ process, the good client and one that comes now must show the same, and the prog
 
 import os
 import random
+import select
 import struct
 import sys
 import time
+import traceback
 import zlib
 from base64 import b64encode
 
@@ -148,6 +150,8 @@ def play(seed, seconds):
         keeper = s.keeper()
         good = s.client(cols, rows, push=rand.choice((0, 0, 50)))
         others, deaf = [], 0  # deaf: so long the program reads nothing
+        good.sock.settimeout(10)
+        given = []  # what the good client sent and no frame said that the program got: a good one keeps to 1 MiB
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             s.program.sock.setblocking(False)
@@ -170,8 +174,10 @@ def play(seed, seconds):
             if rand.random() < 0.1:
                 good.type(rand.choice(("x", "\r", "\3", "")) or "y")
             if rand.random() < 0.02:
-                good.sock.settimeout(20)
-                good.paste("p\033[201~q\n" * rand.randrange(rand.choice((200, 80000))))
+                text = "p\033[201~q\n" * rand.randrange(rand.choice((200, 80000)))
+                given = [(serial, size) for serial, size in given if serial > good.written]
+                if sum(size for _, size in given) + len(text) < 1 << 20:
+                    given.append((good.paste(text), len(text)))
             if len(others) < 6 and rand.random() < 0.3:
                 c = Client(s.view if rand.random() < 0.3 else s.path, cols, rows, hello=rand.random() < 0.8, ack=rand.random() < 0.5)
                 c.reads = rand.random() < 0.7
@@ -191,9 +197,18 @@ def play(seed, seconds):
                 raise AssertionError("the good client was thrown out: %s" % good.error)
         for c in others:
             c.sock.close()
-        # all is quiet: what is left of a sequence ends, and the program is the test's again
+        # all is quiet: what is left of a sequence ends, and the program is the test's again. (It may have a lot to tell
+        # from the time when nobody listened)
+        last = b"\x18\033\\\033[?2026l"
+        while last:
+            hears, takes, _ = select.select([s.program.sock], [s.program.sock], [], 20)
+            if not hears and not takes:
+                raise AssertionError("the program stands still")
+            if hears:
+                s.program.sock.recv(1 << 20)
+            if takes:
+                last = last[s.program.sock.send(last) :]
         s.program.sock.settimeout(20)
-        s.program.print(b"\x18\033\\\033[?2026l")
         while time.monotonic() < end + 60:
             s.program.heard = b""
             s.program.print(b"\033[5n")
@@ -229,8 +244,8 @@ def main():
     while time.monotonic() < end:
         try:
             n, b, m = play(seed, min(8, max(2, end - time.monotonic())))
-        except (AssertionError, Bad, OSError, ValueError, KeyError) as e:
-            print("seed %d: %s: %s" % (seed, type(e).__name__, str(e)[:3000]))
+        except (AssertionError, Bad, OSError, ValueError, KeyError):
+            print("seed %d: %s" % (seed, traceback.format_exc()[-6000:]))
             return 1
         rounds, frames, size, most = rounds + 1, frames + n, size + b, max(most, m)
         seed += 1

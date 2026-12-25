@@ -455,6 +455,38 @@ class Pasting(unittest.TestCase):
             self.assertLess(cpu(s.keeper()) - before, 0.3)
             self.assertEqual(s.state()["clients"], 0)
 
+    def test_while_a_large_frame_is_on_its_way(self):
+        """A client that writes a long text before it reads again: what it sends is taken all the same."""
+        with Session(None, size="400x200") as s:
+            c = s.client(400, 200)
+            c.quiet()
+            s.program.said("\033[?2026h" + "\r\n".join("".join("\033[38;2;%d;%d;1mx" % (x & 255, y) for x in range(399))
+                                                      for y in range(199)) + "\033[?2026l", 20)
+            time.sleep(0.5)  # now megabytes wait for it, and it does not read
+            c.sock.settimeout(5)
+            for cols in range(300, 310):
+                c.resize(cols, 100)
+                c.send(FOCUS, b"\1")
+            c.paste("x" * 900000)
+            s.program.hears(b"x" * 100000, 10)
+            c.until(lambda c: c.screen.cols == 309, 20)
+
+    def test_leaves_when_all_is_full(self):
+        """A client that sent as much as anybody takes, and goes: that is noticed, though nothing more is read of it."""
+        with Session("stty raw -echo; echo ready; sleep 1000", size="80x24") as s:
+            c = s.client(80, 24)
+            c.shows("ready")
+            c.sock.settimeout(0.5)
+            with self.assertRaises(TimeoutError):
+                for _ in range(20):
+                    c.paste(b"x" * 900000)
+            c.close()
+            time.sleep(0.2)
+            before = cpu(s.keeper())
+            time.sleep(1)
+            self.assertLess(cpu(s.keeper()) - before, 0.3)
+            self.assertEqual(s.state()["clients"], 0)
+
     def test_large(self):
         """More than the terminal takes at once, for a program that reads slowly; keys come after it."""
         text = b"0123456789abcde\n" * 60000
@@ -516,6 +548,35 @@ class Pace(unittest.TestCase):
             self.assertLessEqual(len(c.frames) - frames, 2)
             c.quiet()
             self.assertLessEqual(len(c.frames) - frames, 2)
+
+    def test_frames_that_end_early(self):
+        """--cut: a screen full of colours comes in pieces, for slow lines. In the end all of it is there, and no frame says
+        that a key was answered before its echo can be seen."""
+        full = "\033[H" + "\r\n".join("".join("\033[38;2;%d;%d;%dmx" % (x, y, x ^ y) for x in range(79)) for y in range(23)) + "\033[m"
+        with Session(None, "--cut", "4000", size="80x24") as s:
+            c, sizes, shown = s.client(80, 24), [], []
+
+            class Look(type(c.screen)):
+                def apply(self, data):
+                    super().apply(data)
+                    sizes.append(len(data))
+                    shown.append("KEY" in "".join(self.text()))
+
+            c.quiet()
+            c.screen.__class__ = Look
+            s.program.print(full)
+            c.type("k")
+            s.program.hears(b"k")
+            s.program.print("\033[24;1HKEY")
+            c.until(lambda c: c.written == 1, 5)
+            self.assertTrue(shown[-1], "a frame said that the key was answered, and did not show how")
+            c.quiet()
+            self.assertGreater(len(sizes), 8)
+            self.assertLess(max(sizes), 4000 + 79 * 22 + 100)
+            late = s.client(80, 24, viewer=True)
+            late.quiet()
+            self.assertEqual(late.screen.seen(), c.screen.seen())
+            self.assertEqual(c.screen.text()[5], "x" * 79)
 
     def test_idle(self):
         """Nobody does anything: the keeper does not wake up, not once."""
@@ -585,6 +646,18 @@ class Scrollback(unittest.TestCase):
             c.until(lambda c: len(c.answers) == 200, 30)
             self.assertEqual([struct.unpack_from("<3I", a[1])[1:] for a in c.answers], [(i * 100, 2000) for i in range(200)])
 
+    @unittest.skipIf(SANITIZED, "takes long with the sanitizers, and they need memory of their own")
+    def test_limit_without_options(self):
+        """32 MiB, when nobody says anything else: 50,000 rows in which each cell has two colours are more."""
+        code = ("import sys\nrow=''.join('\\x1b[38;2;%d;1;2;48;2;3;4;%dmx'%(x,y) for x in range(12) for y in range(10))+'\\x1b[m\\n'\n"
+                "for i in range(100): sys.stdout.write(row*500)\nprint('filled')\ninput()")
+        with Session(["python3", "-c", code], size="120x40") as s:
+            c = s.client(120, 40)
+            c.shows("filled", 60)
+            self.assertLess(c.rows(0, 1)[1], c.top - 20000)
+            self.assertGreater(c.rows(0, 1)[1], 1000)  # the oldest are gone
+            self.assertLess(status(s.keeper(), "RssAnon"), 40 << 20)
+
     def test_limits(self):
         """The rows and the bytes that are kept."""
         with Session(None, "--history", "1000", size="80x24") as s:
@@ -609,6 +682,14 @@ class Scrollback(unittest.TestCase):
 
 
 class End(unittest.TestCase):
+    def test_last_screen_is_whole(self):
+        """The last frame is not cut, nothing comes after it."""
+        with Session("for i in $(seq 23); do printf '\\033[3%dm%s\\r\\n' $((i % 8)) aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; done",
+                     "--cut", "100", size="80x24") as s:
+            c = s.client(80, 24)
+            c.ends()
+            self.assertEqual(c.screen.text()[:23], ["a" * 36] * 23)
+
     def test_status(self):
         for command, end, code in (("exit 3", {"status": 3}, 3), ("kill -9 $$", {"signal": 9}, 137), ("true", {"status": 0}, 0)):
             with Session("read x; echo goodbye; " + command, size="80x24") as s:
