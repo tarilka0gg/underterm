@@ -72,13 +72,13 @@ def block(cells):
 
 
 def picture(client, number):
-    """The answer to PICTURE: (cols, rows, (x, y, w, h), (width, height), format, zlib, data), or None."""
+    """The answer to PICTURE: (cols, rows, (x, y, w, h), (width, height), format, zlib, data), or None; client.fit: 0 as
+    large as fits, 1 stretched, 2 its own size."""
     data = client.ask(PICTURE, struct.pack("<I", number), KPICTURE)
     assert data[:4] == struct.pack("<I", number)
     if len(data) == 4:
         return None
-    cols, rows, x, y, w, h, width, height, form, packed, zero = struct.unpack_from("<8H2BH", data, 4)
-    assert zero == 0
+    cols, rows, x, y, w, h, width, height, form, packed, client.fit = struct.unpack_from("<8H2BH", data, 4)
     return cols, rows, (x, y, w, h), (width, height), form, packed, data[24:]
 
 
@@ -178,6 +178,21 @@ class Pictures(unittest.TestCase):
         self.said("\033[20;1H\033_Ga=p,i=9,C=1\033\\!")
         self.client.quiet(0.1)
         self.assertTrue(self.client.screen.text()[19].startswith("!"))
+
+    def test_fit(self):
+        """Who says how many columns and rows wants the picture stretched over them; who says one of them does not."""
+        self.said(kitty("a=t,q=2,f=100,i=9", png(60, 40)))
+        numbers = []
+        for keys, size, fit in (("c=5,r=4", (5, 4), 1), ("c=5", (5, 2), 0), ("r=4", (12, 4), 0), ("", (7, 3), 2)):
+            self.said("\033[H\033[2J\033_Ga=p,q=2,i=9%s\033\\" % (keys and "," + keys))
+            number = block(self.cells())[0]
+            self.assertEqual((picture(self.client, number)[:2], self.client.fit), (size, fit), keys)
+            numbers.append(number)
+        # the same cells, but written by the program: another picture, that is not stretched
+        self.said("\033[H\033[2J\033_Ga=p,q=2,U=1,i=9,c=5,r=4\033\\\033[38;5;9m" + PLACEHOLDER + "\033[m")
+        number = self.cells()[1, 1][0]
+        self.assertEqual((picture(self.client, number)[:2], self.client.fit), ((5, 4), 0))
+        self.assertNotIn(number, numbers)
 
     def test_written_cells(self):
         """U=1: the program writes the cells itself, and leaves out what follows from the cell before."""

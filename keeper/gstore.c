@@ -46,6 +46,10 @@ enum {
 
 typedef struct Image Image;
 
+/* How a picture fits its cells, as a PICTURE message says it: as large as fits,
+ * in the middle; stretched; its own size, from the upper left. */
+enum { FITS, STRETCHED, OWNSIZE };
+
 /* A part of a picture in so many cells: what a number stands for. */
 typedef struct View {
 	struct View *next;       /* the image's */
@@ -54,6 +58,7 @@ typedef struct View {
 	uint32_t number;
 	int used;                /* by so many placements */
 	uint16_t cols, rows, x, y, w, h;
+	uint8_t fit;
 } View;
 
 typedef struct Placement {
@@ -508,13 +513,13 @@ makeroom(size_t need, const Image *not)
 /* The number of a part of an image in so many cells. One that nothing shows
  * any more is kept for a while: programs put the same thing again and again. */
 static View *
-getview(Image *im, int cols, int rows, int x, int y, int w, int h)
+getview(Image *im, int cols, int rows, int x, int y, int w, int h, int fit)
 {
 	View *v, **i, **spare = NULL;
 	int n = 0;
 
 	for (i = &im->views; (v = *i); i = &v->next) {
-		if (v->cols == cols && v->rows == rows && v->x == x && v->y == y && v->w == w && v->h == h)
+		if (v->cols == cols && v->rows == rows && v->x == x && v->y == y && v->w == w && v->h == h && v->fit == fit)
 			return v;
 		if (!v->used) {
 			n++;
@@ -527,7 +532,7 @@ getview(Image *im, int cols, int rows, int x, int y, int w, int h)
 		lastnumber = 1;
 	v = xmalloc(sizeof(*v));
 	*v = (View){ .next = im->views, .chain = views[lastnumber % BUCKETS], .image = im, .number = lastnumber,
-		.cols = cols, .rows = rows, .x = x, .y = y, .w = w, .h = h };
+		.cols = cols, .rows = rows, .x = x, .y = y, .w = w, .h = h, .fit = fit };
 	im->views = views[lastnumber % BUCKETS] = v;
 	im->nviews++;
 	bytes += sizeof(*v);
@@ -555,7 +560,7 @@ gr_picture(uint32_t number, Buf *out)
 	put16(p + 14, im->h);
 	p[16] = im->format == 100 ? 0 : im->format == 24 ? 1 : 2;
 	p[17] = im->zlib;
-	put16(p + 18, 0);
+	put16(p + 18, v->fit);
 	memcpy(p + 20, im->data, im->len);
 	return 1;
 }
@@ -649,12 +654,13 @@ ceildiv(double a, double b)
 }
 
 /* The part of the picture (x y w h) and the cells it covers (c r): what is
- * not given follows from the picture's size and the cell's. */
+ * not given follows from the picture's size and the cell's. (Stretched only
+ * by those who say both; in cells a program writes it is never, says kitty.) */
 static View *
 layout(Image *im, const Command *c)
 {
 	int x = MIN(c->n['x'], (uint32_t)im->w), y = MIN(c->n['y'], (uint32_t)im->h);
-	int w = im->w - x, h = im->h - y, cw, ch, cols, rows;
+	int w = im->w - x, h = im->h - y, cw, ch, cols, rows, fit = FITS;
 
 	if (c->n['w'])
 		w = MIN(c->n['w'], (uint32_t)w);
@@ -665,6 +671,8 @@ layout(Image *im, const Command *c)
 	core_cell(&cw, &ch);
 	cols = MIN(c->n['c'], MOSTCELLS);
 	rows = MIN(c->n['r'], MOSTCELLS);
+	if (!c->n['U'] && !cols == !rows)
+		fit = cols ? STRETCHED : OWNSIZE;
 	if (!cols && !rows) {
 		cols = cells(ceildiv(w, cw));
 		rows = cells(ceildiv(h, ch));
@@ -673,7 +681,7 @@ layout(Image *im, const Command *c)
 	} else if (!rows) {
 		rows = cells(ceildiv((double)h * cols * cw, (double)w * ch));
 	}
-	return getview(im, cols, rows, x, y, w, h);
+	return getview(im, cols, rows, x, y, w, h, fit);
 }
 
 /* Shows an image at the cursor, or makes it known for the cells a program
