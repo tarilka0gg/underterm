@@ -642,6 +642,20 @@ xdrawline_back(Line line, int x1, int y1, int x2)
 	}
 }
 
+/*
+ * The answer to a request for a buffer is not wanted any more. The request
+ * is only gone when it has come (dmacreated): the buffer in it has a number
+ * the compositor chose, and once one of those is missed the next one ends
+ * the connection, and the window with it.
+ */
+static void
+wdmaforget(WBuf *b)
+{
+	if (b->dmareq)
+		zwp_linux_buffer_params_v1_set_user_data(b->dmareq, NULL);
+	b->dmareq = NULL;
+}
+
 static void
 wbuffree(WBuf *b)
 {
@@ -649,8 +663,7 @@ wbuffree(WBuf *b)
 		pixman_image_unref(b->img);
 	if (b->buf)
 		wl_buffer_destroy(b->buf);
-	if (b->dmareq)
-		zwp_linux_buffer_params_v1_destroy(b->dmareq);
+	wdmaforget(b);
 	if (b->dma)
 		wl_buffer_destroy(b->dma);
 	if (b->data) {
@@ -700,6 +713,10 @@ dmacreated(void *data, struct zwp_linux_buffer_params_v1 *p, struct wl_buffer *b
 	WBuf *b = data;
 
 	zwp_linux_buffer_params_v1_destroy(p);
+	if (!b) {
+		wl_buffer_destroy(buf); /* (wdmaforget) */
+		return;
+	}
 	b->dmareq = NULL;
 	b->dma = buf;
 	wl_buffer_add_listener(buf, &wbuflistener, NULL);
@@ -713,8 +730,9 @@ dmafailed(void *data, struct zwp_linux_buffer_params_v1 *p)
 	WBuf *b = data;
 
 	zwp_linux_buffer_params_v1_destroy(p);
-	b->dmareq = NULL;
 	xw.direct = 0;
+	if (b)
+		b->dmareq = NULL;
 }
 
 static const struct zwp_linux_buffer_params_v1_listener dmalistener = {
@@ -813,12 +831,10 @@ wdmaask(WBuf *b, int h)
 
 	if (b->dmafd >= 0 && b->dmah != h) {
 		/* asked for when the picture was of another height */
-		if (b->dmareq)
-			zwp_linux_buffer_params_v1_destroy(b->dmareq);
+		wdmaforget(b);
 		if (b->dma)
 			wl_buffer_destroy(b->dma);
 		close(b->dmafd);
-		b->dmareq = NULL;
 		b->dma = NULL;
 		b->dmafd = -1;
 	}
