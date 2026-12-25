@@ -74,6 +74,7 @@ static struct {
 	int ready;               /* WELCOME came */
 	Buf in, out;
 	size_t off;
+	int first;               /* the next frame is the first one in this connection */
 	uint32_t ack;            /* a frame to be acknowledged when the terminal has taken it */
 	int tries;
 	double again;            /* when to try once more; 0: it is there */
@@ -82,7 +83,10 @@ static char cid[33];
 static Buf unsure;               /* INPUT and PASTE messages not known to have arrived */
 static uint32_t serial;
 static int writing = 1;          /* the session takes what is typed */
-static int shownonce;            /* the first frame is on the screen */
+static struct {
+	int known;
+	uint32_t epoch, top;     /* the terminal's scrollback has the rows before this one (or says that they are missing) */
+} have;
 static char session[128];        /* its name or id */
 
 /* the terminal */
@@ -285,6 +289,8 @@ say_hello(void)
 	           "\"pictures\":%s,\"name\":", cid, cols, rows, cw, ch, opt.view ? "false" : "true", opt.push,
 	           opt.pictures ? "true" : "false");
 	json_text(&b, name, strlen(name));
+	if (have.known)
+		buf_printf(&b, ",\"epoch\":%u,\"top\":%u", have.epoch, have.top);
 	buf_printf(&b, ",\"theme\":{");
 	for (i = 0; i < 3; i++) {
 		if (probe.colour[i] < 0)
@@ -361,7 +367,7 @@ welcome(const News *n)
 
 	if (here && n->id[0] && !strcmp(here, n->id))
 		leave("this is the session itself", NULL, LOST);
-	con.ready = 1;
+	con.ready = con.first = 1;
 	con.tries = 0;
 	writing = n->write;
 	snprintf(session, sizeof(session), "%s", n->name[0] ? n->name : n->id);
@@ -400,7 +406,7 @@ clipboard(const char *text)
 static int
 frame(const unsigned char *p, size_t n)
 {
-	int w, h, reset;
+	int w, h, reset, push;
 
 	if (n < FRAMEHEAD)
 		return -1;
@@ -409,10 +415,17 @@ frame(const unsigned char *p, size_t n)
 	reset = !get32(p + 4);
 	if (!w || !h || w > 4096 || h > 4096 || w * h > 1 << 20)
 		return -1;
-	/* the history comes with every frame made from nothing: once is enough */
-	if (view_frame(p + FRAMEHEAD, n - FRAMEHEAD, reset, w, h, opt.push && !(reset && shownonce), &ttyout))
+	/* the history comes with every frame made from nothing. Once is enough,
+	 * but after a lost connection it is what the terminal has not got */
+	push = !reset || !have.known || (con.first && have.epoch == get32(p + 16));
+	if (view_frame(p + FRAMEHEAD, n - FRAMEHEAD, reset, w, h, opt.push && push, &ttyout))
 		return -1;
-	shownonce = 1;
+	con.first = 0;
+	if (!(p[28] & FRAME_ALT)) { /* (nothing goes into it meanwhile) */
+		have.known = 1;
+		have.epoch = get32(p + 16);
+		have.top = get32(p + 20);
+	}
 	con.ack = get32(p);
 	arrived(get32(p + 8));
 	return 0;
@@ -711,8 +724,8 @@ answer(const unsigned char *p, size_t n)
 			return 0;
 		probe.done |= p[2] == '?';
 		return 1;
-	case 'R': /* also F3 with Shift and such */
-		if (!probe.asking || probe.row)
+	case 'R': /* also F3 with Shift and such: CSI 1 ; 2 R. The one answer may come late */
+		if (probe.row || (!probe.asking && v[0][0] == 1 && v[1][0] > 1))
 			return 0;
 		probe.row = v[0][0];
 		probe.col = v[1][0];

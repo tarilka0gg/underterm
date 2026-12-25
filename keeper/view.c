@@ -66,6 +66,7 @@ static Grid grid;
 static State state;
 static int cx, cy, waits;        /* the cursor; waits: behind the last column */
 static int top, bottom;          /* the scroll region */
+static int pushes;               /* rows that scroll off go into the terminal's scrollback */
 static Cell pen;
 
 /* the terminal */
@@ -503,7 +504,8 @@ tellcolours(void)
 	int i;
 
 	for (i = 0; i < LEN(state.colour); i++) {
-		if (state.colour[i] == told.colour[i])
+		/* (257, the text under the cursor, has no sequence) */
+		if (state.colour[i] == told.colour[i] || i == 257)
 			continue;
 		if (i < 256 && state.colour[i] == NOCOLOUR)
 			buf_printf(out, "\033]104;%d\033\\", i);
@@ -872,6 +874,18 @@ join(uint32_t u)
 	return 0;
 }
 
+/* The screen moves up by one row; the first one goes into the scrollback. */
+static int
+linefeed(void)
+{
+	if (cy != grid.rows - 1 || top || bottom != grid.rows - 1)
+		return -1;
+	if (pushes && !state.alt)
+		pushrow();
+	scroll(&grid, 0, grid.rows - 1, 1);
+	return 0;
+}
+
 static int
 put(uint32_t u)
 {
@@ -881,12 +895,16 @@ put(uint32_t u)
 	if (bits & 8)
 		return join(u);
 	if (waits || (wide && cx == grid.cols - 1)) {
-		if (cy == grid.rows - 1 || grid.cols < 1 + wide)
+		if (grid.cols < 1 + wide)
 			return -1;
-		grid.row[cy].wraps = waits ? 1 : 2;
-		cx = 0;
-		cy++;
-		waits = 0;
+		/* a line that goes on in the last row moves the screen up */
+		if (cy == grid.rows - 1 && linefeed())
+			return -1;
+		else if (cy < grid.rows - 1)
+			cy++;
+		if (cy)
+			grid.row[cy-1].wraps = waits ? 1 : 2;
+		cx = waits = 0;
 	}
 	r = &grid.row[cy];
 	split(r, cx, grid.cols);
@@ -947,6 +965,7 @@ view_frame(const unsigned char *p, size_t n, int reset, int cols, int rows, int 
 	int i;
 
 	begin(b);
+	pushes = push;
 	if (reset) {
 		if (cols != grid.cols || rows != grid.rows)
 			setsize(&grid, cols, rows);
@@ -965,11 +984,8 @@ view_frame(const unsigned char *p, size_t n, int reset, int cols, int rows, int 
 	pen = blank;
 	for (; p < e; p += len) {
 		if (*p == '\n') {
-			if (cy != grid.rows - 1 || top || bottom != grid.rows - 1)
+			if (linefeed())
 				return -1;
-			if (push && !state.alt)
-				pushrow();
-			scroll(&grid, 0, grid.rows - 1, 1);
 			waits = 0;
 			len = 1;
 		} else if (*p == '\033') {
@@ -980,6 +996,9 @@ view_frame(const unsigned char *p, size_t n, int reset, int cols, int rows, int 
 				return -1;
 		}
 	}
+	/* nothing stays open for the next one */
+	if (top || bottom != rows - 1 || pen.link || pen.looks || pen.fg != NOCOLOUR || pen.bg != NOCOLOUR)
+		return -1;
 	paint();
 	finish();
 	return 0;
