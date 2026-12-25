@@ -23,6 +23,8 @@ extern struct view_left *view_left;
 
 /* The terminal has this size now, and nothing on it. */
 void view_size(int cols, int rows);
+/* It takes two cells for one by what is in them, wherever the cursor was in between (kitty and ghostty do). */
+extern int view_joins;
 /* It can show pictures: want is called for those that it does not have, by their number. */
 void view_pictures(void (*want)(uint32_t number));
 

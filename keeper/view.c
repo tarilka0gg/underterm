@@ -22,6 +22,7 @@ enum {
 };
 #define PICTUREBYTES (128u << 20) /* and their data */
 #define NOWHERE (-1)
+#define JOINER "\342\200\215" /* U+200D */
 
 uint16_t diacritic_to_num(uint32_t code); /* ../rowcolumn_diacritics_helpers.c */
 
@@ -42,6 +43,7 @@ typedef struct {
 	Cell *c;
 	int wraps;               /* the line goes on in the next row; 2: its last cell stayed empty, as a
 	                          * wide character did not fit */
+	int unsure;              /* it may have cells that not all terminals show alike */
 } Row;
 
 typedef struct {
@@ -63,6 +65,7 @@ static const Cell blank = { ' ', 0, NOCOLOUR, NOCOLOUR, NOCOLOUR, 0, 0, NARROW }
 
 static struct view_left nowhere;
 struct view_left *view_left = &nowhere;
+int view_joins;
 
 /* the session */
 static Grid grid;
@@ -210,7 +213,7 @@ cleargrid(Grid *g)
 
 	for (y = 0; y < g->rows; y++) {
 		clearcells(g->row[y].c, g->cols, NOCOLOUR);
-		g->row[y].wraps = 0;
+		g->row[y].wraps = g->row[y].unsure = 0;
 	}
 }
 
@@ -230,7 +233,7 @@ scroll(Grid *g, int a, int b, int n)
 			memmove(&g->row[a+1], &g->row[a], (b - a) * sizeof(Row));
 		y = n > 0 ? b : a;
 		g->row[y] = r;
-		g->row[y].wraps = 0;
+		g->row[y].wraps = g->row[y].unsure = 0;
 		clearcells(r.c, g->cols, NOCOLOUR);
 	}
 	/* what went on over the edges goes on no more */
@@ -258,6 +261,14 @@ splitshown(Row *r, int x)
 		r->c[x-1].half = LOST;
 	if (r->c[x].half == LEFT && x + 1 < shown.cols)
 		r->c[x+1].half = LOST;
+}
+
+/* What the terminal shows in this cell is not known. */
+static void
+lose(Row *r, int x)
+{
+	splitshown(r, x);
+	r->c[x].half = LOST;
 }
 
 /* ---- to the terminal ---- */
@@ -331,9 +342,16 @@ static void
 saytext(uint32_t text)
 {
 	unsigned char *p;
+	const char *s;
+	size_t n;
 
 	if (text >= TEXTS) {
-		memcpy(buf_more(out, texts[text - TEXTS].len), texts[text - TEXTS].s, texts[text - TEXTS].len);
+		s = texts[text - TEXTS].s;
+		n = texts[text - TEXTS].len;
+		/* with a joiner at the end the next cell would become a part of this one */
+		if (view_joins && n > 3 && !memcmp(s + n - 3, JOINER, 3))
+			n -= 3;
+		memcpy(buf_more(out, n), s, n);
 		return;
 	}
 	p = buf_more(out, 4);
@@ -400,11 +418,28 @@ same(const Cell *a, const Cell *b)
 	return !memcmp(a, b, sizeof(*a));
 }
 
+/* One of the letters that flags are made of: with the one before it it is one picture in some terminals. */
+static int
+flagletter(const Cell *c)
+{
+	return c->text >= 0x1f1e6 && c->text <= 0x1f1ff;
+}
+
 /* As wide in every terminal. */
 static int
 agreed(const Cell *c)
 {
-	return c->text < TEXTS && !(widthbits(c->text) & 4);
+	return c->text < TEXTS && !(widthbits(c->text) & 4) && !flagletter(c);
+}
+
+/* Whether a terminal may show this cell in another way: its character has another width there, or is taken for a part of
+ * the one before it. So it is with emojis, with the colour of a hand, with vowel signs and with what comes after them. */
+static int
+unsure(const Row *r, int x)
+{
+	const Cell *c = &r->c[x], *before = x > 1 && c[-1].half == RIGHT ? c - 2 : x > 0 ? c - 1 : c;
+
+	return r->unsure && ((!agreed(c) && !picturein(c)) || (!agreed(before) && !picturein(before)));
 }
 
 /* Whether the row's line goes on in the next one, and the terminal can be made to wrap there by itself. */
@@ -412,11 +447,14 @@ static int
 wrapshere(int y)
 {
 	const Row *r = grid.rows ? &grid.row[MIN(y + oy, grid.rows - 1)] : NULL;
+	Cell c = blank;
 
 	if (grid.cols != shown.cols || y + 1 >= shown.rows || y + oy + 1 >= grid.rows || !r->wraps)
 		return 0;
-	if (r->wraps == 2 && r[1].c[0].half != LEFT)
-		return 0; /* another one is there now, which would fit */
+	/* another one is there now, which would fit; or something in the cell that a wide one left free */
+	c.bg = r->c[grid.cols-1].bg;
+	if (r->wraps == 2 && (r[1].c[0].half != LEFT || !same(&r->c[grid.cols-1], &c)))
+		return 0;
 	return agreed(&r->c[grid.cols-1]) && agreed(&r[1].c[0]) &&
 		(r->c[grid.cols-1].half != RIGHT || agreed(&r->c[grid.cols-2])) ? r->wraps : 0;
 }
@@ -426,20 +464,32 @@ static void
 writecell(int x, int y, const Cell *c, int here)
 {
 	Row *r = &shown.row[y];
+	int next = x + 1 + (c->half == LEFT), lost = next < shown.cols && unsure(r, next);
 
 	if (!here)
 		moveto(x, y);
 	ink_(c);
-	saytext(c->text);
 	splitshown(r, x);
+	if (c->half == LEFT)
+		splitshown(r, x + 1);
 	r->c[x] = *c;
 	if (c->half == LEFT) {
-		splitshown(r, x + 1);
 		r->c[x+1] = *c;
 		r->c[x+1].half = RIGHT;
 		r->c[x+1].text = 0;
 	}
-	if (x + (c->half == LEFT) == shown.cols - 1)
+	r->unsure |= !agreed(c);
+	if (unsure(r, x) && !flagletter(c)) {
+		/* what the terminal leaves of the cell is blank, and not what was there before */
+		say(c->half == LEFT ? "  " : " ");
+		atx = NOWHERE;
+		moveto(x, y);
+	}
+	saytext(c->text);
+	/* what it takes besides, or had joined to what was here, is written again */
+	if (next < shown.cols && (lost || unsure(r, next)))
+		lose(r, next);
+	if (next == shown.cols)
 		r->wraps = 0;
 	/* (terminals do not agree how wide some characters are) */
 	atx = c->text < 0x7f && x + 1 < shown.cols ? x + 1 : NOWHERE;
@@ -458,6 +508,7 @@ erase(int x, int y, int32_t bg)
 	splitshown(&shown.row[y], x);
 	clearcells(&shown.row[y].c[x], shown.cols - x, bg);
 	shown.row[y].wraps = 0;
+	shown.row[y].unsure &= x > 0;
 }
 
 static void
@@ -465,9 +516,17 @@ paintrow(int y)
 {
 	Row *r = &shown.row[y];
 	int x, end, last = shown.cols - 1, wraps = wrapshere(y);
-	Cell c = wanted(last, y), next, w;
+	Cell c, next, w;
+
+	/* what a terminal may have joined to the cell before goes only with that one */
+	for (x = last; x > 0 && r->unsure; x--) {
+		c = wanted(x, y);
+		if (!same(&c, &r->c[x]) && unsure(r, x))
+			lose(r, x - 1);
+	}
 
 	/* from where on the row is blank, in the colour of its end */
+	c = wanted(last, y);
 	w = blank;
 	w.bg = c.bg;
 	for (end = shown.cols; end > 0 && !wraps; end--) {

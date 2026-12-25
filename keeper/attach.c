@@ -713,8 +713,12 @@ answer(const unsigned char *p, size_t n)
 		return 1;
 	}
 	if (p[1] == 'P') {
-		for (i = 0; i < LEN(good) && !memcmp(p + 2, ">|", 2); i++)
-			probe.cells |= !strncmp(s + 4, good[i], MIN(strlen(good[i]), n - 4));
+		for (i = 0; i < LEN(good) && !memcmp(p + 2, ">|", 2); i++) {
+			if (strncmp(s + 4, good[i], MIN(strlen(good[i]), n - 4)))
+				continue;
+			probe.cells = 1;
+			view_joins = i < 2;
+		}
 		return 1;
 	}
 	if (p[1] != '[')

@@ -17,9 +17,10 @@ import sys
 import termios
 import threading
 import time
+import unicodedata
 import unittest
 
-from client import END, ERROR, EVENT, FRAME, HERE, KPICTURE, SANITIZED, WELCOME, Session, status
+from client import END, ERROR, EVENT, FRAME, HERE, KPICTURE, SANITIZED, WELCOME, Session, status, width
 from test_pictures import kitty, picture, png, seen
 
 ATTACH = os.environ.get("UT_ATTACH", os.path.join(HERE, "..", "ut-attach-san" if SANITIZED else "ut-attach"))
@@ -733,6 +734,113 @@ class Hostile(unittest.TestCase):
                 # nothing that asks, nothing that a program could be fooled with
                 self.assertIsNone(re.search(rb"\033\[[0-9;?>=]*[cnpt]|\033]52|\033P|[\0-\x06\x0e-\x17\x19\x1a\x1c-\x1f]", shown.split(b"[fake")[0]
                                             .replace(b"\033[23;2t", b"")), shown)
+            finally:
+                k.close()
+
+
+class Other:
+    """A terminal with ideas of its own of what belongs together. One joins what Unicode says to what is in the cell before,
+    wherever the cursor was in between, as kitty does; one knows nothing of all this but marks that have no width."""
+
+    TOKEN = re.compile(r"\x1b\[([\d;:]*)([HJKm])|\x1b\[[?=]?[\d;]* ?[hlqu]|\x1b\][^\x1b]*\x1b\\|\x1b[=>]|([^\x00-\x1f\x7f-\x9f])")
+    LETTERS = "\U0001f1fa\U0001f1e6\U0001f1e9"  # of flags
+
+    def __init__(self, joins):
+        self.joins = joins
+        self.cells = [[" "] * 80 for _ in range(24)]
+        self.x = self.y = 0
+
+    def belongs(self, char, before):
+        if not self.joins:
+            return width(char) == 0
+        return before != " " and (unicodedata.category(char)[0] == "M" or char in "\u200d\u0e33" or "\U0001f3fb" <= char <= "\U0001f3ff" or
+                                  before[-1] == "\u200d" or (before[-1] == "\u094d" and "\u0915" <= char <= "\u0939") or
+                                  (len(before) == 1 and before in self.LETTERS and char in self.LETTERS))
+
+    def put(self, char):
+        row, x = self.cells[self.y], self.x - 1
+        if x > 0 and row[x] == "":
+            x -= 1
+        if x >= 0 and self.belongs(char, row[x]):
+            row[x] += char
+            if not self.joins or char not in "\ufe0f" + self.LETTERS or x + 1 != self.x:
+                return
+            char = ""  # an emoji now or a flag, and two cells wide
+        for x in range(self.x, self.x + (1 if not char else 2 if self.joins and char in self.LETTERS else max(width(char), 1))):
+            if row[x] == "" and x == self.x:
+                row[x - 1] = " "
+            if row[x + 1] == "":
+                row[x + 1] = " "
+            row[x] = char if x == self.x else ""
+        self.x = x + 1
+
+    def apply(self, data):
+        text, at = data.decode(), 0
+        while at < len(text):
+            token = self.TOKEN.match(text, at)
+            if not token:
+                raise AssertionError("not known here: %r" % text[at : at + 30])
+            at = token.end()
+            if token[3]:
+                self.put(token[3])
+            elif token[2] == "H":
+                self.y, self.x = [int(n) - 1 for n in token[1].split(";")] if token[1] else (0, 0)
+            elif token[2] == "J":
+                self.cells = [[" "] * 80 for _ in range(24)]
+            elif token[2] == "K":
+                if self.cells[self.y][self.x] == "":
+                    self.cells[self.y][self.x - 1] = " "
+                self.cells[self.y][self.x :] = [" "] * (80 - self.x)
+
+
+class Terminals(unittest.TestCase):
+    """Terminals do not agree how wide some characters are, and which belong together."""
+
+    THINGS = ("a", "bc", " ", "\u00e9", "漢", "e\u0301", "\U0001f44d", "\U0001f44d\U0001f3fd", "\u2764\ufe0f", "\u2764", "1\ufe0f\u20e3",
+              "\U0001f468\u200d\U0001f469\u200d\U0001f467", "\U0001f1fa\U0001f1e6", "\U0001f1e9", "\u0915\u094d\u0937\u093f", "\u0e01\u0e33")
+
+    def draw(self, k, terminal, text):
+        """A frame with this in the first row, and how many frames there were in the second."""
+        end = b"\033[?2026l"
+        at, count = len(k.tty.got), k.tty.got.count(end)
+        frame = ("\033[1;1H\033[K%s\033[2;1H%d" % (text, k.number)).encode()
+        k.frame(frame, base=k.number)
+        while k.tty.got.count(end) == count:
+            k.tty.got += os.read(k.tty.master, 65536)
+        terminal.apply(k.tty.got[k.tty.got.index(b"\033[?2026h", at) :])
+        return frame
+
+    def test_nothing_shows_through(self):
+        """After any change the terminal shows what it would show if it had been empty before. Nothing is written if nothing
+        changed."""
+        rand = random.Random(3)
+        for joins in True, False:
+            one, other = Keeper(), Keeper()
+            try:
+                changed, row = Other(joins), ["x"] * 13
+                for count in range(400 if not SANITIZED else 100):
+                    one.frame(self.draw(one, changed, "".join(row)), base=one.number)
+                    self.assertFalse(select.select([one.tty.master], [], [], 0.005)[0], row)
+                    fresh = Other(joins)
+                    self.draw(other, fresh, "")
+                    self.draw(other, fresh, "".join(row))
+                    self.assertEqual(changed.cells[0], fresh.cells[0], (joins, count, row))
+                    for _ in range(rand.randrange(1, 4)):
+                        row[rand.randrange(len(row))] = rand.choice(self.THINGS)
+                    if rand.randrange(10) == 0:
+                        row = rand.choices(self.THINGS, k=13) if rand.randrange(2) else ["x"] * 13
+            finally:
+                one.close()
+                other.close()
+
+    def test_a_family(self):
+        """In a session they are three persons in six cells. In a terminal that would make one picture of two cells of them
+        they are that, too; others get the whole text, for who copies it."""
+        for name, joiner in (b"kitty", ""), (b"ghostty", ""), (b"underterm", "\u200d"), (b"foot", "\u200d"):
+            k, terminal = Keeper(answers=Tty.ANSWERS.replace(b"kitty", name)), Other(not joiner)
+            try:
+                self.draw(k, terminal, "\U0001f468\u200d\U0001f469\u200d\U0001f467, all")
+                self.assertEqual(terminal.cells[0][:11], ["\U0001f468" + joiner, "", "\U0001f469" + joiner, "", "\U0001f467", "", *", all"], name)
             finally:
                 k.close()
 

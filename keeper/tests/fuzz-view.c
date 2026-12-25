@@ -2,7 +2,8 @@
  * Frames and pictures from a keeper that lies, for the part of ut-attach that
  * reads them (view.c): built with the sanitizers. Whatever comes, the terminal
  * must get nothing but what view.c writes itself, so everything it wrote is
- * read again here. And a frame that is good must not be refused.
+ * read again here. And a frame that is good must not be refused, and for one
+ * that changes nothing nothing is written.
  *
  *   fuzz-view [SECONDS [SEED]]
  */
@@ -318,8 +319,10 @@ main(int argc, char **argv)
 			if (!pick(3))
 				spoil(&in);
 		}
-		if (!pick(50))
+		if (!pick(50)) {
 			reset = 1;
+			view_joins = pick(2);
+		}
 		r = view_frame(in.p, in.n, reset, cols, rows, pick(2), &out);
 		refused += r < 0;
 		if (r < 0 && good && reset)
@@ -333,6 +336,9 @@ main(int argc, char **argv)
 			nwants = nwants > 20 && !pick(3) ? 0 : nwants; /* some never come */
 		}
 		check(&out);
+		out.n = 0;
+		if (!r && (view_frame(in.p, 0, 0, cols, rows, 0, &out) || out.n))
+			wrong("nothing had changed", &out, 0);
 	}
 	printf("fuzz-view: seed %lu: %lu frames, %lu of them refused, %lu pictures asked for\n", seed, frames, refused, asked);
 	return 0;
