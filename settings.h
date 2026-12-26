@@ -294,7 +294,7 @@ keyof(const char *s)
 	char *e;
 	long n;
 	int i;
-	Rune r;
+	Rune r = 0;
 
 	if (s[0] > ' ' && s[0] < 0177 && !s[1])
 		return lowersym(s[0]);

@@ -762,6 +762,7 @@ bargeom(int *x, int *w, int *y, int *h)
 	int back, n = scrollbar ? tscrollback(&back) : 0;
 	int gap = MAX(win.cw / 6, 1), all = win.h - 2 * gap;
 
+	*x = *w = *y = *h = 0;
 	if (n <= 0 || all < 2 * win.ch)
 		return 0;
 	*w = MAX(win.cw / 2, 4);
