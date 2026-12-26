@@ -471,13 +471,16 @@ wneed(int y1)
 {
 	WBuf *b = xw.back, *o;
 	int h, y, t = wunit(), step = (win.h / 8 / t + 1) * t;
+	static int noband = -1;
 
 	if (y1 <= xw.band || !b || !b->data)
 		return;
+	if (noband < 0)
+		noband = getenv("UNDERTERM_BAND") && !strcmp(getenv("UNDERTERM_BAND"), "0");
 	h = (win.h / 16 / t + 1) * t;
 	if (h < y1)
 		h = (y1 + step - 1) / step * step;
-	if (h > win.h - step || !xw.subcompositor || !xw.viewport)
+	if (noband || h > win.h - step || !xw.subcompositor || !xw.viewport)
 		h = win.h;
 	wmemory(b, h);
 	pixman_fill(b->data, win.w, 32, 0, xw.band, win.w, h - xw.band, xw.blank);
