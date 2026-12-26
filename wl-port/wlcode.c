@@ -1916,6 +1916,7 @@ xbell(void)
 
 /* ---- the keyboard ---- */
 
+static void ptrcursor(void);
 static int wlhover(void);
 
 void
@@ -1929,6 +1930,8 @@ kpress(KeySym ksym, uint state, char *buf, int len)
 		return;
 
 	if ((find = searchkey(ksym, state, buf, len)) == 1)
+		return;
+	if (barkey(ksym, state))
 		return;
 
 	/* 1. shortcuts */
@@ -2089,11 +2092,57 @@ wlkey(xkb_keycode_t code)
 	xw.need = 1;
 }
 
+/*
+ * The key held repeats, once the compositor has answered: when the machine
+ * is so busy that it is late with everything, the key may have been let go
+ * long ago, and would go on typing until we are told. An answer that took
+ * long only says that it is awake again, what waited may come after it: it is
+ * asked once more.
+ */
+static void repeatask(void);
+
+static void
+repeatdone(void *data, struct wl_callback *cb, uint32_t serial)
+{
+	struct timespec now;
+
+	wl_callback_destroy(cb);
+	xw.repcb = NULL;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	if (!xw.repagain && TIMEDIFF(now, xw.repasked) > 5) {
+		repeatask();
+		xw.repagain = 1;
+		return;
+	}
+	xw.repagain = 0;
+	if (!xw.repkey)
+		return;
+	kbready();
+	xw.ktype = 2;
+	if (xw.xstate)
+		wlkey(xw.repkey);
+	xw.ktype = 1;
+}
+
+static const struct wl_callback_listener repeatlistener = { .done = repeatdone };
+
+static void
+repeatask(void)
+{
+	clock_gettime(CLOCK_MONOTONIC, &xw.repasked);
+	xw.repcb = wl_display_sync(xw.dpy);
+	wl_callback_add_listener(xw.repcb, &repeatlistener, NULL);
+}
+
 static void
 wlrepeat(xkb_keycode_t code)
 {
 	struct itimerspec its = { 0 };
 
+	if (xw.repcb)
+		wl_callback_destroy(xw.repcb);
+	xw.repcb = NULL;
+	xw.repagain = 0;
 	xw.repkey = code;
 	if (code && xw.rate > 0) {
 		its.it_value.tv_sec = xw.delay / 1000;
@@ -2221,7 +2270,12 @@ ptrevent(int type, uint button, uint32_t time)
 {
 	XEvent e = { .type = type, .xbutton = { .x = xw.px, .y = xw.py,
 		.state = xw.mods | xw.btnmask, .button = button, .time = time } };
+	int edge = 0;
 
+	if (type == MotionNotify && !buttons && barhover(xw.px)) {
+		ptrcursor();
+		edge = 1;
+	}
 	if (type == ButtonPress) {
 		bpress(&e);
 		xw.btnmask |= buttonmask(button);
@@ -2231,7 +2285,7 @@ ptrevent(int type, uint button, uint32_t time)
 	} else if (buttons || (xw.ptrmotion && IS_SET(MODE_MOUSE))) {
 		/* as X sends motion: with a button held, or when asked for */
 		bmotion(&e);
-	} else if (!wlhover()) {
+	} else if (!wlhover() && !edge) {
 		return;
 	}
 	xw.need = 1;
@@ -2248,9 +2302,7 @@ wlhover(void)
 	if (!xw.inside || !xlinkhover(evcol(&e), evrow(&e), xw.mods & ControlMask))
 		return 0;
 	if (was != hover.on && xw.shapedev)
-		wp_cursor_shape_device_v1_set_shape(xw.shapedev, xw.ptrserial,
-				hover.on ? WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER
-				         : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT);
+		ptrcursor();
 	return 1;
 }
 
@@ -2262,7 +2314,9 @@ ptrcursor(void)
 
 	if (xw.shapedev) {
 		wp_cursor_shape_device_v1_set_shape(xw.shapedev, xw.ptrserial,
-				WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT);
+				bar.hover ? WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT :
+				hover.on ? WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER
+				         : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT);
 		return;
 	}
 	if (!xw.cursortheme) {
@@ -2271,8 +2325,10 @@ ptrcursor(void)
 	}
 	if (!xw.cursortheme)
 		return;
-	if (!(c = wl_cursor_theme_get_cursor(xw.cursortheme, "text")) &&
-	    !(c = wl_cursor_theme_get_cursor(xw.cursortheme, "xterm")))
+	if (!(c = wl_cursor_theme_get_cursor(xw.cursortheme,
+			bar.hover ? "default" : "text")) &&
+	    !(c = wl_cursor_theme_get_cursor(xw.cursortheme,
+			bar.hover ? "left_ptr" : "xterm")))
 		return;
 	img = c->images[0];
 	wl_surface_attach(xw.cursorsurface, wl_cursor_image_get_buffer(img), 0, 0);
@@ -2291,6 +2347,8 @@ ptrenter(void *data, struct wl_pointer *p, uint32_t serial,
 	xw.py = wl_fixed_to_double(y) * xw.scale / 120;
 	xw.inside = 1;
 	hover.on = 0;
+	if (barhover(xw.px))
+		xw.need = 1;
 	ptrcursor();
 }
 
@@ -2302,6 +2360,8 @@ ptrleave(void *data, struct wl_pointer *p, uint32_t serial,
 		xlinkhover(0, 0, 0);
 		xw.need = 1;
 	}
+	if (barhover(-1))
+		xw.need = 1;
 	xw.inside = 0;
 }
 
@@ -2696,8 +2756,6 @@ xinit(int cols, int rows)
 			die("the connection to the compositor was lost\n");
 	}
 
-	clock_gettime(CLOCK_MONOTONIC, &xsel.tclick1);
-	clock_gettime(CLOCK_MONOTONIC, &xsel.tclick2);
 	xsel.primary = NULL;
 	xsel.clipboard = NULL;
 
@@ -2813,13 +2871,9 @@ run(void)
 		if (wl_display_dispatch_pending(xw.dpy) < 0)
 			die("the connection to the compositor was lost\n");
 		if (FD_ISSET(xw.repfd, &rfd) &&
-		    read(xw.repfd, &expired, sizeof(expired)) > 0 && xw.repkey) {
-			kbready();
-			xw.ktype = 2;
-			if (xw.xstate)
-				wlkey(xw.repkey);
-			xw.ktype = 1;
-		}
+		    read(xw.repfd, &expired, sizeof(expired)) > 0 &&
+		    xw.repkey && !xw.repcb)
+			repeatask();
 
 		if (FD_ISSET(ttyfd, &wset))
 			ttyflush();

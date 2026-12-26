@@ -1,6 +1,8 @@
 /* The search in the scrollback (tfind and what follows it in term.c). */
 #include "stubs.h"
 void xdrawtoast(void) {}
+int xbarcells(int moved) { return 0; }
+void xdrawbar(int y1, int y2, int moved) {}
 
 static int fails;
 

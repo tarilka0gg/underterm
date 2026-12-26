@@ -51,8 +51,8 @@ static float chscale = 1.0;
 wchar_t *worddelimiters = L" ";
 
 /* selection timeouts (in milliseconds) */
-static unsigned int doubleclicktimeout = 300;
-static unsigned int tripleclicktimeout = 600;
+static unsigned int doubleclicktimeout = 500;
+static unsigned int tripleclicktimeout = 1000;
 
 /* alt screens */
 int allowaltscreen = 1;

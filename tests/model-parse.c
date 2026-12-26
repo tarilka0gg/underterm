@@ -9,6 +9,8 @@ int gr_image_count(void) { return 0; }
 int xstartdraw(void) { return 0; }
 void xfinishdraw(void) {}
 void xdrawtoast(void) {}
+int xbarcells(int moved) { return 0; }
+void xdrawbar(int y1, int y2, int moved) {}
 void xdrawline_back(Line a, int b, int c, int d) {}
 void xdrawcursor(int a, int b, Glyph c, int d, int e, Glyph f) {}
 void xscroll(int a, int b, int c) {}

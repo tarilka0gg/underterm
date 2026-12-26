@@ -110,6 +110,8 @@ void toggleprinter(const Arg *);
 
 int tattrset(int);
 int kscroll(int);
+int tscrollback(int *);
+void tscrollto(int);
 int tpromptjump(int);
 void tfind(int);
 int tfinding(void);

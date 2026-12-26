@@ -109,6 +109,9 @@ typedef struct {
 	struct xkb_compose_table *ctable;
 	struct xkb_compose_state *cstate;
 	int repfd;              /* the timer of key repeat */
+	struct wl_callback *repcb; /* asked before a key repeats, and when */
+	struct timespec repasked;
+	int repagain;           /* for the second time */
 	int rate, delay;
 	xkb_keycode_t repkey;
 	uint mods;              /* the modifiers held, as X masks */

@@ -31,6 +31,8 @@ void xflushunder(void);
 void xdrawline_front(Line, int, int, int);
 void xfinishdraw(void);
 void xdrawtoast(void);
+int xbarcells(int);
+void xdrawbar(int, int, int);
 int xtoasted(void);
 int xoverlaid(void);
 int xlayer(uint32_t, uint32_t, int, int, int, int, int);

@@ -148,6 +148,13 @@ int main(int argc, char **argv) {
 			else if (t < 80) { const char *p = pieces[rnd() % (sizeof(pieces) / sizeof(*pieces))]; feed(p, strlen(p)); }
 			else if (t < 84) tresize(1 + rnd() % 150, 1 + rnd() % 50);
 			else if (t < 86) { trest(); if (t < 85) while (tpack()) ; }
+			else if (t < 88) {
+				/* where the scroll bar is dragged to */
+				int to = rnd() % 3 ? rnd() % 300 : INT_MAX / 2, back = 0, all;
+				tscrollto(to);
+				if ((all = tscrollback(&back)) && (all != term.histn || back != MIN(to, all)))
+					FAIL("round %d: scrolled to %d of %d, not %d", r, back, all, to);
+			}
 			else if (t < 89) kscroll((int)(rnd() % 80) - 40);
 			else if (t < 93) selstart(rnd() % term.col, rnd() % term.row, rnd() % 3);
 			else if (t < 97) selextend(rnd() % term.col, rnd() % term.row, 1 + rnd() % 2, rnd() % 2);

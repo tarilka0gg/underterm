@@ -620,6 +620,7 @@ static struct setting {
 	{ "rectangle-select",  SET_MODS,    &selmasks[SEL_RECTANGULAR] },
 	{ "mouse-override",    SET_MODS,    &forcemousemod },
 	{ "copy-notice",       SET_BOOL,    &copynotice },
+	{ "scroll-bar",        SET_BOOL,    &scrollbar },
 	{ "clipboard-write",   SET_BOOL,    &allowwindowops },
 	{ "link-open",         SET_TEXT,    &linkopen },
 	{ "min-latency",       SET_DOUBLE,  &minlatency, 0, 1000 },

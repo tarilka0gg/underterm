@@ -403,6 +403,7 @@ static unsigned packed;  /* blocks of the scrollback deflated so far */
 static HBlock hspare;    /* memory to fill the next block in (hput1) */
 static HPart *parts;     /* the oldest first */
 static int nparts;
+static struct { int y1, y2; } drawnrows;  /* the rows drawregion drew last */
 /* the search in the scrollback (tfind) */
 static struct {
 	int on, n;
@@ -2803,6 +2804,29 @@ tpromptjump(int dir)
 	if (s > term.histn)
 		return 1;
 	return kscroll(MAX(s, 0) - term.scr);
+}
+
+/* The rows of the scrollback, and how many of them the view is back: none
+ * that the window can show while a program has the other screen. */
+int
+tscrollback(int *back)
+{
+	int i, n = term.histn;
+
+	if (IS_SET(MODE_ALTSCREEN))
+		return 0;
+	for (i = 0; i < nparts; i++)
+		n += parts[i].histn;
+	*back = term.scr;
+	return n;
+}
+
+/* The view goes to so many rows back, counted when all are wrapped. */
+void
+tscrollto(int back)
+{
+	twall();
+	kscroll(back - term.scr);
 }
 
 int
@@ -6399,10 +6423,14 @@ whole:
 			xdrawline_back(TLINE(y), from[y], y, to[y]);
 	}
 	xflushunder();
+	drawnrows.y1 = y2;
+	drawnrows.y2 = -1;
 	for (y = y1; y < y2; y++) {
 		if (!term.dirty[y])
 			continue;
 
+		drawnrows.y1 = MIN(drawnrows.y1, y);
+		drawnrows.y2 = y;
 		term.dirty[y] = 0;
 		softbot = -1;
 		xdrawline_front(TLINE(y), from[y], y, to[y]);
@@ -6479,7 +6507,7 @@ tchangedrows(uchar *rows)
 void
 draw(void)
 {
-	int cx = term.c.x, ocx = term.ocx, ocy = term.ocy, i, gone;
+	int cx = term.c.x, ocx = term.ocx, ocy = term.ocy, i, n, gone, moved;
 	Line l;
 
 	if (!xstartdraw())
@@ -6519,12 +6547,20 @@ draw(void)
 		/* (all of the row is drawn) */
 		gone = !term.shownok[term.ocy] || term.shownext[term.ocy] == 1;
 	}
+	moved = pend.n != 0;
 	if (pend.n) {
 		tshownmove(pend.top, pend.bot, pend.n);
 		xscroll(pend.top, pend.bot, pend.n);
 		pend.n = 0;
 	}
 	pend.over = 0;
+	/* what the scroll bar was drawn over, if there is no room beside it */
+	if ((n = xbarcells(moved))) {
+		for (i = 0; i < term.row; i++) {
+			term.shown[i][MAX(term.col - n, 0)].u = ~(Rune)0;
+			term.dirty[i] |= 1;
+		}
+	}
 	tlay();
 	if (term.scr) {
 		/*
@@ -6539,6 +6575,7 @@ draw(void)
 			tsoftdirt(0, term.row-1);
 		drawregion(0, 0, term.col, term.row);
 		xdrawtoast();
+		xdrawbar(drawnrows.y1, drawnrows.y2, moved);
 		xfinishdraw();
 		return;
 	}
@@ -6550,6 +6587,7 @@ draw(void)
 	term.ocy = term.c.y;
 	term.curdrawn = 1;
 	xdrawtoast();
+	xdrawbar(drawnrows.y1, drawnrows.y2, moved);
 	xfinishdraw();
 	if (ocx != term.ocx || ocy != term.ocy)
 		xximspot(term.ocx, term.ocy);

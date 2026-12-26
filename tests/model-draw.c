@@ -6,6 +6,8 @@ int gr_image_count(void) { return 0; }
 int xstartdraw(void) { return 1; }
 void xfinishdraw(void) {}
 void xdrawtoast(void) {}
+int xbarcells(int moved) { return 0; }
+void xdrawbar(int y1, int y2, int moved) {}
 static char selsh[128][512];
 void xdrawline_back(Line l, int x1, int y, int x2) { int x; for (x = x1; x < x2; x++) { shadow[y][x] = l[x]; cur[y][x] = 0; selsh[y][x] = selected(x, y); } drawn++; }
 static int dbg;

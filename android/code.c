@@ -594,8 +594,6 @@ ut_init(int tty, int cols, int rows, const char *cachedir)
 	win.vborderpx = pady;
 	win.mode = MODE_NUMLOCK | MODE_VISIBLE | MODE_FOCUSED;
 
-	clock_gettime(CLOCK_MONOTONIC, &xsel.tclick1);
-	clock_gettime(CLOCK_MONOTONIC, &xsel.tclick2);
 	xsel.primary = NULL;
 	xsel.clipboard = NULL;
 	selinit();

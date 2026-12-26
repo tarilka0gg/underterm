@@ -151,8 +151,6 @@ typedef struct {
 typedef struct {
 	Atom xtarget;
 	char *primary, *clipboard;
-	struct timespec tclick1;
-	struct timespec tclick2;
 } XSelection;
 
 /* Font structure */
@@ -191,6 +189,8 @@ static int kittykey(KeySym, KeySym, KeySym, uint, const char *, int, int);
 static int xlinkclick(int, int);
 static int xlinkhover(int, int, int);
 static int toasttick(const struct timespec *, double *);
+static int barkey(KeySym, uint);
+static void dragscrolltick(double *);
 static void xdrawglyphfontspecs(const XftGlyphFontSpec *, Glyph, int, int, int);
 static void xdrawglyph(Glyph, int, int);
 static void xdrawimages(Glyph, Line, int x1, int y1, int x2);
@@ -218,6 +218,11 @@ static float brailledot = 0.45f;
 static int ligatures = 1;
 /* a short notice in the corner when text was copied */
 static int copynotice = 1;
+#ifdef __ANDROID__
+static int scrollbar = 0; /* (a finger moves the text itself) */
+#else
+static int scrollbar = 1;
+#endif
 /* what opens a link that is Ctrl+clicked (the address is its argument) */
 static char *linkopen = "xdg-open";
 /* rows a notch of the wheel moves the view by; 0: as config.h has it */
@@ -737,22 +742,269 @@ mouseaction(XEvent *e, uint release)
 }
 
 /*
+ * The scroll bar at the window's right edge: beside the text if the padding
+ * has room for it, else over the last column. It is there while the view is
+ * scrolled back and while the pointer is at that edge (under X only the
+ * first). Dragged, the view goes with it; once it was clicked the arrow keys,
+ * Page Up and Down, Home and End move the view too, until another key.
+ */
+static struct {
+	int drag, grab;    /* held, so many pixels under its top */
+	int hover;
+	int keys;
+	int on, y, h, hot; /* as it was drawn last */
+} bar;
+
+/* Where it is, 0 for nowhere: x and w, and of the part to drag y and h. */
+static int
+bargeom(int *x, int *w, int *y, int *h)
+{
+	int back, n = scrollbar ? tscrollback(&back) : 0;
+	int gap = MAX(win.cw / 6, 1), all = win.h - 2 * gap;
+
+	if (n <= 0 || all < 2 * win.ch)
+		return 0;
+	*w = MAX(win.cw / 2, 4);
+	*x = win.w - gap - *w;
+	*h = MAX((double)all * win.th / win.ch / (n + win.th / win.ch),
+	         MIN(2 * win.ch, all / 2));
+	*y = gap + (double)(all - *h) * (n - back) / n + 0.5;
+	return 1;
+}
+
+/* Whether that is the place to take hold of it. */
+static int
+barat(int px)
+{
+	int x, w, y, h, back = 0;
+
+	if (!bargeom(&x, &w, &y, &h))
+		return 0;
+	tscrollback(&back);
+	/* (over the text only while it is there to be seen) */
+	return px >= (back || bar.drag ? MIN(x, win.hborderpx + win.tw)
+	                               : win.hborderpx + win.tw);
+}
+
+static void
+barmove(int py)
+{
+	int x, w, y, h, back, n, gap = MAX(win.cw / 6, 1), room;
+
+	if (!bargeom(&x, &w, &y, &h))
+		return;
+	n = tscrollback(&back);
+	room = MAX(win.h - 2 * gap - h, 1);
+	y = py - bar.grab - gap;
+	LIMIT(y, 0, room);
+	tscrollto(n - (int)((double)y * n / room + 0.5));
+}
+
+/* A press of the left button there: beside the part to drag, that part comes
+ * to the pointer first. */
+static int
+barpress(XEvent *e)
+{
+	int x, w, y, h, back;
+
+	bar.keys = 0;
+	if (e->xbutton.button != Button1 || !barat(e->xbutton.x))
+		return 0;
+	tscrollback(&back);
+	tscrollto(back); /* (all rows are counted from now on) */
+	if (!bargeom(&x, &w, &y, &h))
+		return 0;
+	bar.drag = bar.keys = 1;
+	bar.grab = e->xbutton.y - y;
+	if (!BETWEEN(bar.grab, 0, h - 1)) {
+		bar.grab = h / 2;
+		barmove(e->xbutton.y);
+	}
+	return 1;
+}
+
+/* The pointer is there, or not any more: 1 if that changes how it looks.
+ * (Only the Wayland program is told where the pointer is all the time.) */
+int
+barhover(int px)
+{
+	int was = bar.hover;
+
+	bar.hover = px >= 0 && barat(px);
+	return bar.hover != was;
+}
+
+/* A key after a click on it: 1 if it moved the view. */
+static int
+barkey(KeySym k, uint state)
+{
+	static struct timespec last;
+	struct timespec now;
+	int back = 0, n, by;
+
+	if (!bar.keys || BETWEEN(k, XK_Shift_L, XK_Hyper_R))
+		return 0;
+	n = tscrollback(&back);
+	by = k == XK_Up ? 1 : k == XK_Down ? -1 :
+	     k == XK_Prior ? tpagerows() : k == XK_Next ? -tpagerows() :
+	     k == XK_Home ? n : k == XK_End ? -back : 0;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	/* at the bottom they are the program's again, but not those of a key
+	 * that is still held */
+	if (!n || (state & (ShiftMask | ControlMask | Mod1Mask | Mod4Mask)) ||
+	    (!by && k != XK_End) || (!back && TIMEDIFF(now, last) > 300)) {
+		bar.keys = 0;
+		return 0;
+	}
+	last = now;
+	if (k == XK_Home)
+		tscrollto(INT_MAX / 2);
+	else
+		kscroll(by);
+	return 1;
+}
+
+/*
+ * A selection dragged past the first or the last row: the view scrolls for as
+ * long as the pointer is there, faster further out and after a while.
+ */
+static struct {
+	int dir;           /* 1 back, -1 forward */
+	struct timespec since, next;
+	XEvent e;          /* where the pointer is */
+} dragscroll;
+
+static void
+dragscrollat(XEvent *e)
+{
+	int y = e->xbutton.y, dir;
+
+	dir = y < win.vborderpx || y <= 0 ? 1 :
+	      y >= win.vborderpx + win.th || y >= win.h - 1 ? -1 : 0;
+	if (dir != dragscroll.dir) {
+		clock_gettime(CLOCK_MONOTONIC, &dragscroll.since);
+		dragscroll.next = dragscroll.since;
+		dragscroll.next.tv_nsec += 120 * 1000000L; /* not when just touched */
+		dragscroll.next.tv_sec += dragscroll.next.tv_nsec / 1000000000L;
+		dragscroll.next.tv_nsec %= 1000000000L;
+	}
+	dragscroll.dir = dir;
+	dragscroll.e = *e;
+}
+
+/* Scrolls if it is time to; *timeout becomes the time to the next step. */
+static void
+dragscrolltick(double *timeout)
+{
+	struct timespec now;
+	double left;
+	int back = 0, n, y = dragscroll.e.xbutton.y, out;
+
+	if (!dragscroll.dir)
+		return;
+	n = tscrollback(&back);
+	if (!(buttons & 1) || (dragscroll.dir > 0 ? back >= n : !back))
+		return;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	if ((left = TIMEDIFF(dragscroll.next, now)) <= 0) {
+		out = dragscroll.dir > 0 ? win.vborderpx - y :
+		                           y - win.vborderpx - win.th;
+		n = (1 + MAX(out, 0) / win.ch) *
+		    (1 + TIMEDIFF(now, dragscroll.since) / 1000);
+		kscroll(dragscroll.dir * MIN(n, tpagerows()));
+		mousesel(&dragscroll.e, 0);
+		left = 30;
+		dragscroll.next = now;
+		dragscroll.next.tv_nsec += 30 * 1000000L;
+		dragscroll.next.tv_sec += dragscroll.next.tv_nsec / 1000000000L;
+		dragscroll.next.tv_nsec %= 1000000000L;
+	}
+	*timeout = *timeout < 0 ? left : MIN(*timeout, left);
+}
+
+/*
+ * What the clicks of the left button at one place come to: SNAP_WORD for the
+ * second and SNAP_LINE for the third. They are timed by when they were made,
+ * not by when a busy machine came to them.
+ */
+static int
+clicksnap(XEvent *e)
+{
+	static Time t1, t2;
+	static int n, col, row;
+	struct timespec now;
+	Time t = e->xbutton.time;
+	int c = evcol(e), r = evrow(e), snap = 0;
+
+	if (!t) {
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		t = (Time)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+	}
+	if (n && (r != row || !BETWEEN(c - col, -1, 1)))
+		n = 0;
+	if (n > 1 && (uint32_t)(t - t2) <= tripleclicktimeout)
+		snap = SNAP_LINE;
+	else if (n && (uint32_t)(t - t1) <= doubleclicktimeout)
+		snap = SNAP_WORD;
+	n = MIN(n + 1, 2);
+	t2 = t1;
+	t1 = t;
+	col = c;
+	row = r;
+	return snap;
+}
+
+/* The selection goes to the clipboard, unless a double click found only
+ * blanks, or in a program that takes the clicks itself no word: a button of
+ * it that is clicked quickly does not take the place of what was copied. */
+static void
+copysel(int snap, int clicks)
+{
+	char *s = getsel(), *p;
+	Rune r;
+	size_t l;
+	int word = 0, any = 0;
+
+	if (!s)
+		return;
+	for (p = s; *p && (l = utf8decode(p, &r, strlen(p))); p += l) {
+		any |= r != ' ' && r != '\n';
+		word |= r < 0x80 ? isalnum(r) != 0 :
+		        r > 0xbf && !BETWEEN(r, 0x2000, 0x2bff) &&
+		        !BETWEEN(r, 0xe000, 0xf8ff) && r < 0xf0000;
+	}
+	free(s);
+	if (!snap || (clicks ? word : any))
+		xclipcopy();
+}
+
+/* Whether a character is drawn to be a scroll bar or a border. */
+static int
+isframe(Rune u)
+{
+	return BETWEEN(u, 0x2500, 0x259f) || BETWEEN(u, 0x1fb00, 0x1fbaf);
+}
+
+/*
  * In mouse mode a left click still starts a selection, but one that ends
  * where it began (a click or a touchpad tap, no drag) goes to the
- * application instead: clicks work in TUIs, drags still select.
+ * application instead: clicks work in TUIs, drags still select. Two clicks
+ * do both, the word is copied as well. A drag that starts on a line or a
+ * block is the application's, if it asked for drags: its scroll bar, or the
+ * border between two parts of it.
  */
 static XEvent b1press;
-static int b1click;
+static int b1click, b1app, b1snap;
 
 void
 bpress(XEvent *e)
 {
 	int btn = e->xbutton.button;
-	struct timespec now;
-	int snap;
 
 	if (1 <= btn && btn <= 11)
 		buttons |= 1 << (btn-1);
+	if (barpress(e))
+		return;
 	if (IS_SET(MODE_MOUSE))
 		tleftmodes();
 
@@ -776,22 +1028,17 @@ bpress(XEvent *e)
 		b1click = IS_SET(MODE_MOUSE) && !forced(e->xbutton.state);
 		if (b1click)
 			b1press = *e;
-		/*
-		 * If the user clicks below predefined timeouts specific
-		 * snapping behaviour is exposed.
-		 */
-		clock_gettime(CLOCK_MONOTONIC, &now);
-		if (TIMEDIFF(now, xsel.tclick2) <= tripleclicktimeout) {
-			snap = SNAP_LINE;
-		} else if (TIMEDIFF(now, xsel.tclick1) <= doubleclicktimeout) {
-			snap = SNAP_WORD;
-		} else {
-			snap = 0;
+		dragscroll.dir = 0;
+		b1snap = clicksnap(e);
+		if (b1click && (IS_SET(MODE_MOUSEMOTION) || IS_SET(MODE_MOUSEMANY)) &&
+		    isframe(getglyphat(evcol(e), evrow(e)).u)) {
+			b1click = 0;
+			b1app = 1;
+			selclear();
+			mousereport(e);
+			return;
 		}
-		xsel.tclick2 = xsel.tclick1;
-		xsel.tclick1 = now;
-
-		selstart(evcol(e), evrow(e), snap);
+		selstart(evcol(e), evrow(e), b1snap);
 	}
 }
 
@@ -1219,9 +1466,22 @@ brelease(XEvent *e)
 	if (1 <= btn && btn <= 11)
 		buttons &= ~(1 << (btn-1));
 
-	if (btn == Button1 && linkclick) {
-		linkclick = 0;
-		return;
+	if (btn == Button1) {
+		dragscroll.dir = 0;
+		if (bar.drag) {
+			bar.drag = 0;
+			return;
+		}
+		if (linkclick) {
+			linkclick = 0;
+			return;
+		}
+		if (b1app) {
+			b1app = 0;
+			if (IS_SET(MODE_MOUSE))
+				mousereport(e);
+			return;
+		}
 	}
 
 	if (IS_SET(MODE_MOUSE) && btn != Button1 && !forced(e->xbutton.state)) {
@@ -1234,39 +1494,48 @@ brelease(XEvent *e)
 	if (btn == Button1 && b1click) {
 		b1click = 0;
 		if (IS_SET(MODE_MOUSE)) {
-			selclear();
+			if (b1snap) {
+				mousesel(e, 1);
+				copysel(b1snap, 1);
+			} else {
+				selclear();
+			}
 			mousereport(&b1press);
 			mousereport(e);
 			return;
 		}
 	}
 	if (btn == Button1) {
-		char *s;
-
 		mousesel(e, 1);
 		/* a finished selection also goes to the clipboard (Ctrl+V pastes
 		 * it); a click that selected nothing leaves it as it was */
-		if ((s = getsel())) {
-			free(s);
-			xclipcopy();
-		}
+		copysel(b1snap, 0);
 	}
 }
 
 void
 bmotion(XEvent *e)
 {
+	if (bar.drag) {
+		barmove(e->xbutton.y);
+		return;
+	}
 	if (IS_SET(MODE_MOUSE))
 		tleftmodes();
-	if (IS_SET(MODE_MOUSE) && !(buttons & 1) && !forced(e->xbutton.state)) {
+	if (IS_SET(MODE_MOUSE) && (b1app ||
+	    (!(buttons & 1) && !forced(e->xbutton.state)))) {
 		mousereport(e);
 		return;
 	}
+	if (b1app)
+		return;
 
 	/* moved off the cell it was pressed in: a selection, not a click */
 	if (b1click && (evcol(e) != evcol(&b1press) || evrow(e) != evrow(&b1press)))
 		b1click = 0;
 	mousesel(e, 0);
+	if (buttons & 1 && !b1click)
+		dragscrollat(e);
 }
 
 void
@@ -1901,8 +2170,6 @@ xinit(int cols, int rows)
 	XMapWindow(xw.dpy, xw.win);
 	XSync(xw.dpy, False);
 
-	clock_gettime(CLOCK_MONOTONIC, &xsel.tclick1);
-	clock_gettime(CLOCK_MONOTONIC, &xsel.tclick2);
 	xsel.primary = NULL;
 	xsel.clipboard = NULL;
 	xsel.xtarget = XInternAtom(xw.dpy, "UTF8_STRING", 0);
@@ -2284,6 +2551,7 @@ toasttick(const struct timespec *now, double *timeout)
 {
 	double left;
 
+	dragscrolltick(timeout);
 	if (!toast[0])
 		return 0;
 	left = TIMEDIFF(toastend, (*now));
@@ -2380,6 +2648,76 @@ xdrawtoast(void)
 		num = xmakeglyphfontspecs(specs, g + i, len, x, y);
 		xdrawglyphfontspecs(specs, g[i], num, x, y);
 	}
+}
+
+static void
+barcolor(XftColor *c, double part)
+{
+	Color *fg = &dc.col[IS_SET(MODE_REVERSE) ? defaultbg : defaultfg];
+	Color *bg = &dc.col[IS_SET(MODE_REVERSE) ? defaultfg : defaultbg];
+	XRenderColor r = { .alpha = 0xffff };
+
+	r.red = bg->color.red + (fg->color.red - bg->color.red) * part;
+	r.green = bg->color.green + (fg->color.green - bg->color.green) * part;
+	r.blue = bg->color.blue + (fg->color.blue - bg->color.blue) * part;
+	XftColorAllocValue(xw.dpy, xw.vis, xw.cmap, &r, c);
+}
+
+/* How it is to be drawn now: 1 if that is not how it is on the screen. */
+static int
+barnow(int *x, int *w, int *y, int *h, int *on, int *hot)
+{
+	int back = 0;
+
+	*on = bargeom(x, w, y, h) &&
+	      ((tscrollback(&back) && back) || bar.hover || bar.drag);
+	*hot = bar.hover || bar.drag;
+	return *on != bar.on || (*on && (*y != bar.y || *h != bar.h || *hot != bar.hot));
+}
+
+/* The columns at the end of each row that have to be drawn again because it
+ * was over them. */
+int
+xbarcells(int moved)
+{
+	int x, w, y, h, on, hot, end = win.hborderpx + win.tw;
+
+	if (!bar.on || (!barnow(&x, &w, &y, &h, &on, &hot) && !moved))
+		return 0;
+	x = win.w - MAX(win.cw / 6, 1) - MAX(win.cw / 2, 4);
+	return x < end ? (end - x + win.cw - 1) / win.cw : 0;
+}
+
+/* After the rows y1 to y2 were drawn (moved: and others moved). */
+void
+xdrawbar(int y1, int y2, int moved)
+{
+	int x, w, y, h, on, hot, change, a, b, gap = MAX(win.cw / 6, 1);
+	XftColor c;
+
+	change = barnow(&x, &w, &y, &h, &on, &hot);
+	if (!on && !bar.on)
+		return;
+	w = MAX(win.cw / 2, 4);
+	x = win.w - gap - w;
+	a = y1 <= 0 || change || moved ? 0 : win.vborderpx + y1 * win.ch;
+	b = y2 >= win.th / win.ch - 1 || change || moved ? win.h :
+	    win.vborderpx + (y2 + 1) * win.ch;
+	if (a < b && x >= win.hborderpx + win.tw)
+		xclear(x, a, x + w, b);
+	if (on) {
+		a = MAX(a, y);
+		b = MIN(b, y + h);
+		if (a < b) {
+			barcolor(&c, hot ? 0.7 : 0.45);
+			xstale(x, a, x + w, b);
+			XftDrawRect(xw.draw, &c, x, a, w, b - a);
+		}
+	}
+	bar.on = on;
+	bar.y = y;
+	bar.h = h;
+	bar.hot = hot;
 }
 
 /* ---- ligatures: the text of a run shaped by HarfBuzz ---- */
@@ -3732,6 +4070,8 @@ kpress(XEvent *ev)
 		len = XLookupString(e, buf, sizeof buf, &ksym, NULL);
 	}
 	if ((find = searchkey(ksym, e->state, buf, len)) == 1)
+		return;
+	if (barkey(ksym, e->state))
 		return;
 
 	/* 1. shortcuts */

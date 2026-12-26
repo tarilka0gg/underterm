@@ -16,6 +16,8 @@ What it does:
 
 - **Kitty graphics protocol**, with frames taken from shared memory. A picture made for the window is drawn at its own size, pixel for pixel; larger or smaller ones are scaled as they are drawn. Pictures can sit under the text, which is how `yt` shows video. On Wayland with an Intel GPU a playing video goes to the compositor as it is, without a copy (`UNDERTERM_DIRECT=0` turns that off).
 - **Scrollback** of 100,000 lines (set at build time) that scrolls line by line and re-wraps when the window changes size: the last 1,500 or so at once, the older ones when nothing else is to do or you scroll there, so dragging an edge does not wait for them.
+- **A scroll bar** at the right edge, there while the view is scrolled back and under the pointer (under X11 only the first). Drag it, or click it and use the arrow keys.
+- **Selecting past the edge**: hold the drag above the first row or below the last and the view scrolls on. A double click takes the word, a triple click the line, also in a program that uses the mouse itself. What is selected is copied.
 - **Synchronized output**, so full-screen programs redraw without tearing.
 - **Search in the scrollback** (Ctrl+Shift+F): type, and the view goes to what is found as you type; Enter goes on to older text, Shift+Enter to newer, Escape ends it. Upper and lower case are one unless you type an upper case letter.
 - **Pictures from the clipboard**: Ctrl+V with a picture copied reaches the program inside, so one that takes pictures (`chat`, for one) can fetch it.
@@ -32,6 +34,7 @@ What it does:
 - **Memory for what is there:** on Wayland the window's picture ends below the last row with something on it, and the compositor fills in the background under it. A window that was just opened needs a sixteenth of a full picture.
 - **Quiet when idle:** nothing is drawn and nothing wakes up while the screen does not change; a spare buffer is given back after two seconds (after 20 in the window you type in, if it is larger than 1 MB: the next key does not have to wait for a new one). On Wayland the window's own picture goes too after 20 more, if it is larger than 1 MB. Where the compositor has a copy of its own and gave the buffer back (sway), it is let go. Where the compositor keeps the buffer as well as a copy (niri, on an Intel GPU), it shows the window straight from that memory and the copy goes. The window is drawn whole at the next change, so the first key after such a rest takes 2 to 3 ms longer. Memory goes back to the system too: the decoded form of a picture once it is drawn, pictures out of sight (their files bring them back), a cleared scrollback.
 - **A small scrollback:** rows are kept packed, and compressed once the window is quiet, about 1,000 at a time. 100,000 lines of `ls -lR` take 7 MB while they come in and 1.3 MB at rest. They are unpacked as you scroll to them.
+- **A held key stops when you let go**: on Wayland each terminal repeats held keys itself, and goes on typing while a busy compositor is late to say that the key is up. underterm asks it first.
 - On Wayland: fractional scaling, Braille and block characters drawn by the terminal itself (no gaps in art), Ctrl shortcuts that work on non-Latin keyboard layouts, primary selection and clipboard.
 
 In process lists (`ps`, `btop`) both programs appear under the short name `undtrm`.
@@ -153,7 +156,7 @@ mouse = back paste
 | Text | `font`, `cell-width`, `cell-height`, `bold-is-bright`, `faint-blend`, `ligatures`, `braille-dot`, `blink-time` |
 | Cursor | `cursor-shape`, `cursor-thickness` |
 | Window | `padding-x`, `padding-y`, `align-x`, `align-y` |
-| Scrollback, mouse, clipboard | `scrollback`, `wheel-lines`, `word-delimiters`, `double-click-time`, `triple-click-time`, `rectangle-select`, `mouse-override`, `copy-notice`, `clipboard-write`, `link-open` |
+| Scrollback, mouse, clipboard | `scrollback`, `wheel-lines`, `word-delimiters`, `double-click-time`, `triple-click-time`, `rectangle-select`, `mouse-override`, `scroll-bar`, `copy-notice`, `clipboard-write`, `link-open` |
 | Drawing | `min-latency`, `max-latency`, `picture-memory`, `picture-files` |
 | Of windows opened from then on | `shell`, `term`, `columns`, `rows` |
 
@@ -178,12 +181,14 @@ The Wayland program keeps which fonts it was given in `~/.cache/underterm/fonts`
 | Ctrl+V | pastes |
 | Ctrl+Shift+C / V | copy / paste |
 | Shift+PageUp / PageDown, wheel | scroll back |
+| Scroll bar at the right edge | drag it, or click it and use Up, Down, PageUp, PageDown, Home and End |
+| Double / triple click, drag | selects a word / a line / what the pointer passes, and copies it; held past the first or last row, the view scrolls on |
 | Ctrl+Shift+Up / Down | to the prompt before / after |
 | Ctrl+Shift+F | searches the scrollback: Enter or Up older, Shift+Enter or Down newer, Ctrl+C copies what was found, Escape ends |
 | Ctrl+- / Ctrl+= / Ctrl+0 | smaller / larger / default font |
 | Ctrl+click | opens the link under the pointer |
 
-All but Ctrl+click can be changed, and others added, with `key` and `mouse` lines in the [settings](#settings).
+The keys can be changed, and others added, with `key` and `mouse` lines in the [settings](#settings).
 
 For the prompt jump the shell has to mark its prompts. In zsh:
 

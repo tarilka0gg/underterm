@@ -47,14 +47,17 @@
 # what ends a word, for a double click
 #word-delimiters = " "
 # the longest time between the clicks, in ms
-#double-click-time = 300
-#triple-click-time = 600
+#double-click-time = 500
+#triple-click-time = 1000
 # the key held to select a rectangle: shift, ctrl, alt, super, two of them
 # (ctrl+alt) or none
 #rectangle-select = alt
 # held, clicks, the wheel and the other buttons are underterm's also in a program
 # that uses the mouse itself (dragging selects without it)
 #mouse-override = shift
+# the scroll bar at the right edge, there while the view is scrolled back and
+# under the pointer: drag it, or click it and use the arrow keys
+#scroll-bar = true
 # "Copied 12 characters" in the corner
 #copy-notice = true
 # programs may put text in the clipboard (OSC 52), also from another machine
