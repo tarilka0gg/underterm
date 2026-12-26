@@ -24,7 +24,7 @@ What it does:
 - **Prompt marks** (OSC 133): Ctrl+Shift+Up and Ctrl+Shift+Down jump to the prompt before and after.
 - **Ligatures**: `->`, `=>`, `!=` and the like as the font joins them (HarfBuzz); only runs with such pairs are shaped, so plain text costs nothing more.
 - **Kitty keyboard protocol**, for programs that ask for it (Neovim, Helix, fish, kakoune): Ctrl+I apart from Tab, key releases, all modifiers.
-- **Nothing left behind by a program that was killed** or a connection that broke: the mouse, focus and keyboard reports it had asked for stop instead of being typed into the shell (`35;24;7M…`), and with prompt marks its screen is left too.
+- **Nothing left behind by a program that was killed** or a connection that broke: the mouse, focus and keyboard reports it had asked for stop instead of being typed into the shell (`35;24;7M…`), and with prompt marks its screen is left too. With them it also works behind `ssh`, `script` and the like, where the terminal cannot see which program runs.
 - **Clickable links**: Ctrl+click opens an address written in the text or a link a program marked (OSC 8, as `ls --hyperlink` prints); on Wayland, holding Ctrl over one underlines it.
 - **A notice when text is copied**, in the bottom right corner for a moment.
 - **Drag and drop**: dropped files come in as their paths, quoted for the shell.
@@ -190,10 +190,11 @@ The Wayland program keeps which fonts it was given in `~/.cache/underterm/fonts`
 
 The keys can be changed, and others added, with `key` and `mouse` lines in the [settings](#settings).
 
-For the prompt jump the shell has to mark its prompts. In zsh:
+For the prompt jump the shell has to mark its prompts, and for all of a killed program to go behind `ssh` or `script` also where a command starts and ends. In zsh (fish does it by itself):
 
 ```sh
-precmd() { print -n '\e]133;A\e\\' }
+preexec() { print -n '\e]133;C\e\\' }
+precmd() { print -n '\e]133;D\e\\\e]133;A\e\\' }
 ```
 
 ## Over ssh

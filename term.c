@@ -111,6 +111,14 @@ enum mode_owner {
 	OWN_COUNT
 };
 
+/* what the shell was at, as its marks (OSC 133) tell, and with that who
+ * turned a mode on */
+enum shell_state {
+	SH_UNKNOWN,
+	SH_PROMPT,       /* it prompts: the shell itself */
+	SH_RUNS          /* it runs a command: that */
+};
+
 enum cursor_movement {
 	CURSOR_SAVE,
 	CURSOR_LOAD
@@ -288,6 +296,9 @@ typedef struct {
 	int kbd[2], kbdstack[2][16], kbdn[2];
 	/* who turned these on: the foreground process group at that time */
 	pid_t owner[OWN_COUNT];
+	char by[OWN_COUNT];     /* and what the shell was at (shell_state) */
+	pid_t markpg;           /* the group its last mark came through */
+	int shell;              /* what it is at */
 } Term;
 
 /* CSI Escape sequence structs */
@@ -356,7 +367,7 @@ static ushort tlinkid(const char *);
 static void tkbdproto(int, int, int);
 static void town(int);
 static void tsoftreset(void);
-static void tpromptreset(void);
+static void tpromptreset(int);
 static int tmodestate(int, int);
 static void tsoftdirt(int, int);
 static void tsetscroll(int, int);
@@ -1933,6 +1944,7 @@ town(int which)
 	pid_t p = tcgetpgrp(cmdfd);
 
 	term.owner[which] = p > 0 ? p : 0;
+	term.by[which] = p > 0 && p == term.markpg ? term.shell : SH_UNKNOWN;
 }
 
 /*
@@ -1946,7 +1958,7 @@ tgone(int which)
 	pid_t p = term.owner[which];
 
 	if (p <= 0)
-		return 0;
+		return p < 0;	/* (-1: a prompt told that it is) */
 	if (kill(-p, 0) < 0 && errno == ESRCH)
 		return 1;
 	return p != pid && pid > 0 && tcgetpgrp(cmdfd) == pid;
@@ -1975,10 +1987,37 @@ tleftmodes(void)
 		xsetmode(0, MODE_FOCUS);
 }
 
-/* A shell is about to prompt: the rest of what a killed program left. */
-static void
-tpromptreset(void)
+/*
+ * Whether a mode was turned on through the process that is in the foreground
+ * now, and not by the shell for its prompt. That process may only pass on
+ * what a shell on another terminal or machine says (ssh, script,
+ * homectl-pty): who runs behind it cannot be asked.
+ */
+static int
+tthrough(int which)
 {
+	return term.owner[which] > 0 && term.by[which] != SH_PROMPT &&
+	       term.owner[which] == tcgetpgrp(cmdfd);
+}
+
+/*
+ * A shell is about to prompt, or (ended) says that its command ended: the
+ * rest of what a killed program left.
+ */
+static void
+tpromptreset(int ended)
+{
+	int i, left;
+
+	/* No shell prompts with the mouse on or on the alternate screen: with
+	 * one of those left, all is. Else only the shell's word counts, some
+	 * programs mark prompts of their own while they run. */
+	left = (xmodeset(MODE_MOUSE) && tthrough(OWN_MOUSE)) ||
+	       (IS_SET(MODE_ALTSCREEN) && tthrough(OWN_ALTSCREEN));
+	for (i = 0; i < OWN_COUNT; i++) {
+		if (tthrough(i) && (left || (ended && term.by[i] == SH_RUNS)))
+			term.owner[i] = -1;
+	}
 	tleftmodes();
 	if (IS_SET(MODE_ALTSCREEN) && tgone(OWN_ALTSCREEN)) {
 		tsetmode(1, 0, (const int[]){ 1049 }, 1);
@@ -1988,6 +2027,28 @@ tpromptreset(void)
 		xsetmode(0, MODE_HIDE);
 	if (xmodeset(MODE_APPCURSOR | MODE_APPKEYPAD) && tgone(OWN_KEYS))
 		xsetmode(0, MODE_APPCURSOR | MODE_APPKEYPAD);
+}
+
+/*
+ * The shell's marks (OSC 133): A, a prompt starts; C, a command starts;
+ * D, it ended. A alone does not tell when a command runs.
+ */
+static void
+tshellmark(char c)
+{
+	pid_t p = tcgetpgrp(cmdfd);
+
+	if (c != 'A' && c != 'C' && c != 'D')
+		return;
+	if (c != 'C')
+		tpromptreset(c == 'D');
+	if (p != term.markpg)
+		term.shell = SH_UNKNOWN;
+	term.markpg = p;
+	if (c == 'C')
+		term.shell = SH_RUNS;
+	else if (term.shell != SH_UNKNOWN)
+		term.shell = SH_PROMPT;
 }
 
 void
@@ -4552,8 +4613,8 @@ strhandle(void)
 			}
 			return;
 		case 133: /* shell integration: A, where a prompt starts */
-			if (narg > 1 && strescseq.args[1][0] == 'A')
-				tpromptreset();
+			if (narg > 1)
+				tshellmark(strescseq.args[1][0]);
 			if (narg > 1 && strescseq.args[1][0] == 'A' &&
 			    !IS_SET(MODE_ALTSCREEN))
 				term.line[term.c.y][0].mode |= ATTR_PROMPT;

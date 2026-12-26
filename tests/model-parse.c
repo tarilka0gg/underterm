@@ -110,6 +110,19 @@ static void replies(void) {
 	expect("keyboard flags", answers("\033[?u", "\033[?0u"));
 }
 
+/* cmdfd is a terminal whose foreground group is ours, or the socket again */
+static void behind(int on) {
+	static int sock = -1, slave; int m; char *name;
+	if (!on) { close(cmdfd); close(slave); cmdfd = sock; return; }
+	sock = cmdfd;
+	signal(SIGHUP, SIG_IGN); /* it is closed again */
+	setsid();
+	if ((m = posix_openpt(O_RDWR | O_NOCTTY)) < 0 || grantpt(m) || unlockpt(m) || !(name = ptsname(m)) || (slave = open(name, O_RDWR)) < 0) { perror("model-parse: a terminal"); exit(1); }
+	ioctl(slave, TIOCSCTTY, 0);
+	cmdfd = m;
+	expect("a terminal of our own", tcgetpgrp(cmdfd) == getpgrp());
+}
+
 static void modes(void) {
 	pid_t dead; int i;
 	fresh(""); answer("");
@@ -137,6 +150,27 @@ static void modes(void) {
 	put("\033]133;A\007");
 	expect("and then goes", !IS_SET(MODE_ALTSCREEN) && !xmodeset(MODE_HIDE) && term.bot == term.row - 1 && A.fg == defaultfg && term.line[0][2].u == 'g' && term.c.x == 9);
 	expect("its keyboard on the main screen too", term.kbd[0] == 0 && term.kbdn[0] == 0);
+	/* the same behind ssh, script or homectl-pty: that is all there is to
+	 * ask, and it runs on (the terminal of behind() is one, with this
+	 * program in the foreground) */
+	behind(1);
+#define ON "\033[>1u\033[?1049h\033[>1u\033[?1003;1006;1004h\033[?25l"
+	put("\033c\033]133;A\007$ chat" ON "text");
+	tleftmodes();
+	expect("behind ssh: nothing goes while it runs", tkbdflags() == 1 && xmodeset(MODE_MOUSEMANY) && xmodeset(MODE_FOCUS) && IS_SET(MODE_ALTSCREEN));
+	put("\033]133;A\007");
+	expect("behind ssh: all goes at the prompt", winmode == 0 && !IS_SET(MODE_ALTSCREEN) && term.kbdn[0] == 0 && term.kbdn[1] == 0);
+	put("\033c" ON "\033]133;A\007");
+	expect("... also at the first one", winmode == 0 && !IS_SET(MODE_ALTSCREEN) && term.kbdn[0] == 0);
+	put("\033c\033]133;A\007\033]133;C\007\033[>1u\033[?1004h\033]133;A\007");
+	expect("a program with marks of its own keeps its modes", tkbdflags() == 1 && xmodeset(MODE_FOCUS));
+	put("\033c\033]133;A\007\033]133;C\007\033[>1u\033[?1004h\033]133;D;137\007");
+	expect("until the shell says that it ended", tkbdflags() == 0 && !xmodeset(MODE_FOCUS));
+	put("\033[=5u\033[?1004h\033]133;A\007");
+	expect("what the shell sets for its prompt stays", tkbdflags() == 5 && xmodeset(MODE_FOCUS));
+	put("\033]133;C\007\033[?1003h\033]133;D\007\033]133;A\007");
+	expect("... also when the mouse of a command goes", tkbdflags() == 5 && xmodeset(MODE_FOCUS) && !xmodeset(MODE_MOUSE));
+	behind(0);
 	fresh("\033[?1000h");
 	expect("not known who: kept", (tleftmodes(), xmodeset(MODE_MOUSEBTN)));
 	fresh("");
@@ -196,6 +230,9 @@ static void copying(void) {
 }
 
 int main(void) {
+	pid_t kid; int st;
+	/* (in a child: a shell makes this process the leader of its group, which cannot have a terminal of its own) */
+	if ((kid = fork())) return waitpid(kid, &st, 0) == kid && WIFEXITED(st) ? WEXITSTATUS(st) : 1;
 	if (!setlocale(LC_CTYPE, "C.UTF-8")) { fprintf(stderr, "no UTF-8 locale\n"); return 1; }
 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, ptys)) { perror("socketpair"); return 1; }
 	ttyuse(ptys[0]);
