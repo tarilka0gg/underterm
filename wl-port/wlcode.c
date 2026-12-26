@@ -463,6 +463,19 @@ wunit(void)
 	return xw.scale / a;
 }
 
+/* UNDERTERM_BAND=0: all of the window is one surface with one buffer, for a
+ * compositor that makes each surface see-through or blurred by itself. */
+static int
+wwhole(void)
+{
+	static int whole = -1;
+	const char *s;
+
+	if (whole < 0)
+		whole = (s = getenv("UNDERTERM_BAND")) && !strcmp(s, "0");
+	return whole;
+}
+
 /* Something goes in the pixel rows before y1: the band gets that high, first
  * a sixteenth of the window, then so many eighths, and all of it for the last
  * two. */
@@ -471,16 +484,13 @@ wneed(int y1)
 {
 	WBuf *b = xw.back, *o;
 	int h, y, t = wunit(), step = (win.h / 8 / t + 1) * t;
-	static int noband = -1;
 
 	if (y1 <= xw.band || !b || !b->data)
 		return;
-	if (noband < 0)
-		noband = getenv("UNDERTERM_BAND") && !strcmp(getenv("UNDERTERM_BAND"), "0");
 	h = (win.h / 16 / t + 1) * t;
 	if (h < y1)
 		h = (y1 + step - 1) / step * step;
-	if (noband || h > win.h - step || !xw.subcompositor || !xw.viewport)
+	if (wwhole() || h > win.h - step || !xw.subcompositor || !xw.viewport)
 		h = win.h;
 	wmemory(b, h);
 	pixman_fill(b->data, win.w, 32, 0, xw.band, win.w, h - xw.band, xw.blank);
@@ -1398,7 +1408,7 @@ wlgive(int do_it)
 
 	if (!xw.buf || xw.gave || b != xw.front || !b->busy || b->nstale || !wlarge() ||
 	    xw.framecb || xw.dmgany || xw.lay || xw.covers || !xw.direct ||
-	    !xw.dmabuf || !xw.subcompositor || !xw.viewport)
+	    !xw.dmabuf || !xw.subcompositor || !xw.viewport || wwhole())
 		return xw.giving = 0;
 	if (!do_it)
 		return !xw.giving;

@@ -216,6 +216,11 @@ foreground, cursor-color, cursor-text.
 .BR UNDERTERM_CONFIG ", " UNDERTERM_COLORS
 Other files instead of the two above.
 .TP
+.B UNDERTERM_BAND
+0 makes the window one surface on Wayland, for compositors that blur windows
+or make them see-through: without it a line can show below the last row with
+text. Takes some more memory.
+.TP
 .B UNDERTERM_DEBUG
 When set, sequences and pictures that programs send and that are not understood
 are told on stderr.
