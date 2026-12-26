@@ -1,4 +1,6 @@
+#ifdef __SSE2__
 #include <emmintrin.h>
+#endif
 /* wmaskrow_avx2 (wl-port/shim.c) against wblend: every coverage, colour and
  * colour under it, every length, and nothing touched past a row's end; and
  * grwl_over_row_const (wl-port/grwl.h), past the cache or not, against
@@ -11,10 +13,10 @@
 int
 main(void)
 {
+	int i, n;
 #ifdef WMASK_AVX2
 	uint32_t p[40], q[40], f, d, a;
 	unsigned char m[40];
-	int i, n;
 
 	if (!__builtin_cpu_supports("avx2"))
 		return puts("mask-row-check: no AVX2 here"), 0;

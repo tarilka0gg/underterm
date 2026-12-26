@@ -3,7 +3,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#ifdef __SSE2__
 #include <emmintrin.h>
+#endif
 
 static inline uint32_t
 grwl_lerp(uint32_t a, uint32_t b, uint32_t f)

@@ -1,0 +1,68 @@
+name: Build
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Linux (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, os: ubuntu-24.04 }
+          - { arch: aarch64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config python3 \
+            libwayland-dev wayland-protocols libxkbcommon-dev libpixman-1-dev libfontconfig-dev \
+            libfreetype-dev libpng-dev zlib1g-dev libharfbuzz-dev libx11-dev libxft-dev \
+            libxrender-dev libxext-dev libx11-xcb-dev libxcb-shm0-dev libxcb1-dev libimlib2-dev \
+            ncurses-bin fonts-liberation xvfb sway grim
+      - name: Build
+        run: make -j4
+      - name: Check
+        run: make check
+      - name: Open a window (X11)
+        run: |
+          timeout 30 xvfb-run -a ./underterm-x11 -e sh -c 'stty size >x11.txt'
+          cat x11.txt && test -s x11.txt
+      - name: Open a window (Wayland)
+        run: |
+          export XDG_RUNTIME_DIR="$(mktemp -d)" WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
+          cat >session.sh <<'EOF'
+          uname -m; infocmp >/dev/null 2>&1 || true
+          printf '\033[31mred \033[32mgreen \033[34mblue\033[0m \342\224\214\342\224\200\342\224\220\n'
+          stty size | tee wayland.txt
+          sleep 2; grim window.png; swaymsg exit
+          EOF
+          echo "exec $PWD/underterm -e sh $PWD/session.sh" >sway.conf
+          timeout 60 sway -c sway.conf || true
+          cat wayland.txt && test -s wayland.txt && test -s window.png
+      - name: Pack
+        run: |
+          mkdir out
+          strip -o out/underterm underterm
+          strip -o out/underterm-x11 underterm-x11
+          file out/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: underterm-linux-${{ matrix.arch }}
+          path: out/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: window-${{ matrix.arch }}
+          path: window.png
