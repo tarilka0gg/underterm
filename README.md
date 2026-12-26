@@ -133,7 +133,7 @@ ANDROID_NDK=/path/to/ndk sh android/build.sh   # libutdeps.so, libutcore.so, lib
 
 ## Settings
 
-Two optional files in `~/.config/underterm/`. Both are read at start and again whenever they change: open windows follow at once, nothing is built or started anew. A line left out means the value underterm was built with. A line that cannot be used is named in the corner of the window (and on stderr), and the others count.
+Two optional files in `~/.config/underterm/`. Both are read at start and again whenever they change or are removed: open windows follow at once, nothing is built or started anew. A line left out means the value underterm was built with. A line that cannot be used is named in the corner of the window (and on stderr), and the others count.
 
 `config` has the settings and the keys. [`data/config`](data/config) lists all of them with their defaults; copy it there and take the `#` away from what you want to change:
 

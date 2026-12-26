@@ -6,6 +6,7 @@
  * and android/mkandroid.py make of it), in a file of its own so that
  * tests/settings.c can try it without a window.
  */
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <sys/stat.h>
@@ -1022,14 +1023,15 @@ unwritten(int wd, const char *name)
 	return 0;
 }
 
-/* What changed: 1 the colours, 2 the settings. */
-static int
-userfileschanged(void)
+/* What the watch has told by now: added to what changed (1 the colours, 2 the
+ * settings), and to what is gone, unless it is back. */
+static void
+readuserwatch(int *what, int *gone)
 {
 	union { struct inotify_event ev; char b[4096]; } buf;
 	struct inotify_event *ev;
 	ssize_t n, i;
-	int what = 0, now;
+	int now;
 
 	while ((n = read(userwatch, &buf, sizeof(buf))) > 0) {
 		for (i = 0; i + (ssize_t)sizeof(*ev) <= n; i += sizeof(*ev) + ev->len) {
@@ -1043,12 +1045,41 @@ userfileschanged(void)
 				now |= 2;
 			if (!strcmp(ev->name, "underterm")) /* the folder */
 				now |= 3;
-			else if (now && ev->mask & IN_CREATE && unwritten(ev->wd, ev->name))
+			if (ev->mask & (IN_DELETE | IN_MOVED_FROM)) {
+				*gone |= now;
+				continue;
+			}
+			*gone &= ~now;
+			if (now && ev->mask & IN_CREATE && unwritten(ev->wd, ev->name))
 				now = 0;
-			what |= now;
+			*what |= now;
 		}
 	}
-	return what;
+}
+
+/*
+ * What changed: 1 the colours, 2 the settings. Some editors put the old file
+ * aside and then write a new one: one that is gone gets BACKMS ms to come
+ * back, or the window would jump to the defaults and back at each save.
+ */
+#define BACKMS 50
+static int
+userfileschanged(void)
+{
+	struct pollfd pfd = { .fd = userwatch, .events = POLLIN };
+	struct timespec since, now;
+	int what = 0, gone = 0, left;
+
+	clock_gettime(CLOCK_MONOTONIC, &since);
+	for (;;) {
+		readuserwatch(&what, &gone);
+		if (!gone)
+			return what;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if ((left = BACKMS - (int)TIMEDIFF(now, since)) <= 0)
+			return what | gone;
+		poll(&pfd, 1, left);
+	}
 }
 
 /* The files read again, and the fonts loaded again if they are others now.

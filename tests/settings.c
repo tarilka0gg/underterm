@@ -9,6 +9,7 @@
 #include <X11/keysym.h>
 #include <math.h>
 #include <strings.h>
+#include <sys/wait.h>
 #include <assert.h>
 #include "term.c"
 #include "rowcolumn_diacritics_helpers.c"
@@ -479,7 +480,8 @@ static void
 watching(void)
 {
 	char home[200], under[300], cfg[400], tmp[400], cmd[1500];
-	int fd;
+	int fd, what;
+	pid_t pid;
 
 	snprintf(home, sizeof(home), "%s/home", dir);
 	snprintf(cmd, sizeof(cmd), "mkdir -p %s/.config %s/themes", home, home);
@@ -522,6 +524,30 @@ watching(void)
 	put(tmp, "padding-x = 7\n");
 	assert(!link(tmp, cfg) && !unlink(tmp));
 	OK(changed() == 2);
+	/* the old one put aside, and a new one written, as some editors do:
+	 * it is not told as gone in between */
+	snprintf(tmp, sizeof(tmp), "%s/config~", under);
+	assert(!rename(cfg, tmp));
+	fd = open(cfg, O_WRONLY | O_CREAT, 0644);
+	OK(!changed());
+	assert(write(fd, "padding-x = 8\n", 14) == 14);
+	close(fd);
+	assert(!unlink(tmp));
+	OK(changed() == 2);
+	OK(!changed());
+	/* the same when the new one is a moment late */
+	assert(!rename(cfg, tmp));
+	if (!(pid = fork())) {
+		usleep(10000);
+		put(cfg, "padding-x = 9\n");
+		_exit(0);
+	}
+	what = userfileschanged();
+	OK(!access(cfg, F_OK));
+	assert(pid > 0 && waitpid(pid, NULL, 0) == pid && !unlink(tmp));
+	OK((what | changed()) == 2);
+	reloaduserfiles(2);
+	OK(padx0 == 9);
 	/* put in its place */
 	snprintf(tmp, sizeof(tmp), "%s/.config.swp", under);
 	put(tmp, "padding-x = 6\n");
