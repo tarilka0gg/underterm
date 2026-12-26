@@ -985,7 +985,8 @@ watchuserfiles(void)
 	}
 	for (i = 0; i < (int)LEN(watched); i++) {
 		watched[i].wd = !watched[i].dir[0] ? -1 : inotify_add_watch(userwatch,
-				watched[i].dir, IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE);
+				watched[i].dir, IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO |
+				IN_CREATE | IN_DELETE);
 	}
 	for (i = 0; i < (int)LEN(watched); i++) {
 		for (j = 0; j < (int)LEN(watched) && old[i] != watched[j].wd; j++)
