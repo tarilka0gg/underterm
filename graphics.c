@@ -5501,7 +5501,7 @@ int gr_parse_command(char *buf, size_t len) {
 // base64 decoding part is basically copied from term.c
 ////////////////////////////////////////////////////////////////////////////////
 
-static const char gr_base64_digits[] = {
+static const signed char gr_base64_digits[] = {
 	0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
 	0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
 	0,  0,  0,  0,  0,  0,  0,  0,  0,  62, 0,  0,  0,  63, 52, 53, 54,
