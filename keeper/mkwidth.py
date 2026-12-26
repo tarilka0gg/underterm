@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """How many cells a character takes: one table for the core (gen/width.h) and
-for the page (gen/width.js), made from the data files of Unicode.
+for the page (gen/width.js), made from the data files of Unicode. Their license is
+in LICENSE-UNICODE and goes with the tables.
 
     mkwidth.py UCD                      makes both. UCD is a folder with
                                         EastAsianWidth.txt, emoji-data.txt,

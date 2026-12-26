@@ -345,7 +345,7 @@ class Measure:
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("-o")
-    p.add_argument("-t", default="/var/tmp/ctp-work/utweb/bench/meter/corpora/plain100")
+    p.add_argument("-t", required=True, help="a long text for the floods, 100 MB say")
     p.add_argument("-r", type=int, default=5)
     p.add_argument("what", nargs="*", default=["memory", "idle", "keys", "flood", "interrupt", "start", "rewrap"])
     args = p.parse_args()
