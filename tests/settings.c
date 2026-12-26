@@ -508,6 +508,7 @@ watching(void)
 	OK(!changed());
 	/* made anew and written slowly: not before it is whole */
 	unlink(cfg);
+	OK(changed() == 2);
 	fd = open(cfg, O_WRONLY | O_CREAT, 0644);
 	OK(!changed());
 	assert(write(fd, "padding-x = 5\n", 14) == 14);
@@ -516,7 +517,7 @@ watching(void)
 	OK(changed() == 2);
 	/* made elsewhere and linked here, whole */
 	unlink(cfg);
-	assert(!changed());
+	OK(changed() == 2);
 	snprintf(tmp, sizeof(tmp), "%s/.new", under);
 	put(tmp, "padding-x = 7\n");
 	assert(!link(tmp, cfg) && !unlink(tmp));
@@ -611,6 +612,29 @@ watching(void)
 	unlink(cfg);
 	reloaduserfiles(2);
 	OK(usedfont == font && font == settings[0].def.s);
+	put(cfg, "padding-x = 13\n");
+	reloaduserfiles(2);
+	OK(padx0 == 13);
+	while (changed()) ;
+	unlink(cfg);
+	OK(changed() == 2);
+	reloaduserfiles(2);
+	OK(padx0 == 0);
+	put(cfg, "padding-x = 14\n");
+	reloaduserfiles(2);
+	OK(padx0 == 14);
+	while (changed()) ;
+	snprintf(tmp, sizeof(tmp), "%s/.away", under);
+	rename(cfg, tmp);
+	OK(changed() == 2);
+	reloaduserfiles(2);
+	OK(padx0 == 0);
+	unlink(tmp);
+	snprintf(tmp, sizeof(tmp), "%s/colors", under);
+	unlink(tmp);
+	OK(changed() == 1);
+	reloaduserfiles(1);
+	OK(!usercol[1]);
 }
 
 /* Lines of nonsense: said to be so, and nothing worse. */
