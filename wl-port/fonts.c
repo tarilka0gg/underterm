@@ -50,6 +50,14 @@ strput(char **s, size_t *len, size_t *cap, const char *add)
 	*len += n;
 }
 
+static void
+fontsforget(void)
+{
+	free(fonts.head);
+	free(fonts.text);
+	memset(&fonts, 0, sizeof(fonts));
+}
+
 /* The file, or the directory it is in. */
 static int
 fontspath(char *buf, size_t size, int dir)

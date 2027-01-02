@@ -1,0 +1,76 @@
+.TH UNDERTERMCLIENT 1 underterm\-VERSION
+.SH NAME
+undertermclient \- open a terminal in a running underterm server
+.SH SYNOPSIS
+.B undertermclient
+.RB [ \-N ]
+.RB [ \-E ]
+.RB [ \-s
+.IR socket ]
+.RB [ \-D
+.IR directory ]
+.RI [ underterm\-options ...]
+.RI [[ \-e ]
+.IR command " ["
+.IR arguments " ...]]"
+.SH DESCRIPTION
+.B undertermclient
+connects to a server started with
+.B underterm \-\-server
+and asks it to open a terminal window. The terminal runs inside the server
+process; the client waits for it to close and exits with its status. All
+arguments other than the options below are given to
+.BR underterm (1)
+for the new terminal, such as
+.BR \-T ,
+.BR \-o ,
+.BR \-g ,
+.B \-e
+or a command.
+.SH OPTIONS
+.TP
+.BI \-s " socket" ", \-\-server\-socket=" socket
+Connect to this Unix socket instead of the default. The default is
+.IR $XDG_RUNTIME_DIR/underterm\-$WAYLAND_DISPLAY.sock ,
+or
+.I $XDG_RUNTIME_DIR/underterm.sock
+if
+.B WAYLAND_DISPLAY
+is not set.
+.TP
+.BI \-D " directory" ", \-\-working\-directory=" directory
+Start the terminal in
+.IR directory .
+By default it starts in the working directory of
+.BR undertermclient .
+.TP
+.BR \-E ", " \-\-client\-environment
+Give the terminal the environment of
+.BR undertermclient
+instead of that of the server.
+.TP
+.BR \-N ", " \-\-no\-wait
+Return at once after the server has accepted the request, without waiting
+for the terminal to close.
+.TP
+.B \-\-
+End the options of
+.BR undertermclient ;
+the arguments after it are passed to
+.BR underterm (1)
+even if they begin with a minus sign.
+.SH EXIT STATUS
+Without
+.BR \-N ,
+.B undertermclient
+exits with the status of the terminal. It exits with 220 if it cannot
+connect to the server or the server closes the connection unexpectedly.
+With
+.BR \-N ,
+it exits with 0 once the request is sent.
+.SH ENVIRONMENT
+.TP
+.BR XDG_RUNTIME_DIR ", " WAYLAND_DISPLAY
+Used to find the default server socket.
+.SH SEE ALSO
+.BR underterm (1)

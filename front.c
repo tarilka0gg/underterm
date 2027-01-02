@@ -1430,8 +1430,10 @@ xunloadfonts(void)
 	xunloadfont(&dc.bfont);
 	xunloadfont(&dc.ifont);
 	xunloadfont(&dc.ibfont);
-	FcPatternDestroy(stylepattern);
-	stylepattern = NULL;
+	if (stylepattern) {
+		FcPatternDestroy(stylepattern);
+		stylepattern = NULL;
+	}
 }
 
 
@@ -1691,6 +1693,8 @@ apart(void)
 			dup2(fd, 1);
 			dup2(fd, 2);
 		}
+		signal(SIGPIPE, SIG_DFL);
+		signal(SIGUSR1, SIG_DFL);
 		return 1;
 	}
 	if (pid > 0)
@@ -2435,11 +2439,13 @@ fontscale(const XftFont *f)
 #endif
 }
 
+static hb_buffer_t *cellshapebuf;
+
 /* The characters of one cell shaped with a font into a set; 0: it lacks one. */
 static int
 shapecell(XftFont *f, const Rune *r, int n, CellGlyphs *s)
 {
-	static hb_buffer_t *buf;
+	hb_buffer_t *buf = cellshapebuf;
 	hb_glyph_info_t *info;
 	hb_glyph_position_t *pos;
 	hb_font_t *font = hbfont(f);
@@ -2450,7 +2456,7 @@ shapecell(XftFont *f, const Rune *r, int n, CellGlyphs *s)
 	if (!font)
 		return 0;
 	if (!buf)
-		buf = hb_buffer_create();
+		buf = cellshapebuf = hb_buffer_create();
 	hb_buffer_clear_contents(buf);
 	hb_buffer_add_utf32(buf, r, n, 0, n);
 	hb_buffer_set_direction(buf, HB_DIRECTION_LTR);
@@ -2481,14 +2487,18 @@ ligchar(Rune r)
 }
 
 /* The glyphs of cells [0, n) of one font and look, as the font joins them. */
+static hb_buffer_t *ligbuf;
+static FT_UInt *liggot;
+static int liggotcap;
+
 static void
 hbshaperun(XftGlyphFontSpec *specs, const Rune *runes, const Glyph **cells,
            int n, hb_direction_t dir)
 {
-	static hb_buffer_t *buf;
+	hb_buffer_t *buf = ligbuf;
+	FT_UInt *got = liggot;
+	int gotcap = liggotcap;
 	static const hb_feature_t nokern = { HB_TAG('k','e','r','n'), 0, 0, (unsigned)-1 };
-	static FT_UInt *got;
-	static int gotcap;
 	hb_glyph_info_t *info;
 	hb_glyph_position_t *pos;
 	hb_font_t *font;
@@ -2503,7 +2513,7 @@ hbshaperun(XftGlyphFontSpec *specs, const Rune *runes, const Glyph **cells,
 	    !(font = hbfont(specs[0].font)))
 		return;
 	if (!buf)
-		buf = hb_buffer_create();
+		buf = ligbuf = hb_buffer_create();
 	hb_buffer_clear_contents(buf);
 	hb_buffer_set_content_type(buf, HB_BUFFER_CONTENT_TYPE_UNICODE);
 	for (i = 0; i < (unsigned)n; i++) {
@@ -2518,8 +2528,8 @@ hbshaperun(XftGlyphFontSpec *specs, const Rune *runes, const Glyph **cells,
 	hb_shape(font, buf, &nokern, 1);
 	info = hb_buffer_get_glyph_infos(buf, &ng);
 	if (n > gotcap) {
-		gotcap = n;
-		got = xrealloc(got, gotcap * sizeof(*got));
+		gotcap = liggotcap = n;
+		got = liggot = xrealloc(got, gotcap * sizeof(*got));
 	}
 	memset(got, 0, n * sizeof(*got));
 	for (i = 0; i < ng; i++) {
@@ -2608,11 +2618,17 @@ hbligatures(XftGlyphFontSpec *specs, const Rune *runes, const Glyph **cells,
 static int bidirow; /* the row being drawn has right-to-left text */
 static int inruns;  /* ... which is known: it is drawn by xdrawruns */
 
+static struct {
+	int *type, *level, *visual;
+	int cap;
+} bidiwork;
+
 static void
 hbbidi(XftGlyphFontSpec *specs, const Rune *runes, const Glyph **cells,
        int n)
 {
-	static int *type, *level, *visual, cap;
+	int *type = bidiwork.type, *level = bidiwork.level;
+	int *visual = bidiwork.visual, cap = bidiwork.cap;
 	int i, j, x;
 
 	for (i = 0; i < n; i++)
@@ -2621,10 +2637,10 @@ hbbidi(XftGlyphFontSpec *specs, const Rune *runes, const Glyph **cells,
 	if (i == n)
 		return;
 	if (n > cap) {
-		cap = n;
-		type = xrealloc(type, cap * sizeof(*type));
-		level = xrealloc(level, cap * sizeof(*level));
-		visual = xrealloc(visual, cap * sizeof(*visual));
+		cap = bidiwork.cap = n;
+		type = bidiwork.type = xrealloc(type, cap * sizeof(*type));
+		level = bidiwork.level = xrealloc(level, cap * sizeof(*level));
+		visual = bidiwork.visual = xrealloc(visual, cap * sizeof(*visual));
 	}
 	if (!bidivisual(runes, n, type, level, visual))
 		return;
@@ -2666,11 +2682,18 @@ xhasrtl(Line line, int x1, int x2)
  * column of the cell shown in column x: the cursor and a click are
  * on the glyph they are on, inside a right-to-left word too.
  */
+static struct {
+	Rune *runes;
+	int *width, *type, *level, *visual;
+	int cap;
+} mapwork;
+
 static int
 xmapcol(int x, int y, int shown)
 {
-	static Rune *runes;
-	static int *width, *type, *level, *visual, cap;
+	Rune *runes = mapwork.runes;
+	int *width = mapwork.width, *type = mapwork.type, *level = mapwork.level;
+	int *visual = mapwork.visual, cap = mapwork.cap;
 	int cols = win.cw ? win.tw / win.cw : 0, i;
 	Glyph g;
 
@@ -2681,12 +2704,12 @@ xmapcol(int x, int y, int shown)
 	if (i == cols)
 		return x;
 	if (cols > cap) {
-		cap = cols;
-		runes = xrealloc(runes, cap * sizeof(*runes));
-		width = xrealloc(width, cap * sizeof(*width));
-		type = xrealloc(type, cap * sizeof(*type));
-		level = xrealloc(level, cap * sizeof(*level));
-		visual = xrealloc(visual, cap * sizeof(*visual));
+		cap = mapwork.cap = cols;
+		runes = mapwork.runes = xrealloc(runes, cap * sizeof(*runes));
+		width = mapwork.width = xrealloc(width, cap * sizeof(*width));
+		type = mapwork.type = xrealloc(type, cap * sizeof(*type));
+		level = mapwork.level = xrealloc(level, cap * sizeof(*level));
+		visual = mapwork.visual = xrealloc(visual, cap * sizeof(*visual));
 	}
 	for (i = 0; i < cols; i++) {
 		g = getglyphat(i, y);
@@ -2884,9 +2907,18 @@ xjoinedset(Font *font, Rune u, int wide, int frcflags)
 	return idx;
 }
 
+static struct {
+	Rune *runes;
+	const Glyph **cells;
+	int cap;
+} specwork;
+
 int
 xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x, int y)
 {
+	Rune *runes = specwork.runes;
+	const Glyph **cells = specwork.cells;
+	int cap = specwork.cap;
 	float winx = xcol(x), winy = yrow(y), xp, yp;
 	ushort mode, prevmode = USHRT_MAX;
 	Font *font = &dc.font;
@@ -2896,14 +2928,11 @@ xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x
 	FT_UInt glyphidx;
 	XftFont *specfont;
 	int i, b, numspecs = 0;
-	static Rune *runes;
-	static const Glyph **cells;
-	static int cap;
 
 	if (len > cap) {
-		cap = len;
-		runes = xrealloc(runes, cap * sizeof(*runes));
-		cells = xrealloc(cells, cap * sizeof(*cells));
+		cap = specwork.cap = len;
+		runes = specwork.runes = xrealloc(runes, cap * sizeof(*runes));
+		cells = specwork.cells = xrealloc(cells, cap * sizeof(*cells));
 	}
 
 	for (i = 0, xp = winx, yp = winy + font->ascent; i < len; ++i) {
@@ -4415,6 +4444,66 @@ restpack(void)
 }
 
 
+static void
+xunloadfront(void)
+{
+	xunloadfonts();
+	if (cellshapebuf) {
+		hb_buffer_destroy(cellshapebuf);
+		cellshapebuf = NULL;
+	}
+	if (ligbuf) {
+		hb_buffer_destroy(ligbuf);
+		ligbuf = NULL;
+	}
+	free(liggot);
+	liggot = NULL;
+	liggotcap = 0;
+	free(bidiwork.type);
+	free(bidiwork.level);
+	free(bidiwork.visual);
+	memset(&bidiwork, 0, sizeof(bidiwork));
+	free(mapwork.runes);
+	free(mapwork.width);
+	free(mapwork.type);
+	free(mapwork.level);
+	free(mapwork.visual);
+	memset(&mapwork, 0, sizeof(mapwork));
+	free(specwork.runes);
+	free(specwork.cells);
+	memset(&specwork, 0, sizeof(specwork));
+	free(frc);
+	frc = NULL;
+	frclen = frccap = 0;
+	free(sets.set);
+	free(sets.of);
+	sets.set = NULL;
+	sets.of = NULL;
+	sets.n = sets.cap = sets.nof = sets.ofcap = 0;
+	free(seams);
+	seams = NULL;
+	nseams = seamcap = 0;
+	free(rowspecs);
+	rowspecs = NULL;
+	rowspecscap = 0;
+	free(rownumspecs);
+	rownumspecs = NULL;
+	rownumcap = 0;
+	free(caret.x1);
+	free(caret.x2);
+	caret.x1 = caret.x2 = NULL;
+	caret.rows = 0;
+	free(dc.col);
+	dc.col = NULL;
+	dc.collen = 0;
+#ifdef FONTCACHE
+	fontsforget();
+#endif
+#ifdef WAYLAND
+	xunloadshim();
+#endif
+}
+
 void
 usage(void)
 {
@@ -4428,6 +4517,7 @@ usage(void)
 	    " [stty_args ...]\n"
 #ifdef WAYLAND
 	    "       underterm --update\n"
+	    "       underterm --server[=socket]\n"
 #endif
 	    "       %s --upgrade\n"
 	    , argv0, argv0, argv0);

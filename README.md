@@ -10,7 +10,7 @@ It is built for pictures and video *under* the text: programs like [`yt`](https:
 
 underterm is a small terminal written in C. It draws on the CPU straight into the window's buffers: no GPU needed, no toolkit. A window takes 5 to 6 MB when it is opened, about 10 when it is full of text and 6 to 7 once that is quiet, and a program inside it runs after 2 ms (4 to 5 the first time, before underterm has kept which fonts it was given).
 
-Two programs are built from one source: `underterm`, a native Wayland client (no Xwayland), and `underterm-x11`. Where there is only X11, `underterm` starts the `underterm-x11` next to it.
+Two programs are built from one source: `underterm`, a native Wayland client (no Xwayland), and `underterm-x11`. Where there is only X11, `underterm` starts the `underterm-x11` next to it. A third, `undertermclient`, asks a running `underterm --server` for a terminal.
 
 What it does:
 
@@ -47,6 +47,20 @@ In process lists (`ps`, `btop`) both programs appear under the short name `undtr
 It identifies itself as `TERM=underterm-256color` (programs that judge colour support by the name look for that ending; `underterm` is the same description) with its own terminal description (`underterm.info`), and sets `COLORTERM=truecolor` and `TERM_PROGRAM=underterm`.
 
 Show a local picture with `underterm-img photo.jpg` (needs ffmpeg). Programs can send PNGs inline with OSC 1337, too. A picture larger than the window is made to fit in it.
+
+## One server for many windows
+
+On Wayland, `underterm --server` runs without a window of its own and opens a terminal for each `undertermclient` that connects. The terminals live in one process, each with its own screen, scrollback and stack; the client returns their exit status, like `footclient` with `foot --server`.
+
+```sh
+underterm --server &                           # or --server=/path/of/socket
+undertermclient                                # a shell in a new window
+undertermclient -T build -D ~/src -e make
+undertermclient -N -e underterm-img photo.jpg  # do not wait for it to close
+undertermclient -E -e env                      # the client's environment
+```
+
+The default socket is `$XDG_RUNTIME_DIR/underterm-$WAYLAND_DISPLAY.sock`, or `$XDG_RUNTIME_DIR/underterm.sock` without `WAYLAND_DISPLAY`. A number given to `--server=` is taken as an already listening descriptor. `-D` chooses the working directory (by default that of `undertermclient`), `-E` passes the client's environment instead of the server's, `-N` returns at once, and the other arguments go to `underterm` for that window (`-T`, `-o`, `-g`, `-e` or a command). The client exits with the terminal's status, or 220 if it cannot reach the server. `SIGTERM` or `SIGINT` stops the server and removes its socket. It is Wayland only for now.
 
 ## Compared with other terminals
 
@@ -176,8 +190,8 @@ Only windows opened with 1.5.0 or newer can do this; it leaves the others alone 
 ## Build
 
 ```sh
-make            # both programs
-make wayland    # only underterm
+make            # underterm, undertermclient and underterm-x11
+make wayland    # only underterm and undertermclient
 make x11        # only underterm-x11
 make check      # model tests of the terminal core and the picture routines
 sudo make install
@@ -200,7 +214,7 @@ GNOME draws no title bar for Wayland programs, so there underterm has its own, i
 printf '\e]1337;SetBackgroundImageFile=%s\a' "$(printf %s /path/to/picture.png | base64 -w0)"
 ```
 
-`make install` also installs the terminal description `underterm.info` (with `tic` from ncurses), a desktop entry and an icon.
+`make install` also installs the terminal description `underterm.info` (with `tic` from ncurses), desktop entries for underterm, undertermclient and the server, and an icon.
 
 ### Android
 
@@ -328,6 +342,8 @@ Tabs and splits (use the window manager).
 - `front.h`, `front.c`: what the three builds share: drawing the cells, keys, mouse, fonts.
 - `x.c`: the X11 window.
 - `wl.c`, `wl-port/`: the Wayland window and drawing.
+- `server.c`, `server.h`, `ipc.h`, `underterm.ld`: the server: terminal contexts, socket protocol and linker sections.
+- `undertermclient.c`: the client that asks a server for a terminal.
 - `settings.h`: the settings, keys and colours of the user's files. A part of `front.c`.
 - `graphics.c`: the kitty graphics protocol; `wl-port/grwl.h` is its drawing on Wayland.
 - `android/`: the same for Android: `android/android.c` puts it together; `android/host.c` runs any number of terminals in one process and draws them into Android surfaces.

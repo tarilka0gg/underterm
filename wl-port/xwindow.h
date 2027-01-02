@@ -59,6 +59,7 @@ typedef struct {
 	struct wl_subcompositor *subcompositor;
 	struct wl_shm *shm;
 	struct zwp_linux_dmabuf_v1 *dmabuf;
+	struct zwp_linux_dmabuf_feedback_v1 *dmafb;
 	int direct;    /* it may be used: -1 not known yet */
 	int covers;    /* full screen or maximized */
 	int stream;    /* large frames in a row */

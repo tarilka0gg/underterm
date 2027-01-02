@@ -38,6 +38,9 @@
 
 #include <zlib.h>
 #ifdef WAYLAND
+extern int server_active __attribute__((weak));
+#endif
+#ifdef WAYLAND
 #include "wl-port/grwl.h"
 #else
 #include <Imlib2.h>
@@ -3164,7 +3167,10 @@ void gr_init(Display *disp, Visual *vis, Colormap cm) {
 	sigaction(SIGBUS, &sa, NULL);
 #endif
 
-	atexit(gr_deinit);
+#ifdef WAYLAND
+	if (!&server_active || !server_active)
+#endif
+		atexit(gr_deinit);
 }
 
 /// Deinitialize the graphics module.

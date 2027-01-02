@@ -25,7 +25,7 @@ STCPPFLAGS = -DVERSION=\"$(VERSION)\" -D_XOPEN_SOURCE=600 -DHISTSIZE=$(HISTSIZE)
 WLPKGS = wayland-client wayland-cursor xkbcommon pixman-1 fontconfig freetype2 harfbuzz libpng zlib
 WLPROTODIR = /usr/share/wayland-protocols
 WLCFLAGS = $(CFLAGS) -O2 -pthread -DWAYLAND -DTTYPUMP -Iwlobj -I. `$(PKG_CONFIG) --cflags $(WLPKGS)` \
-	$(STCPPFLAGS) -D_GNU_SOURCE $(CPPFLAGS)
+	$(STCPPFLAGS) -D_GNU_SOURCE $(CPPFLAGS) -fno-lto -fno-data-sections
 WLLIBS = -pthread -lm -lrt -lutil `$(PKG_CONFIG) --libs $(WLPKGS)` $(LDFLAGS)
 
 # X11

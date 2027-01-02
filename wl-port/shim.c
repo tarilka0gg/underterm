@@ -90,6 +90,27 @@ static FT_Library ftlib;
 static pixman_box32_t clipbox;
 static int clipped;
 
+static void
+xunloadfreetype(void)
+{
+	if (ftlib) {
+		FT_Done_FreeType(ftlib);
+		ftlib = NULL;
+	}
+}
+
+static void
+xunloadshim(void)
+{
+	free(pendx1);
+	free(pendx2);
+	free(pendc);
+	pendx1 = pendx2 = NULL;
+	pendc = NULL;
+	pendany = pendkeep = 0;
+	xunloadfreetype();
+}
+
 /* Pixel rows y0 to y1 of the window have changed. */
 static void
 wdamage(int y0, int y1)

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=underterm server
+GenericName=Terminal
+Comment=A fast terminal with pictures under the text (server)
+Exec=underterm --server
+Icon=underterm
+Terminal=false
+Categories=System;TerminalEmulator;
+StartupWMClass=underterm
+Keywords=shell;prompt;command;commandline;

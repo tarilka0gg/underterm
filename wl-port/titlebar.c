@@ -23,6 +23,12 @@ typedef struct {
 	void *font;
 } TbLook;
 
+typedef struct TbBuf TbBuf;
+struct TbBuf {
+	struct wl_buffer *buf;
+	TbBuf *next;
+};
+
 static struct {
 	int can;                /* the desktop leaves it to us */
 	int layers;             /* there are or were some, which do not count */
@@ -38,6 +44,7 @@ static struct {
 	struct wl_subsurface *barsub, *edgesub;
 	struct wp_viewport *barport, *edgeport;
 	struct wl_buffer *clear; /* a pixel of nothing */
+	struct TbBuf *bufs;
 } tb = { .caps = ~0 };
 
 static void tlclose(void *, struct xdg_toplevel *);
@@ -392,6 +399,17 @@ tbpaint(uint32_t *px, int w, int h, const TbLook *l)
 static void
 tbreleased(void *data, struct wl_buffer *b)
 {
+	TbBuf *n = data;
+
+	if (n) {
+		TbBuf **p = &tb.bufs;
+
+		while (*p && *p != n)
+			p = &(*p)->next;
+		if (*p)
+			*p = n->next;
+		free(n);
+	}
 	wl_buffer_destroy(b);
 }
 
@@ -485,7 +503,11 @@ tbupdate(void)
 			return;
 		tbpaint(px, w, h, &l);
 		munmap(px, (size_t)w * h * 4);
-		wl_buffer_add_listener(b, &tbbuflistener, NULL);
+		TbBuf *n = xmalloc(sizeof(*n));
+		n->buf = b;
+		n->next = tb.bufs;
+		tb.bufs = n;
+		wl_buffer_add_listener(b, &tbbuflistener, n);
 		wl_surface_attach(tb.bar, b, 0, 0);
 		wl_surface_damage_buffer(tb.bar, 0, 0, w, h);
 		wp_viewport_set_destination(tb.barport, l.w, TBH);
@@ -506,3 +528,38 @@ tbupdate(void)
 	edgeh = eh;
 }
 
+
+static void
+tbfree(void)
+{
+	TbBuf *n;
+
+	while (tb.bufs) {
+		n = tb.bufs;
+		tb.bufs = n->next;
+		if (n->buf)
+			wl_buffer_destroy(n->buf);
+		free(n);
+	}
+	if (tb.barport)
+		wp_viewport_destroy(tb.barport);
+	if (tb.edgeport)
+		wp_viewport_destroy(tb.edgeport);
+	if (tb.barsub)
+		wl_subsurface_destroy(tb.barsub);
+	if (tb.edgesub)
+		wl_subsurface_destroy(tb.edgesub);
+	if (tb.bar)
+		wl_surface_destroy(tb.bar);
+	if (tb.edge)
+		wl_surface_destroy(tb.edge);
+	if (tb.clear)
+		wl_buffer_destroy(tb.clear);
+	free(tb.title);
+	tb.title = NULL;
+	tb.bar = tb.edge = NULL;
+	tb.barsub = tb.edgesub = NULL;
+	tb.barport = tb.edgeport = NULL;
+	tb.clear = NULL;
+	tb.ntitle = tb.told = 0;
+}

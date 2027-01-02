@@ -33,6 +33,32 @@
 #include "hot.h"
 #include "win.h"
 #include "graphics.h"
+#ifdef WAYLAND
+#include "server.h"
+#endif
+
+#ifdef WAYLAND
+static int
+inserver(void)
+{
+	return server_active;
+}
+
+static void
+term_end(int code)
+{
+	if (server_active)
+		server_term_exit(code);
+	exit(code);
+}
+#else
+#define inserver() 0
+static void
+term_end(int code)
+{
+	exit(code);
+}
+#endif
 
 #if   defined(__linux)
  #include <pty.h>
@@ -422,6 +448,9 @@ static HBlock hspare;    /* memory to fill the next block in (hput1) */
 static HPart *parts;     /* the oldest first */
 static int nparts;
 static struct { int y1, y2; } drawnrows;  /* the rows drawregion drew last */
+static int *drawfrom, *drawto, drawcap;
+static uchar *findmaybuf;
+static int findmaycap;
 /* the search in the scrollback (tfind) */
 static struct {
 	int on, n;
@@ -455,6 +484,10 @@ static CSIEscape csiescseq;
 static STREscape strescseq;
 static int iofd = 1;
 static int cmdfd;
+static int tty_open;
+#ifdef __linux__
+static int tty_ep = -1;
+#endif
 static int cmdnb; /* cmdfd does not block */
 static int softtop, softbot = -1; /* rows tsoftdirt marked, still marked */
 static pid_t pid;
@@ -1322,7 +1355,7 @@ die(const char *errstr, ...)
 	va_start(ap, errstr);
 	vfprintf(stderr, errstr, ap);
 	va_end(ap);
-	exit(1);
+	term_end(1);
 }
 
 /*
@@ -1474,13 +1507,12 @@ static void
 ttyregister(int fd)
 {
 #ifdef __linux__
-	static int ep = -1;
 	struct epoll_event e = { .events = EPOLLIN };
 
-	if (ep < 0)
-		ep = epoll_create1(EPOLL_CLOEXEC);
-	if (ep >= 0)
-		epoll_ctl(ep, EPOLL_CTL_ADD, fd, &e);
+	if (tty_ep < 0)
+		tty_ep = epoll_create1(EPOLL_CLOEXEC);
+	if (tty_ep >= 0)
+		epoll_ctl(tty_ep, EPOLL_CTL_ADD, fd, &e);
 #else
 	(void)fd;
 #endif
@@ -1509,6 +1541,7 @@ ttynew(const char *line, char *cmd, const char *out, char **args)
 		dup2(cmdfd, 0);
 		stty(args);
 		cmdnb = fcntl(cmdfd, F_SETFL, fcntl(cmdfd, F_GETFL) | O_NONBLOCK) == 0;
+		tty_open = 1;
 		return cmdfd;
 	}
 
@@ -1529,6 +1562,27 @@ ttynew(const char *line, char *cmd, const char *out, char **args)
 		die("fork failed: %s\n", strerror(errno));
 		break;
 	case 0:
+#ifdef WAYLAND
+		if (server_active) {
+			int i;
+			server_active = 0;
+			signal(SIGPIPE, SIG_DFL);
+			signal(SIGUSR1, SIG_DFL);
+			if (term_env) {
+				clearenv();
+				for (i = 0; i < term_envc; i++) {
+					char *e = term_env[i], *eq;
+					if (!(eq = strchr(e, '=')))
+						continue;
+					*eq = '\0';
+					setenv(e, eq + 1, 1);
+					*eq = '=';
+				}
+			}
+			if (term_shell)
+				setenv("SHELL", term_shell, 1);
+		}
+#endif
 		close(iofd);
 		close(m);
 		setsid(); /* create a new process group */
@@ -1552,11 +1606,17 @@ ttynew(const char *line, char *cmd, const char *out, char **args)
 #endif
 		close(s);
 		cmdfd = m;
+		tty_open = 1;
 		/* reads of it return at once when nothing has come (ttyread) */
 		if (fcntl(m, F_SETFL, fcntl(m, F_GETFL) | O_NONBLOCK) == 0)
 			cmdnb = 1;
 		ttyregister(m);
-		signal(SIGCHLD, sigchld);
+#ifdef WAYLAND
+		if (server_active)
+			server_child_pid(pid);
+		else
+#endif
+			signal(SIGCHLD, sigchld);
 		break;
 	}
 	return cmdfd;
@@ -1799,6 +1859,18 @@ ttywaitfd(int *now)
 static char readbuf[BUFSIZ];
 static int readlen; /* bytes of a character that is not whole yet */
 
+#ifdef WAYLAND
+/* The line or the program is gone: a terminal of the server ends here. */
+static void
+ttyeof(void)
+{
+	if (pid <= 0)
+		term_end(0);
+	if (server_child_gone())
+		term_end(server_child_code());
+}
+#endif
+
 size_t
 ttyread(void)
 {
@@ -1834,8 +1906,13 @@ ttyread(void)
 		/* append read bytes to unprocessed bytes */
 		ret = read(cmdfd, buf+buflen, LEN(readbuf)-buflen);
 
-		if (ret < 0 && (errno == EAGAIN || errno == EINTR))
+		if (ret < 0 && (errno == EAGAIN || errno == EINTR)) {
+#ifdef WAYLAND
+			if (errno == EAGAIN && inserver() && server_child_gone())
+				term_end(server_child_code());
+#endif
 			break;
+		}
 		if (ret <= 0 && turn > 0)
 			break; /* the next call says what it is */
 		if (ret == 0) {
@@ -1844,8 +1921,20 @@ ttyread(void)
 			uttygone();
 			return 0;
 #else
-			exit(0);
+			if (inserver()) {
+#ifdef WAYLAND
+				ttyeof();
 #endif
+				break;
+			}
+			term_end(0);
+#endif
+		}
+		if (ret < 0 && errno == EIO && inserver()) {
+#ifdef WAYLAND
+			ttyeof();
+#endif
+			break;
 		}
 		if (ret < 0)
 			die("couldn't read from shell: %s\n", strerror(errno));
@@ -1865,7 +1954,7 @@ ttyread(void)
 #ifdef TTYPUMP
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	if (cmdnb && flood >= PUMPRATE && flood >= reads * PUMPBIG &&
-	    TIMEDIFF(now, since) <= PUMPMS &&
+	    TIMEDIFF(now, since) <= PUMPMS && !inserver() &&
 	    pumpstart(buf, buflen))
 		buflen = 0;
 	if (flood >= PUMPRATE || TIMEDIFF(now, since) > PUMPMS) {
@@ -2237,9 +2326,11 @@ ttyhangup(void)
 {
 	/* we are about to exit: that the shell does is no news, and sigchld in
 	 * the middle of our exit called exit again, which could hang */
-	signal(SIGCHLD, SIG_IGN);
+	if (!inserver())
+		signal(SIGCHLD, SIG_IGN);
 	/* Send SIGHUP to shell */
-	kill(pid, SIGHUP);
+	if (pid > 0)
+		kill(pid, SIGHUP);
 }
 
 int
@@ -3450,8 +3541,8 @@ findbytes(const uchar *t, int len, const uchar *b, int n)
 static int
 findmay(int slot)
 {
-	static uchar *t;
-	static int cap;
+	uchar *t = findmaybuf;
+	int cap = findmaycap;
 	const PRow *p = hrow(slot);
 	const uchar *s, *e;
 	uchar *o;
@@ -3466,6 +3557,8 @@ findmay(int slot)
 	if (cap < p->len + (int)LEN(find.b) + 32) {
 		cap = p->len + LEN(find.b) + 256;
 		t = xrealloc(t, cap);
+		findmaybuf = t;
+		findmaycap = cap;
 	}
 	o = t;
 	for (s = p->d, e = s + p->nbytes; s < e; ) {
@@ -7195,14 +7288,14 @@ tedges(int top, int bot)
 void
 drawregion(int x1, int y1, int x2, int y2)
 {
-	static int *from, *to, cap;
+	int *from = drawfrom, *to = drawto;
 	int y, x, ext, a, b;
 	Line l, sh;
 
-	if (cap < term.row) {
-		cap = term.row;
-		from = xrealloc(from, cap * sizeof(*from));
-		to = xrealloc(to, cap * sizeof(*to));
+	if (drawcap < term.row) {
+		drawcap = term.row;
+		from = drawfrom = xrealloc(from, drawcap * sizeof(*from));
+		to = drawto = xrealloc(to, drawcap * sizeof(*to));
 	}
 	xstartimagedraw(term.dirty, term.row);
 	tedges(0, -1);
@@ -7945,6 +8038,98 @@ tsized(int col, int row)
 {
 	return term.col == col && term.row == row;
 }
+
+#ifdef WAYLAND
+void
+term_server_shutdown(void)
+{
+	int i, b;
+
+	if (tty_open) {
+		if (cmdfd > 2)
+			close(cmdfd);
+		tty_open = 0;
+	}
+#ifdef __linux__
+	if (tty_ep >= 0) {
+		close(tty_ep);
+		tty_ep = -1;
+	}
+#endif
+	if (iofd > 2)
+		close(iofd);
+	iofd = 1;
+	if (term.line) {
+		for (i = 0; i < term.row; i++)
+			free(term.line[i]);
+		free(term.line);
+		term.line = NULL;
+	}
+	if (term.alt) {
+		for (i = 0; i < term.row; i++)
+			free(term.alt[i]);
+		free(term.alt);
+		term.alt = NULL;
+	}
+	if (term.shown) {
+		for (i = 0; i < term.row; i++)
+			free(term.shown[i]);
+		free(term.shown);
+		term.shown = NULL;
+	}
+	free(term.under);
+	free(term.altunder);
+	free(term.underrows);
+	free(term.dirty);
+	free(term.shownok);
+	free(term.shownext);
+	free(term.used);
+	free(term.altused);
+	free(term.tailok);
+	free(term.alttailok);
+	free(term.tabs);
+	term.under = term.altunder = NULL;
+	term.underrows = NULL;
+	term.dirty = NULL;
+	term.shownok = term.shownext = NULL;
+	term.used = term.altused = NULL;
+	term.tailok = term.alttailok = NULL;
+	term.tabs = NULL;
+	if (term.hist) {
+		b = HBLOCKS;
+		for (i = 0; i < b; i++)
+			hfree(&term.hist[i]);
+		free(term.hist);
+		term.hist = NULL;
+	}
+	hfree(&hspare);
+	partsfree();
+	sdocfree();
+	free(noimages);
+	noimages = NULL;
+	free(joins.j);
+	free(joins.at);
+	joins.j = NULL;
+	joins.at = NULL;
+	joins.n = joins.cap = joins.slots = 0;
+	free(strescseq.buf);
+	strescseq.buf = NULL;
+	strescseq.siz = strescseq.len = 0;
+	free(ttyq.s);
+	memset(&ttyq, 0, sizeof(ttyq));
+	free(drawfrom);
+	free(drawto);
+	drawfrom = drawto = NULL;
+	drawcap = 0;
+	free(findmaybuf);
+	findmaybuf = NULL;
+	findmaycap = 0;
+	for (i = 0; i < (int)LEN(linkurl); i++) {
+		free(linkurl[i]);
+		linkurl[i] = NULL;
+	}
+}
+#endif
 
 /* The program inside is that of before: its tty, as ttynew gives it. */
 int

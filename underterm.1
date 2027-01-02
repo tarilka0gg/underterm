@@ -53,10 +53,30 @@ underterm \- a fast terminal for Wayland and X11
 .PP
 .B underterm
 .B \-\-upgrade
+.PP
+.B underterm
+.BI \-\-server [ =\fIsocket\fR]
 .SH DESCRIPTION
 .B underterm
 is a simple terminal emulator.
 .SH OPTIONS
+.TP
+.BI \-\-server [ =\fIsocket\fR]
+Wayland only: opens no window of its own, but listens on a Unix socket and
+opens a terminal for each
+.BR undertermclient (1)
+that connects. With no
+.IR socket ,
+it is
+.IR $XDG_RUNTIME_DIR/underterm\-$WAYLAND_DISPLAY.sock ,
+or
+.I $XDG_RUNTIME_DIR/underterm.sock
+if
+.B WAYLAND_DISPLAY
+is not set. If
+.I socket
+is a number, it is taken as an already listening descriptor. SIGTERM or SIGINT
+stops the server and removes its socket.
 .TP
 .B \-\-update
 opens no window: the windows of
@@ -262,6 +282,7 @@ See the LICENSE file for the authors.
 .SH LICENSE
 See the LICENSE file for the terms of redistribution.
 .SH SEE ALSO
+.BR undertermclient (1),
 .BR tabbed (1),
 .BR utmp (1),
 .BR stty (1),

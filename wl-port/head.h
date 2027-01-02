@@ -113,3 +113,5 @@ typedef struct { XftFont *font; FT_UInt glyph; short x, y; } XftGlyphFontSpec;
 
 #include <hb.h>
 #include <hb-ft.h>
+
+#include "server.h"

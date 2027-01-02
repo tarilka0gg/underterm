@@ -1240,3 +1240,27 @@ reloaduserfiles(int what)
 	watchuserfiles();
 	return what;
 }
+
+static void
+settingsforget(void)
+{
+	int i;
+
+	dropbindings();
+	resetsettings();
+	for (i = 0; i < (int)LEN(usercol); i++) {
+		free(usercol[i]);
+		usercol[i] = NULL;
+		free(filecol[0][i]);
+		filecol[0][i] = NULL;
+		free(filecol[1][i]);
+		filecol[1][i] = NULL;
+	}
+	anyfilecol = kittyfiles = 0;
+	if (userwatch >= 0) {
+		close(userwatch);
+		userwatch = -1;
+	}
+	for (i = 0; i < (int)LEN(watched); i++)
+		watched[i].wd = -1;
+}

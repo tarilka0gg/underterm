@@ -5,6 +5,7 @@ config.h
 upgrade.inc
 underterm
 underterm-x11
+undertermclient
 tests/bin/
 android/obj/
 android/out/
